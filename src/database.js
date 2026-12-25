@@ -1,7 +1,7 @@
 import { Pool } from 'pg';
 import dotenv from 'dotenv';
 
-dotenv.config();
+dotenv.config({ path: ['./config.env', '.env'] });
 
 const pool = new Pool({
   host: process.env.DB_HOST || 'localhost',
@@ -54,15 +54,15 @@ export const initializeDatabase = async () => {
         id SERIAL PRIMARY KEY,
         user_id INTEGER REFERENCES users(id),
         symbol VARCHAR(50) NOT NULL,
-        side ENUM('BUY', 'SELL') NOT NULL,
-        order_type ENUM('LIMIT', 'MARKET', 'STOP', 'STOP_LIMIT', 'OCO', 'TRAILING_STOP') NOT NULL,
+        side VARCHAR(10) NOT NULL CHECK (side IN ('BUY', 'SELL')),
+        order_type VARCHAR(20) NOT NULL CHECK (order_type IN ('LIMIT', 'MARKET', 'STOP', 'STOP_LIMIT', 'OCO', 'TRAILING_STOP')),
         price DECIMAL(18, 8),
         original_quantity DECIMAL(18, 8) NOT NULL,
         remaining_quantity DECIMAL(18, 8) DEFAULT 0,
         filled_quantity DECIMAL(18, 8) DEFAULT 0,
         average_price DECIMAL(18, 8) DEFAULT 0,
-        time_in_force ENUM('GTC', 'IOC', 'FOK', 'DAY'),
-        status ENUM('PENDING', 'NEW', 'PARTIALLY_FILLED', 'FULLY_FILLED', 'CANCELLED', 'REJECTED', 'EXPIRED') DEFAULT 'PENDING',
+        time_in_force VARCHAR(10) CHECK (time_in_force IN ('GTC', 'IOC', 'FOK', 'DAY')),
+        status VARCHAR(20) DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'NEW', 'PARTIALLY_FILLED', 'FULLY_FILLED', 'CANCELLED', 'REJECTED', 'EXPIRED')),
         post_only BOOLEAN DEFAULT FALSE,
         oco_partner_order_id INTEGER REFERENCES orders(id),
         trigger_price DECIMAL(18, 8),
@@ -78,10 +78,10 @@ export const initializeDatabase = async () => {
         referrer_id INTEGER REFERENCES users(id),
         referee_id INTEGER REFERENCES users(id),
         referral_code VARCHAR(20) UNIQUE NOT NULL,
-        status ENUM('ACTIVE', 'INACTIVE', 'EXPIRED') DEFAULT 'ACTIVE',
+        status VARCHAR(20) DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'INACTIVE', 'EXPIRED')),
         taker_commission_pct DECIMAL(5, 2) DEFAULT 0,
         maker_commission_pct DECIMAL(5, 2) DEFAULT 0,
-        commission_type ENUM('PERCENTAGE', 'FIXED') DEFAULT 'PERCENTAGE',
+        commission_type VARCHAR(20) DEFAULT 'PERCENTAGE' CHECK (commission_type IN ('PERCENTAGE', 'FIXED')),
         tier_levels JSON DEFAULT '[]',
         lifetime_trades INTEGER DEFAULT 0,
         lifetime_volume DECIMAL(18, 8) DEFAULT 0,
@@ -98,7 +98,7 @@ export const initializeDatabase = async () => {
         id SERIAL PRIMARY KEY,
         base_currency VARCHAR(10) NOT NULL,
         quote_currency VARCHAR(10) NOT NULL,
-        status ENUM('ACTIVE', 'INACTIVE') DEFAULT 'ACTIVE',
+        status VARCHAR(20) DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'INACTIVE')),
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `);

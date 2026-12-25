@@ -1,3 +1,9 @@
 node_modules
 build
 .eslintcache
+
+# Environment / secrets (keep on disk, never in the repo)
+.env
+.env.*
+config.env
+confiv.env

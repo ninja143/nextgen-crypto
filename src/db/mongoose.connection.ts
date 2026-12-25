@@ -2,11 +2,11 @@ import mongoose from "mongoose";
 import dotenv from "dotenv";
 
 // Load env vars
-dotenv.config({ path: "./.env" });
+dotenv.config({ path: "./config.env" });
 
 const connectDB = async (): Promise<void> => {
   try {
-    const conn = await mongoose.connect(process.env.MONGODB_URI || "mongodb://localhost:27017/nextgen-crypto", {
+    const conn = await mongoose.connect(process.env.MONGODB_URI || "mongodb://localhost:27017/", {
       // useNewUrlParser: true,
       // useUnifiedTopology: true,
       // useCreateIndex: true,

@@ -25,4 +25,4 @@ npm start
 
 `npm start` runs the API on port 5001 and the website on http://localhost:3000.
 
-Put the MongoDB connection string and mail settings in `confiv.env` before using the account and wallet features.
+Create a `config.env` (see the keys in `config.env.example` style: DB_HOST/DB_USER/DB_PASSWORD/DB_NAME for PostgreSQL, MONGODB_URI for MongoDB, REDIS_HOST/REDIS_PORT) with your own credentials before using the account and wallet features.

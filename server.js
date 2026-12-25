@@ -14,8 +14,16 @@ const redis = new Redis({
   lazyConnect: true,
 });
 
-redis.on('connect', () => console.log('✅ Redis connected'));
-redis.on('error', (err) => console.warn('⚠️  Redis error:', err.message));
+let redisDown = false;
+redis.on('connect', () => {
+  if (redisDown) console.log('✅ Redis reconnected');
+  redisDown = false;
+});
+redis.on('error', (err) => {
+  if (redisDown) return; // already warned — skip the retry spam
+  redisDown = true;
+  console.warn('⚠️  Redis unavailable:', err.message || err.code || '(no message)', '— running without cache; ioredis will keep retrying');
+});
 
 // ── PostgreSQL init ────────────────────────────────────────────────
 const app = express();
@@ -42,7 +50,11 @@ async function start() {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
   }
 
-  await redis.connect();
+  try {
+    await redis.connect();
+  } catch {
+    // The 'error' handler above already warned; proceed without cache.
+  }
 
   const port = Number(process.env.PORT) || 5001;
   const server = http.createServer(app);
@@ -55,7 +67,11 @@ async function start() {
   const shutdown = async (signal) => {
     console.log(`\n${signal} received — shutting down…`);
     server.close(async () => {
-      await redis.quit();
+      try {
+        await redis.quit();
+      } catch {
+        redis.disconnect();
+      }
       await pool.end();
       console.log('Bye 👋');
       process.exit(0);
