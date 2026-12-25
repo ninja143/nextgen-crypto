@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>nextgen-crypto - Software Requirements Specification</title>
+    <style>
+        body { font-family: Arial, sans-serif; max-width: 1200px; margin: 0 auto; padding: 20px; }
+        h1, h2, h3 { color: #333; }
+        .header { background: #1a1a2e; color: white; padding: 20px; border-radius: 8px; margin: -20px -20px 20px; }
+        .section { margin-bottom: 40px; border-bottom: 1px solid #eee; padding-bottom: 20px; }
+        .table { width: 100%; border-collapse: collapse; margin: 20px 0; }
+        .table th, .table td { border: 1px solid #ddd; padding: 12px; text-align: left; }
+        .table th { background-color: #f2f2f2; }
+        .code { background-color: #f5f5f5; padding: 10px; border-radius: 4px; font-family: monospace; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>nextgen-crypto - Software Requirements Specification (SRS)</h1>
+        <p>Cryptocurrency Trading Platform - Complete 6-Phase Implementation</p>
+    </div>
+
+    <h2>1. Introduction</h2>
+    <h3>1.1 Purpose</h3>
+    <p>This document specifies the requirements for the nextgen-crypto cryptocurrency trading platform, a comprehensive system built over 6 months integrating user-friendly frontend architecture with enterprise-grade backend features.</p>
+
+    <h3>1.2 Scope</h3>
+    <p>The system enables users to trade cryptocurrencies, manage wallets, complete KYC verification, participate in referral programs, and access admin analytics. Supports 15+ cryptocurrencies with advanced trading features.</p>
+
+    <h3>1.3 Definitions</h3>
+    <ul>
+        <li>API: Application Programming Interface</li>
+        <li>KYC: Know Your Customer</li>
+        <li>2FA: Two-Factor Authentication</li>
+        <li>SRS: Software Requirements Specification</li>
+    </ul>
+
+    <h2>2. Overall Description</h2>
+    <h3>2.1 Product Perspective</h3>
+    <p>The system is a standalone web application built with Node.js/Express backend and React frontend, using MongoDB as the database. It integrates features from both wide-crypto (frontend) and be_core (backend) repositories.</p>
+
+    <h3>2.2 Product Features</h3>
+    <ul>
+        <li>User authentication with 2FA and passkey support</li>
+        <li>KYC/AML verification via Sumsub integration</li>
+        <li>Multi-currency wallet (15+ coins)</li>
+        <li>Spot trading engine with advanced order types</li>
+        <li>Referral and commission system</li>
+        <li>Admin dashboard with analytics</li>
+    </ul>
+
+    <h3>2.3 User Characteristics</h3>
+    <ul>
+        <li>Cryptocurrency traders and investors</li>
+        <li>Requires account creation and verification</li>
+        <li>Needs secure access to trading and wallet functions</li>
+    </ul>
+
+    <h3>2.4 Constraints</h3>
+    <ul>
+        <li>Node.js version 22 or newer required</li>
+        <li>MongoDB database required</li>
+        <li>API rate limiting enabled</li>
+        <li>HTTPS recommended for production</li>
+    </ul>
+
+    <h2>3. External Interface Requirements</h2>
+    <h3>3.1 User Interface</h3>
+    <p>React-based frontend with Material-UI components, responsive design for mobile and desktop.</p>
+
+    <h3>3.2 Hardware Interfaces</h3>
+    <p>Standard web browser access. No specialized hardware required. QR code scanning for 2FA setup.</p>
+
+    <h3>3.3 Software Interfaces</h3>
+    <ul>
+        <li>MongoDB 6+ for database</li>
+        <li>Redis for caching (optional)</li>
+        <li>Mailgun/SendGrid for email verification</li>
+        <li>Sumsub for KYC verification</li>
+    </ul>
+
+    <h3>3.4 Network Interfaces</h3>
+    <p>HTTPS required for all communications. API endpoints under /api/v1/ prefix.</p>
+
+    <h2>4. System Architecture</h2>
+    <h3>4.1 Layered Architecture</h3>
+    <pre><code>
+    +---------------------+     +--------------------+     +----------------------+
+    |   React Frontend    | --> |   Express API     | --> |   MongoDB Database   |
+    |   (UI/UX)          |     |   (Node.js)       |     |   (Users, Wallets,   |
+    +---------------------+     +--------------------+     |    Orders, Referrals)|
+         |                         |                            +----------------------+
+         |                         |                                ▲
+         |                         |                                |
+         +-------------------------+--------------------------------+
+             WebSockets for real-time updates
+    </code></pre>
+
+    <h3>4.2 Component Diagram</h3>
+    <ul>
+        <li><strong>Authentication Service:</strong> User registration, login, 2FA, password management</li>
+        <li><strong>KYC Service:</strong> Verification levels, Sumsub webhook handling</li>
+        <li><strong>Wallet Service:</strong> Multi-coin balances, deposit/withdrawal addresses</li>
+        <li><strong>Order Service:</strong> Order placement, matching engine, order book</li>
+        <li><strong>Referral Service:</strong> Referral codes, commission tracking, tier upgrades</li>
+        <li><strong>Admin Service:</strong> Dashboard, analytics, system management</li>
+    </ul>
+
+    <h2>5. Functional Requirements</h2>
+
+    <h3>5.1 Authentication</h3>
+    <table class="table">
+        <tr><th>Req ID</th><th>Description</th><th>Priority</th></tr>
+        <tr><td>FR-AUTH-001</td><td>User registration with account name and email</td><td>High</td></tr>
+        <tr><td>FR-AUTH-002</td><td>User login with credential verification</td><td>High</td></tr>
+        <tr><td>FR-AUTH-003</td><td>TOTP 2FA setup and verification</td><td>High</td></tr>
+        <tr><td>FR-AUTH-004</td><td>Password reset via secure token</td><td>Medium</td></tr>
+        <tr><td>FR-AUTH-005</td><td>Session management with JWT tokens</td><td>High</td></tr>
+    </table>
+
+    <h3>5.2 KYC/AML</h3>
+    <table class="table">
+        <tr><th>Req ID</th><th>Description</th><th>Priority</th></tr>
+        <tr><td>FR-KYC-001</td><td>KYC level initialization (level 1 BASIC)</td><td>High</td></tr>
+        <tr><td>FR-KYC-002</td><td>Sumsub webhook integration for verification</td><td>High</td></tr>
+        <tr><td>FR-KYC-003</td><td>KYC level progression (1 → 2 → 3)</td><td>Medium</td></tr>
+        <tr><td>FR-KYC-004</td><td>Admin KYC review queue</td><td>Medium</td></tr>
+    </table>
+
+    <h3>5.3 Wallet System</h3>
+    <table class="table">
+        <tr><th>Req ID</th><th>Description</th><th>Priority</th></tr>
+        <tr><td>FR-WALLET-001</td><td>Multi-coin wallet with 15+ supported currencies</td><td>High</td></tr>
+        <tr><td>FR-WALLET-002</td><td>Deposit address generation with reference codes</td><td>High</td></tr>
+        <tr><td>FR-WALLET-003</td><td>Withdrawal processing with balance checks</td><td>High</td></tr>
+        <tr><td>FR-WALLET-003</td><td>Balance inquiries per coin</td><td>High</td></tr>
+    </table>
+
+    <h3>5.4 Trading Engine</h3>
+    <table class="table">
+        <tr><th>Req ID</th><th>Description</th><th>Priority</th></tr>
+        <tr><td>FR-TRADING-001</td><td>Limit order placement and execution</td><td>High</td></tr>
+        <tr><td>FR-TRADING-002</td><td>Market order immediate execution</td><td>High</td></tr>
+        <tr><td>FR-TRADING-003</td><td>Stop-loss and take-profit orders</td><td>Medium</td></tr>
+        <tr><td>FR-TRADING-004</td><td>OCO (One-Cancels-Other) order types</td><td>Medium</td></tr>
+        <tr><td>FR-TRADING-005</td><td>Trailing stop orders</td><td>Medium</td></tr>
+        <tr><td>FR-TRADING-006</td><td>Order book with bid/ask prices</td><td>High</td></tr>
+    </table>
+
+    <h3>5.5 Referral System</h3>
+    <table class="table">
+        <tr><th>Req ID</th><th>Description</th><th>Priority</th></tr>
+        <tr><td>FR-REFERRAL-001</td><td>Referral code generation and tracking</td><td>High</td></tr>
+        <tr><td>FR-REFERRAL-002</td><td>Commission calculation on trade volume</td><td>High</td></tr>
+        <tr><td>FR-REFERRAL-003</td><td>Tier-based commission rates (TIER_1/2/3)</td><td>Medium</td></tr>
+        <tr><td>FR-REFERRAL-004</td><td>Lifetime and monthly stats tracking</td><td>Medium</td></tr>
+    </table>
+
+    <h3>5.6 Admin Features</h3>
+    <table class="table">
+        <tr><th>Req ID</th><th>Description</th><th>Priority</th></tr>
+        <tr><td>FR-ADMIN-001</td><td>Dashboard overview with system statistics</td><td>High</td></tr>
+        <tr><td>FR-ADMIN-002</td><td>User detailed analytics</td><td>Medium</td></tr>
+        <tr><td>FR-ADMIN-003</td><td>System-wide analytics and reports</td><td>Medium</td></tr>
+        <tr><td>FR-ADMIN-005</td><td>Admin-only access control</td><td>High</td></tr>
+    </table>
+
+    <h2>6. Non-Functional Requirements</h2>
+
+    <h3>6.1 Performance</h3>
+    <ul>
+        <li>API response time: < 200ms with Redis caching</li>
+        <li>Order matching: < 500ms latency</li>
+        <li>Wallet balance queries: < 100ms</li>
+    </ul>
+
+    <h3>6.2 Security</h3>
+    <ul>
+        <li>HTTPS enforcement for all communications</li>
+        <li>JWT token validation with secret key</li>
+        <li>bcrypt password hashing (cost factor 12)</li>
+        <li>Account lockout after 5 failed login attempts</li>
+        <li>Rate limiting: 100 requests per 15 minutes per IP</li>
+        <li>Two-factor authentication (TOTP + Passkey)</li>
+    </ul>
+
+    <h3>6.3 Scalability</h3>
+    <ul>
+        <li>MongoDB sharding support</li>
+        <li>Redis caching for frequent queries</li>
+        <li>Horizontal scaling capability</li>
+        <li>Load balancer ready</li>
+    </ul>
+
+    <h3>6.4 Maintainability</h3>
+    <ul>
+        <li>Modular TypeScript codebase</li>
+        <li>Clear separation of concerns (controllers, services, models)</li>
+        <li>Comprehensive error handling</li>
+        <li>Environment-based configuration</li>
+    </ul>
+
+    <h2>7. Database Design</h2>
+
+    <h3>7.1 Users Collection</h3>
+    <pre><code>{
+  accountName: String (unique),
+  email: String (unique, lowercase),
+  password: String (hashed, select: false),
+  role: {"enum": ["user", "admin"], "default": "user"},
+  kycLevel: { "enum": [0,1,2,3], "default": 0 },
+  kycStatus: {"enum": ["pending","verified","rejected"], "default": "pending"},
+  twofaEnabled: Boolean,
+  twofaSecret: String,
+  passkeyEnabled: Boolean,
+  userTier: {"enum": [0,1,2,3,4,5], "default": 0},
+  referralCode: String (unique, uppercase),
+  referredBy: ObjectId,
+  apiKeyCount: Number, apiKeyLimit: Number,
+  isActive: Boolean, isEmailVerified: Boolean,
+  loginAttempts: Number, lockUntil: Date,
+  passwordChangedAt: Date,
+  createdAt: Date, updatedAt: Date
+}</code></pre>
+
+    <h3>7.2 Wallets Collection</h3>
+    <pre><code>{
+  user: ObjectId (ref: User),
+  accountName: String,
+  balances: { btc: Number, eth: Number, ... 15 coins " default: 0 },
+  depositHistory: [ObjectId],
+  withdrawalHistory: [ObjectId],
+  pendingTransfers: [ObjectId],
+  timestamps: true
+}</code></pre>
+
+    <h3>7.3 Orders Collection</h3>
+    <pre><code>{
+  user: ObjectId (ref: User),
+  symbol: String (e.g., "BTC/USDT"),
+  side: {"enum": ["buy","sell"]},
+  orderType: {"enum": ["limit","market","stop","stop-limit","oco","trailing-stop"]},
+  price: Decimal128 (nullable for market orders),
+  originalQuantity: Decimal128,
+  remainingQuantity: Decimal128,
+  filledQuantity: Decimal128,
+  averagePrice: Decimal128,
+  timeInForce: {"enum": ["gtc","ioct","fok","day"]},
+  status: {"enum": ["pending","new","partially_filled","fully_filled","cancelled","rejected","expired"]},
+  postOnly: Boolean, ocoPartnerOrderId: ObjectId,
+  triggerPrice: Decimal128, timestamps: true
+}</code></pre>
+
+    <h3>7.4 Referrals Collection</h3>
+    <pre><code>{
+  referrer: ObjectId (ref: User),
+  referee: ObjectId (ref: User),
+  referralCode: String (unique, uppercase),
+  status: {"enum": ["active","inactive","expired"]},
+  commissionSettings: {
+    takerCommissionPct: Number, makerCommissionPct: Number,
+    commissionType: {"enum": ["accrued","paid"]},
+    tierLevels: Map
+  },
+  lifetimeStats: { totalTrades: Number, totalVolume: Number,
+    totalCommissionEarned: Number, totalCommissionPaid: Number },
+  monthlyStats: { tradesThisMonth: Number, volumeThisMonth: Number,
+    commissionEarnedThisMonth: Number },
+  createdAt: Date, expiresAt: Date
+}</code></pre>
+
+    <h2>8. API Specification</h2>
+
+    <h3>Authentication Endpoints</h3>
+    <pre><code>POST /api/v1/auth/register     - Register new user
+POST /api/v1/auth/login         - User login
+POST /api/v1/auth/setup-2fa     - Generate QR code for 2FA
+POST /api/v1/auth/enable-2fa    - Enable 2FA after setup
+POST /api/v1/auth/disable-2fa   - Disable 2FA
+POST /api/v1/auth/forgot-password - Request password reset
+POST /api/v1/auth/reset-password  - Reset password with token
+GET /api/v1/auth/profile        - Get user profile (private)
+PATCH /api/v1/auth/profile      - Update user profile (private)
+POST /api/v1/auth/refresh-token - Refresh JWT token
+POST /api/v1/auth/verify-password - Verify current password</pre>
+
+    <h3>Wallet Endpoints</h3>
+    <pre><code>POST /api/v1/wallets/deposit-address  - Request deposit address
+POST /api/v1/wallets/deposit         - Process deposit
+POST /api/v1/wallets/withdrawal      - Process withdrawal
+GET /api/v1/wallets/balance          - Get all coin balances
+GET /api/v1/wallets/balance/:coin    - Get specific coin balance
+GET /api/v1/wallets/coins            - List supported coins</pre>
+
+    <h3>Trading Endpoints</h3>
+    <pre><code>POST /api/v1/orders/place        - Place new order
+GET /api/v1/orders                 - Get user's order history
+GET /api/v1/orders/:orderId        - Get specific order
+DELETE /api/v1/orders/:orderId     - Cancel order
+GET /api/v1/orders/book            - Get order book
+GET /api/v1/orders/trades          - Get recent trades</pre>
+
+    <h3>Referral Endpoints</h3>
+    <pre><code>POST /api/v1/referrals/create       - Create referral record
+GET /api/v1/referrals/info            - Get referral information
+GET /api/v1/referrals/earnings         - Get commission earnings
+POST /api/v1/referrals/commission      - Process trade commission
+POST /api/v1/referrals/upgrade-tier    - Upgrade referrer tier</pre>
+
+    <h3>Admin Endpoints</h3>
+    <pre><code>GET /api/v1/admin/dashboard/overview    - Dashboard overview (admin only)
+GET /api/v1/admin/users/:userId/analytics  - User analytics (admin only)
+GET /api/v1/admin/analytics                - System analytics (admin only)
+GET /api/v1/admin/withdrawals              - Withdrawal report (admin only)
+PATCH /api/v1/admin/settings               - Update system settings (admin only)
+POST /api/v1/admin/notify                  - Broadcast notification (admin only)</pre>
+
+    <h2>9. Future Enhancements</h2>
+    <ul>
+        <li>Options trading support</li>
+        <li>OTC trading desk functionality</li>
+        <li>Liquidity pool management</li>
+        <li>Mobile native applications (iOS/Android)</li>
+        <li>Multilingual support (i18n)</li>
+        <li>Gamification and achievement badges</li>
+        <li>Social trading and copy trading</li>
+        <li>Insurance fund for protection</li>
+        <li>Fiat on/off-ramping integration</li>
+    </ul>
+</body>
+</html>
