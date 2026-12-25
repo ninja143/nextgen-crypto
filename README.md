@@ -1,29 +1,28 @@
 <div align="center">
-    <h1>NextGen Crypto Exchange</h1>
-    <p>Institutional-grade crypto trading platform</p>
+    <h1>Crypto AI Trading</h1>
+    <p>Node.js 22 or newer | Express | React</p>
 </div>
 
-A clean, standalone project for next-generation crypto exchange features. Stripped of original author metadata and git history for a fresh repo.
+This project is an AI trading web app. Traders open an account, fund a wallet, and manage crypto positions from one dashboard. The site shows market data, member tiers, deposits, withdrawals, and transfers. An Express API stores accounts and wallet activity in MongoDB and protects the trading routes with a signed login token.
 
 ## What you can do
 
-- AI Trading Copilot with real-time sentiment analysis
-- ZKP Proof of Reserves 2.0 verification
-- Hybrid CEX-DEX routing
-- Portfolio margin & cross-collateral risk engine
-- Fireblocks MPC & HSM custody integration
-- Ultra-low latency matching engine (<5ms)
+- Create an account, sign in, and reset a password with a verification code.
+- View a wallet and live market prices.
+- Deposit, withdraw, and send a friendly transfer.
+- Upgrade a member tier and update the transaction key.
+- Read the FAQ and contact support.
+- Admins can send a message or an email.
 
 ## Run
 
-Install dependencies:
+Install Node.js 22 or newer, then from this folder:
 
 ```bash
 npm install
+npm start
 ```
 
-Then start the development server:
+`npm start` runs the API on port 5001 and the website on http://localhost:3000.
 
-```bash
-npm run dev
-```
+Put the MongoDB connection string and mail settings in `confiv.env` before using the account and wallet features.

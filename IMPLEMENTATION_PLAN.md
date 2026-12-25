@@ -1,7 +1,14 @@
+<<<<<<< HEAD
 # NextGen Crypto Exchange - Implementation Plan
 
 ## Project Overview
 NextGen Crypto Exchange is a clean, standalone project for institutional-grade crypto trading features. Created without git history or prior author metadata for a fresh repository.
+=======
+# WideCrypto - Comprehensive Implementation Plan
+
+## Project Overview
+WideCrypto is a cryptocurrency platform built with Node.js/Express + React, using MongoDB. It currently connects to Binance API for market prices and includes user authentication, wallets, tiers, deposits/withdrawals, friendly transfers, admin features, and email verification.
+>>>>>>> b936670edf6b53f5c1b8fb39f6d232aa289afaba
 
 **Current Stack:**
 - **Backend**: Node.js, Express, MongoDB
