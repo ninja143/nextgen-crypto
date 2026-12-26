@@ -23,5 +23,13 @@ module.exports = function override(config) {
     })
   );
 
+  // "type": "module" in package.json makes webpack treat .js files as strict ESM,
+  // which rejects extensionless relative imports. Force auto module type.
+  config.module.rules.push({
+    test: /\.(js|jsx|mjs|cjs)$/,
+    type: 'javascript/auto',
+    resolve: { fullySpecified: false }
+  });
+
   return config;
 };

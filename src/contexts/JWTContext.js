@@ -2,14 +2,16 @@ import { createContext, useEffect, useReducer } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useDispatch } from 'react-redux';
 import PropTypes from 'prop-types';
-import jwt from 'jsonwebtoken';
 // utils
 import Axios from '../utils/axios';
 import { isValidToken, setSession } from '../utils/jwt';
-import { setJwtTokenToLocalStorage } from '../utils/localStorage';
-import { JWT_SECRET } from '../config';
+import {
+  setJwtTokenToLocalStorage,
+  getJwtTokenFromLocalStorage,
+  removeJwtTokenFromLocalStorage
+} from '../utils/localStorage';
 import { loginUser, logOutUser } from '../redux/actions/authAction';
-import { PATH_AUTH } from '../routes/paths';
+import { PATH_AUTH, PATH_DASHBOARD } from '../routes/paths';
 
 // ----------------------------------------------------------------------
 
@@ -76,35 +78,21 @@ function AuthProvider({ children }) {
   const reduxDispatch = useDispatch();
 
   useEffect(() => {
-    const initialize = async () => {
-      try {
-        const accessToken = window.localStorage.getItem('accessToken');
-        const jwtToken = window.localStorage.getItem('jwtToken');
+    const initialize = () => {
+      const accessToken = window.localStorage.getItem('accessToken');
+      const user = getJwtTokenFromLocalStorage();
 
-        if (accessToken && isValidToken(accessToken) && jwtToken) {
-          const decoded = jwt.verify(localStorage.jwtToken, JWT_SECRET);
-
-          dispatch({
-            type: 'INITIALIZE',
-            payload: {
-              isAuthenticated: true,
-              user: decoded.authInfo
-            }
-          });
-        } else {
-          dispatch({
-            type: 'INITIALIZE',
-            payload: {
-              isAuthenticated: false,
-              user: null
-            }
-          });
-        }
-      } catch (err) {
-        console.error(err);
-        if (err.name === 'TokenExpiredError') {
-          alert('Your token expired. Please log in again.');
-        }
+      if (accessToken && isValidToken(accessToken) && user) {
+        dispatch({
+          type: 'INITIALIZE',
+          payload: {
+            isAuthenticated: true,
+            user
+          }
+        });
+      } else {
+        window.localStorage.removeItem('accessToken');
+        removeJwtTokenFromLocalStorage();
         dispatch({
           type: 'INITIALIZE',
           payload: {
@@ -136,6 +124,8 @@ function AuthProvider({ children }) {
         user
       }
     });
+
+    navigate(user.role === 'admin' ? PATH_DASHBOARD.admin.sendMessage : PATH_DASHBOARD.root);
   };
 
   const getVerifyCode = async (values) => {
@@ -185,12 +175,14 @@ function AuthProvider({ children }) {
         user
       }
     });
+
+    navigate(PATH_DASHBOARD.root);
   };
 
   const logout = async () => {
     Axios.get('/api/v1/users/logout');
     setSession(null);
-    window.localStorage.removeItem('jwtToken');
+    removeJwtTokenFromLocalStorage();
     dispatch({ type: 'LOGOUT' });
     reduxDispatch(logOutUser());
     navigate(PATH_AUTH.login);

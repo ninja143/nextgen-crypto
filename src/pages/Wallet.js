@@ -5,7 +5,7 @@ import { Icon } from '@iconify/react';
 import _ from 'lodash';
 import ReactECharts from 'echarts-for-react';
 // material
-import { styled } from '@mui/material/styles';
+import { useTheme } from '@mui/material/styles';
 import {
   Container,
   Box,
@@ -40,17 +40,44 @@ const TICKER_24HR = `${BINANCE_BASE_API}/v3/ticker/24hr`;
 const KLINE_INTERVAL = '30m';
 const KLINE_INTERVAL_WEEK = '1h';
 
-const GREEN = '#23C865';
-const RED = '#F6361A';
-
 const REFRESH_TIME = 30 * 1000;
 
-const ImgStyle = styled('img')(() => ({
-  width: 40,
-  height: 40
-}));
+const MONO = 'IBM Plex Mono, monospace';
+
+const buildChartOption = (data, color) => ({
+  color,
+  backgroundColor: 'transparent',
+  xAxis: {
+    type: 'category',
+    show: false
+  },
+  yAxis: {
+    type: 'value',
+    show: false,
+    min: Math.min(...data),
+    max: Math.max(...data)
+  },
+  series: [
+    {
+      data,
+      type: 'line',
+      smooth: true,
+      showSymbol: false,
+      lineStyle: { width: 1.5 }
+    }
+  ],
+  grid: {
+    show: false,
+    top: '10%',
+    bottom: '10%',
+    left: '0',
+    right: '0'
+  }
+});
 
 const CryptoRow = ({ crypto }) => {
+  const theme = useTheme();
+
   const [state, setState] = useReducer((old, action) => ({ ...old, ...action }), {
     chart: [],
     chart7d: [],
@@ -61,6 +88,9 @@ const CryptoRow = ({ crypto }) => {
   });
 
   const { chart, chart7d, percent, price, volume, quoteVolume } = state;
+
+  const isUp = Number(percent) >= 0;
+  const weekUp = !_.isEmpty(chart7d) && chart7d[chart7d.length - 1] >= chart7d[0];
 
   const fetchTickerFromBinance24hr = async (tokenSymbol) => {
     const res = await axios.get(TICKER_24HR, { params: { symbol: tokenSymbol + QUOTE } });
@@ -131,107 +161,63 @@ const CryptoRow = ({ crypto }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const cellSx = { borderBottom: `1px solid ${theme.palette.divider}` };
+  const numSx = { fontFamily: MONO, fontVariantNumeric: 'tabular-nums' };
+
   return (
-    <TableRow sx={{ height: 90 }}>
-      <TableCell>
-        <Box sx={{ display: 'flex', alignItems: 'center' }} gap={1}>
-          <ImgStyle alt="crypto" src={crypto.icon} />
-          <Box sx={{ ml: 2 }}>
-            <Typography variant="subtitle2"> {crypto.symbol}</Typography>
-            <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+    <TableRow sx={{ '&:hover': { backgroundColor: theme.palette.action.hover } }}>
+      <TableCell sx={cellSx}>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+          <Box component="img" src={crypto.icon} alt={crypto.symbol} sx={{ width: 36, height: 36, borderRadius: 8 }} />
+          <Box>
+            <Typography variant="subtitle2">{crypto.symbol}</Typography>
+            <Typography variant="body2" color="text.secondary">
               {crypto.name}
             </Typography>
           </Box>
         </Box>
       </TableCell>
-      <TableCell align="right">${price ? fNumberWithDecimal(Math.round(price * 1e8) / 1e8) : ''}</TableCell>
-      <TableCell sx={{ color: percent >= 0 ? 'primary.main' : 'error.main' }} align="right" gap={0.5}>
-        {percent >= 0 ? <Icon icon="ant-design:caret-up-filled" /> : <Icon icon="ant-design:caret-down-filled" />}{' '}
+      <TableCell align="right" sx={{ ...cellSx, ...numSx }}>
+        ${price ? fNumberWithDecimal(Math.round(price * 1e8) / 1e8) : '—'}
+      </TableCell>
+      <TableCell
+        align="right"
+        sx={{
+          ...cellSx,
+          ...numSx,
+          color: isUp ? theme.palette.success.main : theme.palette.error.main
+        }}
+      >
+        {isUp ? <Icon icon="ant-design:caret-up-filled" /> : <Icon icon="ant-design:caret-down-filled" />}{' '}
         {fPercent(percent)}
       </TableCell>
-      <TableCell align="right">
+      <TableCell align="right" sx={cellSx}>
         <Box>
-          <Typography variant="subtitle2"> ${fNumber(quoteVolume)}</Typography>
-          <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+          <Typography variant="subtitle2" sx={numSx}>
+            ${fNumber(quoteVolume)}
+          </Typography>
+          <Typography variant="body2" color="text.secondary" sx={numSx}>
             {fNumber(volume)} {crypto.symbol}
           </Typography>
         </Box>
       </TableCell>
-      <TableCell>
+      <TableCell align="right" sx={cellSx}>
         {_.isEmpty(chart) ? (
-          <Skeleton variant="text" animation="wave" sx={{ bgcolor: '#d3d3d353' }} />
+          <Skeleton variant="rounded" width={170} height={40} />
         ) : (
           <ReactECharts
-            option={{
-              color: percent >= 0 ? GREEN : RED,
-              backgroundColor: 'transparent',
-              xAxis: {
-                type: 'category',
-                show: false
-              },
-              yAxis: {
-                type: 'value',
-                show: false,
-                min: Math.min(chart),
-                max: Math.max(chart)
-              },
-              series: [
-                {
-                  data: chart,
-                  type: 'line',
-                  smooth: true,
-                  showSymbol: false
-                }
-              ],
-              grid: {
-                show: false,
-                top: '10%',
-                bottom: '10%',
-                left: '0',
-                right: '0'
-              }
-            }}
-            style={{ height: 60, width: 170, margin: 'auto !important', float: 'right' }}
-            className="echarts-for-echarts"
+            option={buildChartOption(chart, isUp ? theme.palette.success.main : theme.palette.error.main)}
+            style={{ height: 48, width: 170 }}
           />
         )}
       </TableCell>
-      <TableCell>
+      <TableCell align="right" sx={{ ...cellSx, paddingRight: 0 }}>
         {_.isEmpty(chart7d) ? (
-          <Skeleton variant="text" animation="wave" sx={{ bgcolor: '#d3d3d353' }} />
+          <Skeleton variant="rounded" width={170} height={40} />
         ) : (
           <ReactECharts
-            option={{
-              color: chart7d[chart7d.length - 1] >= chart7d[0] ? GREEN : RED,
-              backgroundColor: 'transparent',
-              xAxis: {
-                type: 'category',
-                show: false
-              },
-              yAxis: {
-                type: 'value',
-                show: false,
-                min: Math.min(chart7d),
-                max: Math.max(chart7d)
-              },
-              series: [
-                {
-                  data: chart7d,
-                  type: 'line',
-                  smooth: true,
-                  showSymbol: false
-                }
-              ],
-              grid: {
-                show: false,
-                top: '10%',
-                bottom: '10%',
-                left: '0',
-                right: '0'
-              }
-            }}
-            style={{ height: 60, width: 170, margin: 'auto !important', float: 'right' }}
-            className="echarts-for-echarts"
+            option={buildChartOption(chart7d, weekUp ? theme.palette.success.main : theme.palette.error.main)}
+            style={{ height: 48, width: 170 }}
           />
         )}
       </TableCell>
@@ -252,18 +238,28 @@ export default function PageOne() {
         <Typography variant="h3">Wallet</Typography>
         <InternalWallet />
         <Card sx={{ pb: 3, mt: 3 }}>
-          <CardHeader title="Market" sx={{ mb: 3 }} />
+          <CardHeader title="Market" subheader="Live prices and 24h / 7d trends" />
           <Scrollbar>
-            <TableContainer sx={{ minWidth: 900 }}>
-              <Table>
+            <TableContainer sx={{ minWidth: 960 }}>
+              <Table sx={{ '& .MuiTableCell-head': { py: 1.5 } }}>
                 <TableHead>
                   <TableRow>
-                    <TableCell>Name</TableCell>
-                    <TableCell align="right">Price</TableCell>
-                    <TableCell align="right">24h %</TableCell>
-                    <TableCell align="right">Volume (24h)</TableCell>
-                    <TableCell align="right">Price Chart (24h)</TableCell>
-                    <TableCell align="right">Last 7 Days</TableCell>
+                    <TableCell sx={{ border: 'none' }}>Name</TableCell>
+                    <TableCell align="right" sx={{ border: 'none' }}>
+                      Price
+                    </TableCell>
+                    <TableCell align="right" sx={{ border: 'none' }}>
+                      24h %
+                    </TableCell>
+                    <TableCell align="right" sx={{ border: 'none' }}>
+                      Volume (24h)
+                    </TableCell>
+                    <TableCell align="right" sx={{ border: 'none' }}>
+                      24h
+                    </TableCell>
+                    <TableCell align="right" sx={{ border: 'none', pr: 0 }}>
+                      7d
+                    </TableCell>
                   </TableRow>
                 </TableHead>
                 <TableBody>

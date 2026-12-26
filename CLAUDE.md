@@ -1,0 +1,4 @@
+- Use `npm run client` and `npm run build` (react-app-rewired), not `react-scripts`.
+- `npm run lint` targets only `./src`, not root-level server files.
+- `npm start` concurrently launches the API on port 5001 and the client on port 3000.
+- `npm run server` (nodemon) ignores `src`, `public`, and `build` directory changes.

@@ -1,0 +1,1702 @@
+import dotenv from 'dotenv';
+dotenv.config({ path: './config.env' });
+
+import * as Sentry from '@sentry/node';
+import express from 'express';
+import http from 'http';
+import cors from 'cors';
+import { Server as SocketIOServer } from 'socket.io';
+import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
+import { default as pool, initializeDatabase, query } from './database.js';
+import Redis from 'ioredis';
+
+// ── Sentry error tracking & telemetry ─────────────────────────────────
+Sentry.init({
+  dsn: process.env.SENTRY_DSN,
+  environment: process.env.NODE_ENV || 'development',
+  tracesSampleRate: process.env.SENTRY_TRACES_SAMPLE_RATE
+    ? Number(process.env.SENTRY_TRACES_SAMPLE_RATE)
+    : 1.0,
+  integrations: [
+    Sentry.expressIntegration(),
+    Sentry.httpServerIntegration(),
+    Sentry.redisIntegration(),
+  ],
+});
+
+// ── Redis ──────────────────────────────────────────────────────────
+const redis = new Redis({
+  host: process.env.REDIS_HOST || 'localhost',
+  port: Number(process.env.REDIS_PORT) || 6379,
+  maxRetriesPerRequest: 3,
+  lazyConnect: true,
+});
+
+let redisDown = false;
+redis.on('connect', () => {
+  if (redisDown) console.log('✅ Redis reconnected');
+  redisDown = false;
+});
+redis.on('error', (err) => {
+  if (redisDown) return; // already warned — skip the retry spam
+  redisDown = true;
+  console.warn('⚠️  Redis unavailable:', err.message || err.code || '(no message)', '— running without cache; ioredis will keep retrying');
+});
+
+// ── PostgreSQL init ────────────────────────────────────────────────
+const app = express();
+
+// CORS — allow the CRA dev origin (and any FRONTEND_URL) to call the API
+app.use(
+  cors({
+    origin: process.env.FRONTEND_URL || 'http://localhost:3000',
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-bypass-2fa', 'x-2fa-verified'],
+  })
+);
+
+app.use(express.json());
+
+// ── Auth helpers ────────────────────────────────────────────────────
+const signAccessToken = (user) =>
+  jwt.sign({ id: user.id, role: user.role }, process.env.JWT_SECRET, {
+    expiresIn: `${process.env.JWT_EXPIRES_IN || 48}h`,
+  });
+
+const toPublicUser = (row) => ({
+  id: row.id,
+  accountName: row.email,
+  email: row.email,
+  name: row.name,
+  role: row.role,
+  kycLevel: 0,
+  userTier: 'basic',
+  isTwofaEnabled: false,
+  referralCode: row.referral_code || null,
+  isActive: row.is_active,
+  createdAt: row.created_at,
+});
+
+// POST /api/v1/users/login  ← matches frontend JWTContext.login
+app.post('/api/v1/users/login', async (req, res) => {
+  try {
+    const { accountName, email, password } = req.body;
+    const identifier = accountName || email;
+    if (!identifier || !password) {
+      return res.status(400).json({ status: 'error', message: { needLogin: 'Please provide account name and password' } });
+    }
+
+    const { rows } = await query('SELECT * FROM users WHERE lower(email) = lower($1)', [identifier]);
+    if (rows.length === 0) {
+      return res.status(404).json({ status: 'error', message: { accountName: 'No user found with this account name' } });
+    }
+    const row = rows[0];
+
+    const ok = await bcrypt.compare(password, row.password);
+    if (!ok) {
+      return res.status(400).json({ status: 'error', message: { password: 'Incorrect password' } });
+    }
+    if (row.is_active === false) {
+      return res.status(403).json({ status: 'error', message: { active: 'Your account has been blocked' } });
+    }
+
+    const user = toPublicUser(row);
+    const token = signAccessToken(user);
+    return res.status(200).json({ status: 'success', token, data: { user } });
+  } catch (err) {
+    console.error('login error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Internal server error' } });
+  }
+});
+
+// GET /api/v1/users/logout  ← matches frontend JWTContext.logout
+app.get('/api/v1/users/logout', (_req, res) => {
+  res.status(200).json({ status: 'success' });
+});
+
+// Generate a unique referral code from a name
+const generateReferralCode = (name) => {
+  const base = (name || 'USER').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 4);
+  const rand = Math.random().toString(36).toUpperCase().slice(2, 6);
+  return `${base}${rand}`;
+};
+
+// POST /api/v1/users/register — sign up with optional referrer code
+app.post('/api/v1/users/register', async (req, res) => {
+  try {
+    const { name, email, password, referral_code: referrerCode } = req.body;
+    if (!name || !email || !password) {
+      return res.status(400).json({ status: 'error', message: { error: 'Name, email and password are required' } });
+    }
+    if (password.length < 6) {
+      return res.status(400).json({ status: 'error', message: { error: 'Password must be at least 6 characters' } });
+    }
+
+    const { rows: existing } = await query('SELECT id FROM users WHERE lower(email) = lower($1)', [email]);
+    if (existing.length > 0) {
+      return res.status(409).json({ status: 'error', message: { error: 'Email already registered' } });
+    }
+
+    let referralCode;
+    let isUnique = false;
+    while (!isUnique) {
+      referralCode = generateReferralCode(name);
+      const { rows: dupe } = await query('SELECT id FROM users WHERE referral_code = $1', [referralCode]);
+      if (dupe.length === 0) isUnique = true;
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+
+    let referredBy = null;
+    let referrerCommission = { taker: 10, maker: 5 }; // default tier-1 commission %
+
+    if (referrerCode) {
+      const { rows: [referrer] } = await query('SELECT id FROM users WHERE referral_code = $1 AND is_active = TRUE', [referrerCode]);
+      if (referrer) {
+        referredBy = referrer.id;
+      }
+    }
+
+    const { rows } = await query(
+      `INSERT INTO users (name, email, password, referral_code, referred_by, referral_stats)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       RETURNING id, name, email, referral_code, referred_by, created_at`,
+      [name, email, passwordHash, referralCode, referredBy, JSON.stringify({ total_commission_earned: 0, commission_count: 0 })]
+    );
+    const user = rows[0];
+
+    // Create referral link if referred
+    if (referredBy) {
+      await query(
+        `INSERT INTO referrals (referrer_id, referee_id, referral_code, taker_commission_pct, maker_commission_pct, tier_levels)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [referredBy, user.id, referralCode, referrerCommission.taker, referrerCommission.maker, JSON.stringify([1])]
+      );
+    }
+
+    const token = signAccessToken(toPublicUser({ ...user, referral_code: referralCode }));
+    return res.status(201).json({ status: 'success', token, data: { user: toPublicUser({ ...user, referral_code: referralCode }) } });
+  } catch (err) {
+    console.error('register error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Internal server error' } });
+  }
+});
+
+// Credit affiliate commission to a referrer when a trade fills
+async function creditReferralCommission(userId, pair, price, amount, isTaker) {
+  try {
+    const { rows: [user] } = await query('SELECT referred_by FROM users WHERE id = $1', [userId]);
+    if (!user || !user.referred_by) return;
+
+    const { rows: [ref] } = await query(
+      `SELECT taker_commission_pct, maker_commission_pct FROM referrals
+       WHERE referrer_id = $1 AND referee_id = $2 AND status = 'ACTIVE'`,
+      [user.referred_by, userId]
+    );
+    if (!ref) return;
+
+    const pct = isTaker ? ref.taker_commission_pct : ref.maker_commission_pct;
+    const commission = Number((Number(price) * Number(amount) * (pct / 100)).toFixed(8));
+    if (commission <= 0) return;
+
+    const { rows: [referrer] } = await query('SELECT referral_stats FROM users WHERE id = $1', [user.referred_by]);
+    const stats = typeof referrer.referral_stats === 'object' ? referrer.referral_stats : JSON.parse(referrer.referral_stats || '{}');
+    const newTotal = Number((Number(stats.total_commission_earned || 0) + commission).toFixed(8));
+    const newCount = Number(stats.commission_count || 0) + 1;
+
+    await query(
+      `UPDATE users SET referral_stats = $1 WHERE id = $2`,
+      [JSON.stringify({ ...stats, total_commission_earned: newTotal, commission_count: newCount }), user.referred_by]
+    );
+
+    // Credit commission to referrer's USDT balance wallet
+    const { rows: [wallet] } = await query('SELECT balances FROM wallets WHERE user_id = $1', [user.referred_by]);
+    if (wallet) {
+      const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+      const current = Number(balances.USDT || 0);
+      await query(
+        `UPDATE wallets SET balances = $1, updated_at = CURRENT_TIMESTAMP WHERE user_id = $2`,
+        [JSON.stringify({ ...balances, USDT: Number((current + commission).toFixed(8)) }), user.referred_by]
+      );
+    }
+  } catch (err) {
+    console.error('credit referral commission error:', err.message);
+  }
+}
+
+// ── JWT auth middleware ────────────────────────────────────────────
+const SUPPORTED_COINS = ['btc', 'eth', 'bnb', 'sol', 'usdt', 'usdc', 'busd', 'algo', 'ada', 'matic', 'shib', 'avax', 'near', 'trx', 'uni', 'cake'];
+
+// ── Order book & supported pairs ────────────────────────────────────
+const ORDER_BOOK = {};
+const STOP_BOOK = {};   // pending stop/trailing orders keyed by pair → { buy: [], sell: [] }
+
+const INITIAL_PAIRS = ['BTC/USDT', 'ETH/USDT', 'BNB/USDT'];
+INITIAL_PAIRS.forEach(pair => {
+  if (!ORDER_BOOK[pair]) {
+    ORDER_BOOK[pair] = { bids: [], asks: [] };
+  }
+  if (!STOP_BOOK[pair]) {
+    STOP_BOOK[pair] = { buy: [], sell: [] };
+  }
+});
+
+const SUPPORTED_PAIRS = ['BTC/USDT', 'ETH/USDT', 'BNB/USDT'];
+
+const VALID_TYPES = ['limit', 'market', 'stop_limit', 'stop_market', 'trailing_stop', 'iceberg'];
+const VALID_TIF = ['GTC', 'IOC', 'FOK', 'DAY'];
+
+function isValidPair(pair) {
+  return SUPPORTED_PAIRS.includes(pair);
+}
+
+// ── Advanced-order helpers ────────────────────────────────────────
+
+// Cancel an OCO partner order when one side fills
+async function cancelOcoPartner(orderId) {
+  const { rows: [order] } = await query(
+    `SELECT oco_partner_order_id FROM orders WHERE id = $1`,
+    [orderId]
+  );
+  if (!order || !order.oco_partner_order_id) return;
+  await query(
+    `UPDATE orders SET status = 'CANCELLED' WHERE id = $1 AND status = 'PENDING'`,
+    [order.oco_partner_order_id]
+  );
+}
+
+// Evaluate stop/trailing triggers against a current mark price for a pair
+function evaluateStopTriggers(pair, markPrice) {
+  const book = STOP_BOOK[pair];
+  if (!book) return [];
+
+  const triggered = [];
+  for (const side of ['buy', 'sell']) {
+    for (let i = book[side].length - 1; i >= 0; i--) {
+      const o = book[side][i];
+      let hit = false;
+      if (side === 'buy') {
+        // Buy stop triggers when price rises to trigger_price
+        hit = markPrice >= o.trigger_price;
+      } else {
+        // Sell stop triggers when price falls to trigger_price
+        hit = markPrice <= o.trigger_price;
+      }
+      if (hit) triggered.push(o);
+    }
+  }
+  return triggered;
+}
+
+// ── Order creation (persisted to DB, with simple matching) ────────
+async function createOrder(userId, { pair, side, type, price, amount, time_in_force = 'GTC', trigger_price, oco_partner_order_id, trailing_amount, display_quantity }) {
+  if (!isValidPair(pair)) {
+    throw new Error(`Unsupported pair: ${pair}`);
+  }
+  if (!['buy','sell'].includes(side)) {
+    throw new Error('Invalid side');
+  }
+  if (!VALID_TYPES.includes(type)) {
+    throw new Error('Invalid order type');
+  }
+  if (!VALID_TIF.includes(time_in_force)) {
+    throw new Error('Invalid time_in_force');
+  }
+  if (!amount || amount <= 0) {
+    throw new Error('Amount required and must be > 0');
+  }
+  if (type === 'limit' && !price) {
+    throw new Error('Price required for limit orders');
+  }
+  if ((type === 'stop_limit' || type === 'stop_market' || type === 'trailing_stop') && trigger_price == null) {
+    throw new Error('trigger_price required for stop orders');
+  }
+
+  let filled = 0;
+  let status = 'PENDING';
+  let resolvedPrice = price;
+  let resolvedTrigger = trigger_price ? Number(trigger_price) : null;
+
+  // Market order: take liquidity — record as fully filled at price
+  if (type === 'market' || type === 'stop_market') {
+    filled = Number(amount);
+    status = 'FILLED';
+  }
+
+  // Persist to DB
+  const { rows } = await query(
+    `INSERT INTO orders (user_id, pair, side, type, price, amount, filled, status, time_in_force, trigger_price, oco_partner_order_id, trailing_amount, display_quantity)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+     RETURNING id, user_id, pair, side, type, price, amount, filled, status, time_in_force, trigger_price, oco_partner_order_id, trailing_amount, display_quantity, created_at`,
+    [userId, pair, side, type, price, amount, filled, status, time_in_force, resolvedTrigger, oco_partner_order_id || null, trailing_amount ? Number(trailing_amount) : null, display_quantity ? Number(display_quantity) : null]
+  );
+  const order = rows[0];
+
+  // Iceberg: only display_quantity is visible; rest stays hidden
+  const visibleQty = (type === 'iceberg' && display_quantity) ? Math.min(Number(display_quantity), Number(amount)) : Number(amount);
+
+  // Resting limit / iceberg order → add to ORDER_BOOK and broadcast
+  if ((type === 'limit' || type === 'iceberg') && status === 'PENDING') {
+    const level = [Number(resolvedPrice), visibleQty];
+    const book = ORDER_BOOK[pair];
+    if (side === 'buy') {
+      book.bids.push(level);
+    } else {
+      book.asks.push(level);
+    }
+    broadcastOrderBook(pair);
+  }
+
+  // Stop / trailing-stop orders rest in STOP_BOOK until triggered
+  if ((type === 'stop_limit' || type === 'stop_market' || type === 'trailing_stop') && status === 'PENDING') {
+    const entry = {
+      id: order.id,
+      userId,
+      side,
+      type,
+      price: resolvedPrice,
+      amount: Number(amount),
+      trigger_price: resolvedTrigger,
+      trailing_amount: trailing_amount ? Number(trailing_amount) : null,
+      high_water_mark: side === 'buy' ? resolvedTrigger : null,
+      low_water_mark: side === 'sell' ? resolvedTrigger : null,
+      ocoPartnerId: oco_partner_order_id || null,
+    };
+    STOP_BOOK[pair][side].push(entry);
+  }
+
+  // If fully filled, create a trade record and cancel OCO partner
+  if (status === 'FILLED' && filled > 0) {
+    const tradePrice = price || (PRICE_FEED[pair] || 0);
+    await query(
+      `INSERT INTO trades (buy_order_id, sell_order_id, pair, price, amount)
+       VALUES (
+         CASE WHEN $3 = 'buy' THEN $1 ELSE NULL END,
+         CASE WHEN $3 = 'sell' THEN $1 ELSE NULL END,
+         $2,
+         (CASE WHEN $5 IS NOT NULL THEN $5 ELSE (SELECT price FROM orders WHERE id = $1 END)),
+         $6
+       )`,
+      [order.id, pair, side, tradePrice, amount]
+    );
+    await creditReferralCommission(userId, pair, tradePrice, amount, type === 'market' || type === 'stop_market');
+    if (oco_partner_order_id) {
+      await cancelOcoPartner(order.id);
+    }
+  }
+
+  return order;
+}
+
+// ── Redis rate limiting ──────────────────────────────────────────────
+// 60 requests per minute per IP (auth endpoints), 120 per minute otherwise
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const RATE_LIMIT_AUTH = 60;
+const RATE_LIMIT_DEFAULT = 120;
+
+const rateLimit = async (req, res, next) => {
+  if (redisDown) return next(); // fail open when Redis is unavailable
+  try {
+    const key = `rl:${req.ip}:${req.route ? req.route.path : req.path}`;
+    const limit = req.path.includes('/auth') || req.path.includes('/login') ? RATE_LIMIT_AUTH : RATE_LIMIT_DEFAULT;
+    const current = await redis.incr(key);
+    if (current === 1) {
+      await redis.expire(key, Math.ceil(RATE_LIMIT_WINDOW_MS / 1000));
+    }
+    const remaining = Math.max(0, limit - current);
+    res.set('RateLimit-Limit', String(limit));
+    res.set('RateLimit-Remaining', String(remaining));
+    res.set('RateLimit-Reset', String(Math.ceil(Date.now() / 1000) + RATE_LIMIT_WINDOW_MS / 1000));
+    if (current > limit) {
+      return res.status(429).json({ status: 'error', message: { error: 'Too many requests, please try again later' } });
+    }
+    next();
+  } catch {
+    next(); // fail open
+  }
+};
+
+app.use(rateLimit);
+
+const auth = (req, res, next) => {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ status: 'error', message: { error: 'Unauthorized' } });
+  try {
+    req.user = jwt.verify(token, process.env.JWT_SECRET);
+    next();
+  } catch {
+    res.status(401).json({ status: 'error', message: { error: 'Invalid or expired token' } });
+  }
+};
+
+// API Key authentication middleware
+const apiAuth = async (req, res, next) => {
+  try {
+    const apiKey = req.headers['x-api-key'] || '';
+    const apiSignature = req.headers['x-api-signature'] || '';
+    const apiTimestamp = req.headers['x-api-timestamp'] || '';
+
+    if (!apiKey || !apiSignature || !apiTimestamp) {
+      return res.status(401).json({ status: 'error', message: { error: 'Missing API headers' } });
+    }
+
+    // Verify timestamp (within 5 minutes)
+    const timestamp = parseInt(apiTimestamp);
+    const now = Math.floor(Date.now() / 1000);
+    if (Math.abs(now - timestamp) > 300) {
+      return res.status(401).json({ status: 'error', message: { error: 'Invalid timestamp' } });
+    }
+
+    // Find API key
+    const { rows: [apiKeyRow] } = await query(
+      `SELECT * FROM api_keys WHERE key_id = $1 AND is_active = true`,
+      [apiKey]
+    );
+
+    if (!apiKeyRow) {
+      return res.status(401).json({ status: 'error', message: { error: 'Invalid API key' } });
+    }
+
+    // Update last_used
+    await query(
+      `UPDATE api_keys SET last_used = NOW() WHERE id = $1`,
+      [apiKeyRow.id]
+    );
+
+    // Verify IP whitelist
+    const clientIP = req.ip || req.connection.remoteAddress;
+    if (apiKeyRow.ip_whitelist.length > 0 && !apiKeyRow.ip_whitelist.includes(clientIP)) {
+      return res.status(401).json({ status: 'error', message: { error: 'IP not whitelisted' } });
+    }
+
+    // Generate expected signature
+    const method = req.method;
+    const path = req.path;
+    const body = JSON.stringify(req.body || {});
+    const message = `${method}\n${path}\n${apiTimestamp}\n${body}`;
+    const expectedSignature = crypto
+      .createHmac('sha256', apiKeyRow.secret_key)
+      .update(message)
+      .digest('hex');
+
+    // Verify signature
+    if (apiSignature !== expectedSignature) {
+      return res.status(401).json({ status: 'error', message: { error: 'Invalid signature' } });
+    }
+
+    // Attach API key user to request
+    req.user = { id: apiKeyRow.user_id };
+    next();
+  } catch (err) {
+    console.error('API auth error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Authentication failed' } });
+  }
+};
+
+// GET /api/v1/referrals — current user's referral stats & tree
+app.get('/api/v1/referrals', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows: [user] } = await query('SELECT referral_code, referred_by, referral_stats FROM users WHERE id = $1', [userId]);
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    }
+
+    const { rows: referees } = await query(
+      `SELECT r.id, r.name, r.email, r.created_at, f.taker_commission_pct, f.maker_commission_pct
+       FROM users r
+       JOIN referrals f ON f.referee_id = r.id
+       WHERE f.referrer_id = $1 AND f.status = 'ACTIVE'`,
+      [userId]
+    );
+
+    const stats = typeof user.referral_stats === 'object' ? user.referral_stats : JSON.parse(user.referral_stats || '{}');
+
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        referral_code: user.referral_code,
+        referred_by: user.referred_by,
+        total_commission_earned: stats.total_commission_earned || 0,
+        commission_count: stats.commission_count || 0,
+        referees,
+      },
+    });
+  } catch (err) {
+    console.error('referrals error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch referrals' } });
+  }
+});
+
+// GET /api/v1/wallets/getBalance  ← dashboard balance cards
+app.get('/api/v1/wallets/getBalance', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    let { rows } = await query('SELECT * FROM wallets WHERE user_id = $1', [userId]);
+    if (rows.length === 0) {
+      rows = [{
+        id: 0,
+        user_id: userId,
+        balances: Object.fromEntries(SUPPORTED_COINS.map((c) => [c, 0])),
+        total_deposited: 0,
+        total_withdrawn: 0,
+      }];
+    }
+    res.status(200).json({ status: 'success', data: { balance: rows[0] } });
+  } catch (err) {
+    console.error('getBalance error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch balance' } });
+  }
+});
+
+// ── Internal Friendly Transfers #14 ───────────────────────────────────
+// Instant, fee-free peer-to-peer transfer between users by email/username/QR handle.
+// Debits sender wallet and credits recipient wallet atomically inside a DB transaction,
+// with a transaction record logged for both parties.
+app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const senderId = req.user.id;
+    const { recipient, coin, amount } = req.body;
+
+    if (!recipient || !coin || !amount || amount <= 0) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'recipient, coin and positive amount are required' },
+      });
+    }
+
+    const normalizedCoin = coin.toUpperCase();
+
+    // Resolve recipient by email, username (name), or QR handle.
+    const { rows: [recipientUser] } = await query(
+      `SELECT id, name, email FROM users
+       WHERE lower(email) = lower($1) OR lower(name) = lower($1)
+       LIMIT 1`,
+      [recipient.trim()]
+    );
+    if (!recipientUser) {
+      return res.status(404).json({
+        status: 'error',
+        message: { error: 'Recipient not found' },
+      });
+    }
+
+    if (recipientUser.id === senderId) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'Cannot transfer to yourself' },
+      });
+    }
+
+    await client.query('BEGIN');
+
+    // Lock sender wallet row for the duration of the transaction
+    const { rows: [senderWallet] } = await client.query(
+      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [senderId]
+    );
+    if (!senderWallet) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        status: 'error',
+        message: { error: 'Sender wallet not found' },
+      });
+    }
+
+    const senderBalances = typeof senderWallet.balances === 'object'
+      ? senderWallet.balances
+      : JSON.parse(senderWallet.balances || '{}');
+    const senderBalance = Number(senderBalances[normalizedCoin] || 0);
+    if (senderBalance < Number(amount)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'Insufficient balance' },
+      });
+    }
+
+    // Lock recipient wallet row
+    const { rows: [recipientWallet] } = await client.query(
+      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [recipientUser.id]
+    );
+    if (!recipientWallet) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        status: 'error',
+        message: { error: 'Recipient wallet not found' },
+      });
+    }
+
+    const recipientBalances = typeof recipientWallet.balances === 'object'
+      ? recipientWallet.balances
+      : JSON.parse(recipientWallet.balances || '{}');
+
+    const now = new Date();
+    const transferAmount = Number(amount).toFixed(8);
+
+    // Debit sender, credit recipient
+    await client.query(
+      `UPDATE wallets
+       SET balances = $1, updated_at = $2
+       WHERE user_id = $3`,
+      [JSON.stringify({ ...senderBalances, [normalizedCoin]: Number((senderBalance - transferAmount).toFixed(8)) }), now, senderId]
+    );
+    await client.query(
+      `UPDATE wallets
+       SET balances = $1, updated_at = $2
+       WHERE user_id = $3`,
+      [JSON.stringify({ ...recipientBalances, [normalizedCoin]: Number((Number(recipientBalances[normalizedCoin] || 0) + transferAmount).toFixed(8)) }), now, recipientUser.id]
+    );
+
+    // Log the transfer for both parties
+    await client.query(
+      `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
+       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, $5, $5)`,
+      [senderId, normalizedCoin, transferAmount, JSON.stringify({ direction: 'sent', counterparty_id: recipientUser.id, counterparty: recipientUser.email }), now]
+    );
+    await client.query(
+      `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
+       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, $5, $5)`,
+      [recipientUser.id, normalizedCoin, transferAmount, JSON.stringify({ direction: 'received', counterparty_id: senderId, counterparty: req.user.email }), now]
+    );
+
+    await client.query('COMMIT');
+
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        id: null,
+        coin: normalizedCoin,
+        amount: transferAmount,
+        status: 'COMPLETED',
+        to: recipientUser.email,
+        created_at: now.toISOString(),
+      },
+    });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore rollback errors */ }
+    console.error('transfer error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to process transfer' } });
+  } finally {
+    client.release();
+  }
+});
+
+// ── Staking endpoints (#13) ───────────────────────────────────────
+// GET /api/v1/staking/plans — list available staking plans
+app.get('/api/v1/staking/plans', auth, async (_req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, coin, type, apy, min_amount, lock_period_days, early_withdrawal_penalty_pct, is_active
+       FROM staking_plans
+       WHERE is_active = TRUE
+       ORDER BY coin, type`
+    );
+    return res.status(200).json({ status: 'success', data: { plans: rows } });
+  } catch (err) {
+    console.error('staking plans error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch staking plans' } });
+  }
+});
+
+// POST /api/v1/staking/stake — stake funds from wallet into a plan
+app.post('/api/v1/staking/stake', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const userId = req.user.id;
+    const { coin, amount, plan_id } = req.body;
+
+    if (!coin || !amount || amount <= 0 || !plan_id) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'coin, positive amount and plan_id are required' },
+      });
+    }
+
+    const normalizedCoin = coin.toUpperCase();
+
+    // Fetch the staking plan
+    const { rows: [plan] } = await query(
+      `SELECT id, coin, type, apy, min_amount, lock_period_days, early_withdrawal_penalty_pct
+       FROM staking_plans WHERE id = $1 AND is_active = TRUE`,
+      [plan_id]
+    );
+    if (!plan) {
+      return res.status(404).json({
+        status: 'error',
+        message: { error: 'Staking plan not found or inactive' },
+      });
+    }
+
+    if (plan.coin !== normalizedCoin) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: `Coin mismatch: plan is for ${plan.coin}` },
+      });
+    }
+
+    if (Number(amount) < Number(plan.min_amount)) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: `Minimum stake amount is ${plan.min_amount} ${normalizedCoin}` },
+      });
+    }
+
+    await client.query('BEGIN');
+
+    // Lock sender wallet row
+    const { rows: [wallet] } = await client.query(
+      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [userId]
+    );
+    if (!wallet) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        status: 'error',
+        message: { error: 'Wallet not found' },
+      });
+    }
+
+    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+    const currentBalance = Number(balances[normalizedCoin] || 0);
+    const stakeAmount = Number(amount).toFixed(8);
+
+    if (currentBalance < Number(stakeAmount)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'Insufficient balance' },
+      });
+    }
+
+    // Compute reward rate per hour from APY
+    const rewardRatePerHour = Number((Number(plan.apy) / 100 / 365 / 24).toFixed(10));
+    const lockedUntil = plan.type === 'locked'
+      ? new Date(Date.now() + Number(plan.lock_period_days) * 24 * 60 * 60 * 1000)
+      : null;
+
+    // Debit wallet
+    await client.query(
+      `UPDATE wallets
+       SET balances = $1, updated_at = $2
+       WHERE user_id = $3`,
+      [JSON.stringify({ ...balances, [normalizedCoin]: Number((currentBalance - Number(stakeAmount)).toFixed(8)) }), new Date(), userId]
+    );
+
+    // Create user stake
+    const { rows: [stake] } = await client.query(
+      `INSERT INTO user_stakes (user_id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active',NOW(),NOW())
+       RETURNING id, user_id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at`,
+      [userId, normalizedCoin, plan.type, stakeAmount, plan.apy, lockedUntil, rewardRatePerHour, 0]
+    );
+
+    // Log the stake as a transaction
+    await client.query(
+      `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
+       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, NOW(), NOW())`,
+      [userId, normalizedCoin, stakeAmount, JSON.stringify({ direction: 'staked', plan_id: plan.id, plan_type: plan.type, apy: plan.apy })]
+    );
+
+    await client.query('COMMIT');
+
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        id: stake.id,
+        coin: stake.coin,
+        type: stake.type,
+        amount: stake.amount,
+        apy: stake.apy,
+        locked_until: stake.locked_until,
+        status: stake.status,
+        created_at: stake.created_at,
+      },
+    });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('stake error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to stake funds' } });
+  } finally {
+    client.release();
+  }
+});
+
+// GET /api/v1/staking/positions — list user's active staking positions
+app.get('/api/v1/staking/positions', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows } = await query(
+      `SELECT id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at, updated_at
+       FROM user_stakes
+       WHERE user_id = $1 AND status = 'active'
+       ORDER BY created_at DESC`,
+      [userId]
+    );
+    return res.status(200).json({ status: 'success', data: { positions: rows } });
+  } catch (err) {
+    console.error('staking positions error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch staking positions' } });
+  }
+});
+
+// POST /api/v1/staking/unstake — unstake funds back to wallet
+app.post('/api/v1/staking/unstake', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const userId = req.user.id;
+    const { stake_id } = req.body;
+
+    if (!stake_id) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'stake_id is required' },
+      });
+    }
+
+    await client.query('BEGIN');
+
+    // Lock the stake row
+    const { rows: [stake] } = await client.query(
+      `SELECT * FROM user_stakes WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [stake_id, userId]
+    );
+    if (!stake) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        status: 'error',
+        message: { error: 'Stake not found' },
+      });
+    }
+
+    if (stake.status !== 'active') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'Stake is not active' },
+      });
+    }
+
+    const normalizedCoin = stake.coin;
+    const stakeAmount = Number(stake.amount);
+    const accumulatedReward = Number(stake.accumulated_reward || 0);
+
+    // Compute early withdrawal penalty for locked stakes unlocked before lock period ends
+    let penaltyPct = 0;
+    let payoutAmount = stakeAmount + accumulatedReward;
+
+    if (stake.type === 'locked' && stake.locked_until && new Date() < new Date(stake.locked_until)) {
+      const { rows: [plan] } = await query(
+        `SELECT early_withdrawal_penalty_pct FROM staking_plans WHERE coin = $1 AND type = 'locked' LIMIT 1`,
+        [normalizedCoin]
+      );
+      if (plan) {
+        penaltyPct = Number(plan.early_withdrawal_penalty_pct || 0);
+        const penalty = Number((stakeAmount * (penaltyPct / 100)).toFixed(8));
+        payoutAmount = Number((stakeAmount + accumulatedReward - penalty).toFixed(8));
+      }
+    }
+
+    // Lock user's wallet
+    const { rows: [wallet] } = await client.query(
+      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [userId]
+    );
+    if (!wallet) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        status: 'error',
+        message: { error: 'Wallet not found' },
+      });
+    }
+
+    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+
+    // Credit wallet back (principal + reward - penalty)
+    await client.query(
+      `UPDATE wallets
+       SET balances = $1, updated_at = $2
+       WHERE user_id = $3`,
+      [JSON.stringify({ ...balances, [normalizedCoin]: Number((Number(balances[normalizedCoin] || 0) + payoutAmount).toFixed(8)) }), new Date(), userId]
+    );
+
+    // Mark stake as unstaked
+    await client.query(
+      `UPDATE user_stakes SET status = 'unstaked', updated_at = NOW() WHERE id = $1`,
+      [stake_id]
+    );
+
+    // Log the unstake transaction
+    await client.query(
+      `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
+       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, NOW(), NOW())`,
+      [userId, normalizedCoin, Number(payoutAmount).toFixed(8), JSON.stringify({ direction: 'unstaked', stake_id, principal: stakeAmount, reward: accumulatedReward, penalty_pct: penaltyPct })]
+    );
+
+    await client.query('COMMIT');
+
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        id: stake_id,
+        coin: normalizedCoin,
+        amount: Number(stakeAmount).toFixed(8),
+        reward: Number(accumulatedReward).toFixed(8),
+        penalty_pct: penaltyPct,
+        payout: Number(payoutAmount).toFixed(8),
+        status: 'unstaked',
+      },
+    });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('unstake error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to unstake funds' } });
+  } finally {
+    client.release();
+  }
+});
+
+// ── Order endpoints ───────────────────────────────────────────────
+
+// POST /api/v1/orders — submit a new limit or market order
+app.post('/api/v1/orders', auth, async (req, res) => {
+  try {
+    const { pair, side, type, price, amount } = req.body;
+    const userId = req.user.id;
+
+    const order = await createOrder(userId, { pair, side, type, price, amount });
+
+    res.status(200).json({
+      status: 'success',
+      data: {
+        id: order.id,
+        pair: order.pair,
+        side: order.side,
+        type: order.type,
+        price: order.price,
+        amount: order.amount,
+        filled: order.filled,
+        status: order.status,
+        created_at: order.created_at,
+      },
+    });
+  } catch (err) {
+    console.error('order error:', err.message);
+    res.status(400).json({ status: 'error', message: { error: err.message } });
+  }
+});
+
+// GET /api/v1/orders — list user's orders with optional filters
+app.get('/api/v1/orders', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    let { pair, status: statusQuery, type: typeQuery } = req.query;
+
+    let q = `SELECT id, pair, side, type, price, amount, filled, status, created_at FROM orders WHERE user_id = $1`;
+    const params = [userId];
+
+    if (pair) {
+      q += ` AND pair = $${params.length + 1}`;
+      params.push(pair);
+    }
+    if (statusQuery) {
+      q += ` AND status = $${params.length + 1}`;
+      params.push(statusQuery);
+    }
+    if (typeQuery) {
+      q += ` AND type = $${params.length + 1}`;
+      params.push(typeQuery);
+    }
+
+    q += ` ORDER BY created_at DESC`;
+
+    const { rows } = await query(q, params);
+
+    res.status(200).json({
+      status: 'success',
+      data: { orders: rows },
+    });
+  } catch (err) {
+    console.error('list orders error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch orders' } });
+  }
+});
+
+// GET /api/v1/orders/:id — get single order + related trades
+app.get('/api/v1/orders/:id', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+
+    const { rows: [order] } = await query(
+      `SELECT id, pair, side, type, price, amount, filled, status, created_at FROM orders WHERE id = $1 AND user_id = $2`,
+      [id, userId]
+    );
+
+    if (!order) {
+      return res.status(404).json({ status: 'error', message: { error: 'Order not found' } });
+    }
+
+    // Fetch related trades
+    const { rows: trades } = await query(
+      `SELECT id, pair, price, amount, created_at FROM trades
+       WHERE buy_order_id = $1 OR sell_order_id = $1`,
+      [id]
+    );
+
+    res.status(200).json({
+      status: 'success',
+      data: {
+        order,
+        trades,
+      },
+    });
+  } catch (err) {
+    console.error('get order error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch order' } });
+  }
+});
+
+// DELETE /api/v1/orders/:id — cancel an open order
+app.delete('/api/v1/orders/:id', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+
+    const { rows: [order] } = await query(
+      `SELECT id, status FROM orders WHERE id = $1 AND user_id = $2`,
+      [id, userId]
+    );
+
+    if (!order) {
+      return res.status(404).json({ status: 'error', message: { error: 'Order not found' } });
+    }
+
+    if (order.status !== 'PENDING') {
+      return res.status(400).json({ status: 'error', message: { error: 'Cannot cancel non-pending order' } });
+    }
+
+    // Mark cancelled in DB
+    await query(
+      `UPDATE orders SET status = 'CANCELLED' WHERE id = $1`,
+      [id]
+    );
+
+    // Remove from ORDER_BOOK if resting limit order
+    const { rows: [orderRow] } = await query(
+      `SELECT pair, side, price, type FROM orders WHERE id = $1`,
+      [id]
+    );
+    if (orderRow) {
+      if (orderRow.type === 'limit' || orderRow.type === 'iceberg') {
+        const book = ORDER_BOOK[orderRow.pair];
+        if (book) {
+          const sideBook = orderRow.side === 'buy' ? book.bids : book.asks;
+          const idx = sideBook.findIndex(([p]) => p === Number(orderRow.price));
+          if (idx !== -1) sideBook.splice(idx, 1);
+          broadcastOrderBook(orderRow.pair);
+        }
+      }
+      // Remove from STOP_BOOK if resting stop/trailing order
+      const stopBook = STOP_BOOK[orderRow.pair];
+      if (stopBook) {
+        const sideBook = stopBook[orderRow.side === 'buy' ? 'buy' : 'sell'];
+        const sidx = sideBook.findIndex(o => o.id === Number(id));
+        if (sidx !== -1) sideBook.splice(sidx, 1);
+      }
+    }
+
+    res.status(200).json({
+      status: 'success',
+      data: { id, status: 'CANCELLED' },
+    });
+  } catch (err) {
+    console.error('cancel order error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to cancel order' } });
+  }
+});
+
+// ── KYC/AML endpoints ─────────────────────────────────────────────
+// GET /api/v1/kyc — current user's KYC status
+app.get('/api/v1/kyc', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows: [user] } = await query(
+      `SELECT kyc_level, kyc_status FROM users WHERE id = $1`,
+      [userId]
+    );
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    }
+    res.status(200).json({
+      status: 'success',
+      data: {
+        kyc_level: user.kyc_level,
+        kyc_status: user.kyc_status || {},
+      },
+    });
+  } catch (err) {
+    console.error('kyc status error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC status' } });
+  }
+});
+
+// POST /api/v1/kyc — submit KYC documents
+app.post('/api/v1/kyc', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { documentType, documentData, countryCode, dateOfBirth } = req.body;
+
+    if (!documentType || !documentData) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'documentType and documentData are required' },
+      });
+    }
+
+    // Persist KYC submission and update kyc_level to 'verified' (mock flow)
+    await query(
+      `UPDATE users SET kyc_level = 'verified',
+       kyc_status = jsonb_build_object(
+         'documentType', $1,
+         'countryCode', $2,
+         'dateOfBirth', $3,
+         'verifiedAt', NOW()
+       )
+       WHERE id = $4`,
+      [documentType, countryCode || null, dateOfBirth || null, userId]
+    );
+
+    const { rows: [updated] } = await query(
+      `SELECT kyc_level, kyc_status FROM users WHERE id = $1`,
+      [userId]
+    );
+
+    res.status(200).json({
+      status: 'success',
+      data: updated,
+    });
+  } catch (err) {
+    console.error('kyc submit error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to submit KYC' } });
+  }
+});
+
+// ── Deposit & Withdrawal endpoints ──────────────────────────────────
+// GET /api/v1/wallets/getBalance  ← already defined above
+// GET /api/v1/deposits — list user's deposits
+app.get('/api/v1/deposits', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    let { coin, status: statusQuery } = req.query;
+
+    let q = `SELECT id, coin, amount, fee, address, txid, status, created_at FROM transactions WHERE user_id = $1 AND type = 'DEPOSIT'`;
+    const params = [userId];
+
+    if (coin) {
+      q += ` AND coin = $${params.length + 1}`;
+      params.push(coin);
+    }
+    if (statusQuery) {
+      q += ` AND status = $${params.length + 1}`;
+      params.push(statusQuery);
+    }
+
+    q += ` ORDER BY created_at DESC`;
+
+    const { rows } = await query(q, params);
+
+    res.status(200).json({
+      status: 'success',
+      data: { deposits: rows },
+    });
+  } catch (err) {
+    console.error('list deposits error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch deposits' } });
+  }
+});
+
+// POST /api/v1/deposits — submit a new deposit (create pending transaction record)
+app.post('/api/v1/deposits', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { coin, amount, address } = req.body;
+
+    if (!coin || !amount || amount <= 0) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'coin and positive amount are required' },
+      });
+    }
+
+    const { rows } = await query(
+      `INSERT INTO transactions (user_id, coin, amount, address, status)
+       VALUES ($1,$2,$3,'pending', $4)
+       RETURNING id, user_id, coin, amount, address, status, created_at`,
+      [userId, coin, amount, address || null]
+    );
+
+    res.status(200).json({
+      status: 'success',
+      data: { id: rows[0].id, coin: rows[0].coin, amount: rows[0].amount, status: rows[0].status, created_at: rows[0].created_at },
+    });
+  } catch (err) {
+    console.error('create deposit error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to create deposit record' } });
+  }
+});
+
+// GET /api/v1/withdrawals — list user's withdrawals
+app.get('/api/v1/withdrawals', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    let { coin, status: statusQuery } = req.query;
+
+    let q = `SELECT id, coin, amount, fee, address, txid, status, created_at FROM transactions WHERE user_id = $1 AND type = 'WITHDRAWAL'`;
+    const params = [userId];
+
+    if (coin) {
+      q += ` AND coin = $${params.length + 1}`;
+      params.push(coin);
+    }
+    if (statusQuery) {
+      q += ` AND status = $${params.length + 1}`;
+      params.push(statusQuery);
+    }
+
+    q += ` ORDER BY created_at DESC`;
+
+    const { rows } = await query(q, params);
+
+    res.status(200).json({
+      status: 'success',
+      data: { withdrawals: rows },
+    });
+  } catch (err) {
+    console.error('list withdrawals error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch withdrawals' } });
+  }
+});
+
+// POST /api/v1/withdrawals — submit a withdrawal request
+app.post('/api/v1/withdrawals', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { coin, amount, address } = req.body;
+
+    if (!coin || !amount || amount <= 0) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'coin and positive amount are required' },
+      });
+    }
+
+    if (!address) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'address is required' },
+      });
+    }
+
+    // Mock withdrawal: create pending record
+    const { rows } = await query(
+      `INSERT INTO transactions (user_id, coin, amount, address, status)
+       VALUES ($1,$2,$3,$4,'pending')
+       RETURNING id, user_id, coin, amount, address, status, created_at`,
+      [userId, coin, amount, address]
+    );
+
+    res.status(200).json({
+      status: 'success',
+      data: { id: rows[0].id, coin: rows[0].coin, amount: rows[0].amount, address: rows[0].address, status: rows[0].status, created_at: rows[0].created_at },
+    });
+  } catch (err) {
+    console.error('create withdrawal error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to create withdrawal record' } });
+  }
+});
+
+// ── API Key Management endpoints ──────────────────────────────────
+// POST /api/v1/api-keys — create a new API key
+app.post('/api/v1/api-keys', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { name, ip_whitelist = [], permissions = ['read'] } = req.body;
+
+    if (!name) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'name is required' },
+      });
+    }
+
+    // Generate API key pair
+    const keyId = crypto.randomBytes(32).toString('hex');
+    const secretKey = crypto.randomBytes(64).toString('hex');
+
+    // Store API key
+    const { rows: [apiKey] } = await query(
+      `INSERT INTO api_keys (user_id, key_id, secret_key, name, ip_whitelist, permissions)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, key_id, name, ip_whitelist, permissions, is_active, created_at`,
+      [userId, keyId, secretKey, name, ip_whitelist, permissions]
+    );
+
+    // Only return key_id and secret_key once
+    res.status(201).json({
+      status: 'success',
+      data: {
+        key_id: apiKey.key_id,
+        secret_key: secretKey,
+        name: apiKey.name,
+        permissions: apiKey.permissions,
+        created_at: apiKey.created_at,
+      },
+    });
+  } catch (err) {
+    console.error('create API key error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to create API key' } });
+  }
+});
+
+// GET /api/v1/api-keys — list user's API keys
+app.get('/api/v1/api-keys', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows } = await query(
+      `SELECT id, key_id, name, ip_whitelist, permissions, last_used, is_active, created_at
+       FROM api_keys
+       WHERE user_id = $1
+       ORDER BY created_at DESC`,
+      [userId]
+    );
+
+    // Remove secret key from response
+    const safeKeys = rows.map(key => ({
+      id: key.id,
+      key_id: key.key_id,
+      name: key.name,
+      ip_whitelist: key.ip_whitelist,
+      permissions: key.permissions,
+      last_used: key.last_used,
+      is_active: key.is_active,
+      created_at: key.created_at,
+    }));
+
+    res.status(200).json({
+      status: 'success',
+      data: { api_keys: safeKeys },
+    });
+  } catch (err) {
+    console.error('list API keys error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch API keys' } });
+  }
+});
+
+// DELETE /api/v1/api-keys/:id — delete an API key
+app.delete('/api/v1/api-keys/:id', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+
+    const { rows: [apiKey] } = await query(
+      `SELECT id FROM api_keys WHERE id = $1 AND user_id = $2`,
+      [id, userId]
+    );
+
+    if (!apiKey) {
+      return res.status(404).json({ status: 'error', message: { error: 'API key not found' } });
+    }
+
+    await query(`DELETE FROM api_keys WHERE id = $1`, [id]);
+
+    res.status(200).json({
+      status: 'success',
+      data: { id, deleted: true },
+    });
+  } catch (err) {
+    console.error('delete API key error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to delete API key' } });
+  }
+});
+
+// ── API Key authentication middleware (already defined above)
+
+// ── Protected API endpoints (using apiAuth middleware) ───────────────
+// Example: GET /api/v1/balance (accessible via API key)
+app.get('/api/v1/balance', apiAuth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows: [wallet] } = await query(
+      `SELECT * FROM wallets WHERE user_id = $1`,
+      [userId]
+    );
+
+    res.status(200).json({
+      status: 'success',
+      data: wallet ? { balance: wallet.balances } : { balance: {} },
+    });
+  } catch (err) {
+    console.error('API balance error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch balance' } });
+  }
+});
+
+// GET /api/v1/orderbook/:pair — best bid/ask depth
+app.get('/api/v1/orderbook/:pair', (req, res) => {
+  const pair = req.params.pair;
+
+  if (!SUPPORTED_PAIRS.includes(pair)) {
+    return res.status(400).json({ status: 'error', message: { error: `Unsupported pair: ${pair}` } });
+  }
+
+  const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
+
+  const bids = book
+    .bids
+    .slice()
+    .sort((a, b) => b[0] - a[0])
+    .slice(0, 10)
+    .map(([price, amount]) => ({ price: Number(price).toFixed(8), amount: Number(amount).toFixed(4) }));
+
+  const asks = book
+    .asks
+    .slice()
+    .sort((a, b) => a[0] - b[0])
+    .slice(0, 10)
+    .map(([price, amount]) => ({ price: Number(price).toFixed(8), amount: Number(amount).toFixed(4) }));
+
+  res.status(200).json({
+    status: 'success',
+    data: { pair, bids, asks },
+  });
+});
+
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok', uptime: process.uptime() });
+});
+
+// ── Startup ────────────────────────────────────────────────────────
+async function start() {
+  try {
+    await pool.query('SELECT 1');
+    console.log('✅ PostgreSQL connected');
+  } catch (err) {
+    console.error('❌ PostgreSQL connection failed:', err.message);
+    process.exit(1);
+  }
+
+  try {
+    await initializeDatabase();
+    console.log('✅ Database tables initialized');
+  } catch (err) {
+    console.error('⚠️  Table init skipped (already initialized):', err.message);
+  }
+
+  try {
+    await redis.connect();
+  } catch {
+    // The 'error' handler above already warned; proceed without cache.
+  }
+
+  const port = Number(process.env.PORT) || 5001;
+  const server = http.createServer(app);
+
+  // ── WebSocket (Socket.io) ─────────────────────────────────────────
+  const io = new SocketIOServer(server, {
+    cors: {
+      origin: process.env.FRONTEND_URL || 'http://localhost:3000',
+      methods: ['GET', 'POST'],
+      credentials: true,
+    },
+    path: '/socket.io',
+  });
+
+  // Authenticate socket connections via JWT query param ?token=...
+  io.use((socket, next) => {
+    try {
+      const token = socket.handshake.query.token || socket.handshake.auth?.token;
+      if (!token) return next(new Error('Authentication required'));
+      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      socket.userId = decoded.id;
+      socket.role = decoded.role;
+      next();
+    } catch {
+      next(new Error('Invalid or expired token'));
+    }
+  });
+
+  // Order book namespace — clients subscribe to a trading pair
+  const nsp = io.of('/orderbook');
+
+  nsp.on('connection', (socket) => {
+    let currentPair = null;
+
+    socket.on('subscribe', (pair) => {
+      if (currentPair) socket.leave(currentPair);
+      currentPair = pair;
+      socket.join(pair);
+      // Send latest snapshot immediately
+      const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
+      socket.emit('snapshot', { pair, bids: book.bids, asks: book.asks });
+    });
+
+    socket.on('unsubscribe', () => {
+      if (currentPair) {
+        socket.leave(currentPair);
+        currentPair = null;
+      }
+    });
+
+    socket.on('disconnect', () => {
+      if (currentPair) socket.leave(currentPair);
+    });
+  });
+
+  // Broadcast order book update to all subscribers of a pair
+  const broadcastOrderBook = (pair) => {
+    const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
+    nsp.to(pair).emit('update', {
+      pair,
+      bids: book.bids.slice().sort((a, b) => b[0] - a[0]).slice(0, 10).map(([p, a]) => [Number(p).toFixed(8), Number(a).toFixed(4)]),
+      asks: book.asks.slice().sort((a, b) => a[0] - b[0]).slice(0, 10).map(([p, a]) => [Number(p).toFixed(8), Number(a).toFixed(4)]),
+      ts: Date.now(),
+    });
+  };
+
+  // Price feed namespace — simulated ticker updates
+  const priceNsp = io.of('/prices');
+  const PRICE_FEED = {
+    'BTC/USDT': 97250.50,
+    'ETH/USDT': 3450.25,
+    'BNB/USDT': 595.30,
+  };
+
+  priceNsp.on('connection', (socket) => {
+    socket.join('ticker');
+  });
+
+  // Simulate price ticks every 2 seconds
+  setInterval(async () => {
+    for (const pair of Object.keys(PRICE_FEED)) {
+      const drift = (Math.random() - 0.5) * 0.004; // ±0.2%
+      PRICE_FEED[pair] = Number((PRICE_FEED[pair] * (1 + drift)).toFixed(2));
+    }
+    priceNsp.to('ticker').emit('tick', Object.entries(PRICE_FEED).map(([pair, price]) => ({ pair, price })));
+
+    // Evaluate stop / trailing-stop triggers against latest mark prices
+    for (const pair of Object.keys(PRICE_FEED)) {
+      const markPrice = PRICE_FEED[pair];
+      const triggered = evaluateStopTriggers(pair, markPrice);
+      for (const o of triggered) {
+        // Remove from STOP_BOOK
+        const book = STOP_BOOK[pair];
+        if (book) {
+          const sideBook = book[o.side];
+          const idx = sideBook.findIndex(x => x.id === o.id);
+          if (idx !== -1) sideBook.splice(idx, 1);
+        }
+        // Mark the order triggered in DB
+        await query(
+          `UPDATE orders SET status = 'TRIGGERED' WHERE id = $1 AND status = 'PENDING'`,
+          [o.id]
+        );
+
+        if (o.type === 'stop_market') {
+          // Fire as a market order immediately
+          await query(
+            `INSERT INTO orders (user_id, pair, side, type, price, amount, filled, status, time_in_force)
+             VALUES ($1,$2,$3,'market',$4,$5,$6,'FILLED','GTC')`,
+            [o.userId, pair, o.side, o.price || markPrice, o.amount, o.amount]
+          );
+          await query(
+            `INSERT INTO trades (buy_order_id, sell_order_id, pair, price, amount)
+             VALUES (
+               CASE WHEN $3 = 'buy' THEN $1 ELSE NULL END,
+               CASE WHEN $3 = 'sell' THEN $1 ELSE NULL END,
+               $2,
+               $4,
+               $5
+             )`,
+            [null, pair, o.side, o.price || markPrice, o.amount]
+          );
+          await creditReferralCommission(o.userId, pair, o.price || markPrice, o.amount, true);
+          if (o.ocoPartnerId) {
+            await query(`UPDATE orders SET status = 'CANCELLED' WHERE id = $1 AND status = 'PENDING'`, [o.ocoPartnerId]);
+          }
+        } else if (o.type === 'stop_limit') {
+          // Rest as a limit order on the book once triggered
+          const sideBook = ORDER_BOOK[pair][o.side === 'buy' ? 'bids' : 'asks'];
+          sideBook.push([o.price, o.amount]);
+          broadcastOrderBook(pair);
+          if (o.ocoPartnerId) {
+            await query(`UPDATE orders SET status = 'CANCELLED' WHERE id = $1 AND status = 'PENDING'`, [o.ocoPartnerId]);
+          }
+        } else if (o.type === 'trailing_stop') {
+          // Re-arm with updated high/low water mark based on new price
+          const entry = {
+            id: o.id,
+            userId: o.userId,
+            side: o.side,
+            type: o.type,
+            price: o.price,
+            amount: o.amount,
+            trigger_price: o.trigger_price,
+            trailing_amount: o.trailing_amount,
+            high_water_mark: o.side === 'buy' ? Math.max(o.high_water_mark || o.trigger_price, markPrice) : o.high_water_mark,
+            low_water_mark: o.side === 'sell' ? Math.min(o.low_water_mark || o.trigger_price, markPrice) : o.low_water_mark,
+            ocoPartnerId: o.ocoPartnerId,
+          };
+          // Recompute effective trigger from water mark + trailing amount
+          if (o.side === 'buy') {
+            entry.trigger_price = Number((entry.high_water_mark * (1 - (o.trailing_amount / 100))).toFixed(2));
+          } else {
+            entry.trigger_price = Number((entry.low_water_mark * (1 + (o.trailing_amount / 100))).toFixed(2));
+          }
+          sideBook = book[o.side];
+          const ridx = sideBook.findIndex(x => x.id === o.id);
+          if (ridx !== -1) sideBook.splice(ridx, 1, entry);
+        }
+      }
+    }
+  }, 2000);
+
+  server.listen(port, () => {
+    console.log(`🚀 NextGen server running on port ${port}`);
+  });
+
+  // Sentry error handler (must be after all routes)
+  app.use((err, req, res, next) => {
+    Sentry.captureException(err);
+    next(err);
+  });
+
+  // ── Graceful shutdown ────────────────────────────────────────────
+  const shutdown = async (signal) => {
+    console.log(`\n${signal} received — shutting down…`);
+    server.close(async () => {
+      try {
+        await redis.quit();
+      } catch {
+        redis.disconnect();
+      }
+      await pool.end();
+      console.log('Bye 👋');
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+start();
+
+export { app, redis };

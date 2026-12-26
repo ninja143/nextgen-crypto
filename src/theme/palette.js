@@ -6,74 +6,74 @@ function createGradient(color1, color2) {
   return `linear-gradient(to bottom, ${color1}, ${color2})`;
 }
 
-// SETUP COLORS
+// Ledger palette: warm paper, deep slate ink, teal-pine accent
 const GREY = {
   0: '#FFFFFF',
-  100: '#F9FAFB',
-  200: '#F4F6F8',
-  300: '#DFE3E8',
-  400: '#C4CDD5',
-  500: '#919EAB',
-  600: '#637381',
-  700: '#454F5B',
-  800: '#212B36',
-  900: '#161C24',
-  500_8: alpha('#919EAB', 0.08),
-  500_12: alpha('#919EAB', 0.12),
-  500_16: alpha('#919EAB', 0.16),
-  500_24: alpha('#919EAB', 0.24),
-  500_32: alpha('#919EAB', 0.32),
-  500_48: alpha('#919EAB', 0.48),
-  500_56: alpha('#919EAB', 0.56),
-  500_80: alpha('#919EAB', 0.8)
+  100: '#FAFAF8',
+  200: '#F1F0EC',
+  300: '#E4E1DA',
+  400: '#C7C4BC',
+  500: '#96948C',
+  600: '#6B6A64',
+  700: '#474643',
+  800: '#23262E',
+  900: '#0E1621',
+  500_8: alpha('#96948C', 0.08),
+  500_12: alpha('#96948C', 0.12),
+  500_16: alpha('#96948C', 0.16),
+  500_24: alpha('#96948C', 0.24),
+  500_32: alpha('#96948C', 0.32),
+  500_48: alpha('#96948C', 0.48),
+  500_56: alpha('#96948C', 0.56),
+  500_80: alpha('#96948C', 0.8)
 };
 
 const PRIMARY = {
-  lighter: '#C8FACD',
-  light: '#5BE584',
-  main: '#00AB55',
-  dark: '#007B55',
-  darker: '#005249',
+  lighter: '#D9ECE8',
+  light: '#3D8A80',
+  main: '#0F5C55',
+  dark: '#0A4440',
+  darker: '#062E2B',
   contrastText: '#fff'
 };
 const SECONDARY = {
-  lighter: '#D6E4FF',
-  light: '#84A9FF',
-  main: '#3366FF',
-  dark: '#1939B7',
-  darker: '#091A7A',
+  lighter: '#DCE4EC',
+  light: '#7A99B8',
+  main: '#3E5C76',
+  dark: '#2A4258',
+  darker: '#1B2E3F',
   contrastText: '#fff'
 };
 const INFO = {
-  lighter: '#D0F2FF',
-  light: '#74CAFF',
-  main: '#1890FF',
-  dark: '#0C53B7',
-  darker: '#04297A',
+  lighter: '#DCEAF4',
+  light: '#8FB3CC',
+  main: '#4A7FA5',
+  dark: '#33608A',
+  darker: '#1F4064',
   contrastText: '#fff'
 };
 const SUCCESS = {
-  lighter: '#E9FCD4',
-  light: '#AAF27F',
-  main: '#54D62C',
-  dark: '#229A16',
-  darker: '#08660D',
-  contrastText: GREY[800]
+  lighter: '#DFF2EA',
+  light: '#58B98F',
+  main: '#0E8A5F',
+  dark: '#0A6B48',
+  darker: '#064931',
+  contrastText: '#fff'
 };
 const WARNING = {
-  lighter: '#FFF7CD',
-  light: '#FFE16A',
-  main: '#FFC107',
-  dark: '#B78103',
-  darker: '#7A4F01',
-  contrastText: GREY[800]
+  lighter: '#F5E8CF',
+  light: '#DDA94E',
+  main: '#B7791F',
+  dark: '#8A5A14',
+  darker: '#5C3C0C',
+  contrastText: '#fff'
 };
 const ERROR = {
-  lighter: '#FFE7D9',
-  light: '#FFA48D',
-  main: '#FF4842',
-  dark: '#B72136',
-  darker: '#7A0C2E',
+  lighter: '#F6DEDA',
+  light: '#E39B93',
+  main: '#C9463B',
+  dark: '#9A332B',
+  darker: '#6B211B',
   contrastText: '#fff'
 };
 
@@ -86,15 +86,15 @@ const GRADIENTS = {
 };
 
 const CHART_COLORS = {
-  violet: ['#826AF9', '#9E86FF', '#D0AEFF', '#F7D2FF'],
-  blue: ['#2D99FF', '#83CFFF', '#A5F3FF', '#CCFAFF'],
-  green: ['#2CD9C5', '#60F1C8', '#A4F7CC', '#C0F2DC'],
-  yellow: ['#FFE700', '#FFEF5A', '#FFF7AE', '#FFF3D6'],
-  red: ['#FF6C40', '#FF8F6D', '#FFBD98', '#FFF2D4']
+  violet: ['#7A6AAE', '#9C8EC4', '#C4B8DE', '#E8E2F2'],
+  blue: ['#4A7FA5', '#8FB3CC', '#C4DCEC', '#E8F2F8'],
+  green: ['#0E8A5F', '#58B98F', '#A3D8C2', '#DFF2EA'],
+  yellow: ['#B7791F', '#DDA94E', '#EDCB98', '#F5E8CF'],
+  red: ['#C9463B', '#E39B93', '#F0C7C2', '#F6DEDA']
 };
 
 const COMMON = {
-  common: { black: '#000', white: '#fff' },
+  common: { black: '#0E1621', white: '#fff' },
   primary: { ...PRIMARY },
   secondary: { ...SECONDARY },
   info: { ...INFO },
@@ -103,7 +103,7 @@ const COMMON = {
   error: { ...ERROR },
   grey: GREY,
   gradients: GRADIENTS,
-  divider: GREY[500_24],
+  divider: '#E4E1DA',
   chart: CHART_COLORS,
   action: {
     hover: GREY[500_8],
@@ -120,12 +120,12 @@ const palette = {
   light: {
     ...COMMON,
     text: { primary: GREY[800], secondary: GREY[600], disabled: GREY[500] },
-    background: { paper: '#fff', default: '#fff', neutral: GREY[200], warning: WARNING.dark },
+    background: { paper: '#FFFFFF', default: '#FAFAF8', neutral: GREY[200], warning: WARNING.dark },
     action: { active: GREY[600], ...COMMON.action }
   },
   dark: {
     ...COMMON,
-    text: { primary: '#fff', secondary: GREY[500], disabled: GREY[600] },
+    text: { primary: '#FFFFFF', secondary: GREY[400], disabled: GREY[600] },
     background: { paper: GREY[800], default: GREY[900], neutral: GREY[500_16], warning: WARNING.light },
     action: { active: GREY[500], ...COMMON.action }
   }
