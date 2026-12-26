@@ -82,6 +82,10 @@ NextGen Crypto is built on a decoupled, scalable client-server architecture desi
 - **Use Case**: Provides institutional traders with deep visualization of portfolio performance and market trends.
 - **Features**: Responsive charting powered by Apache ECharts, custom dark/light palette adaptation, and clean metric cards.
 
+### 8. Portfolio Margin & Cross-Collateralization
+- **Use Case**: Enables leveraged trading by allowing users to collateralize assets across multiple coins and open cross-collateral positions.
+- **Features**: Margin account auto-creation, wallet↔margin collateral transfers with row-level locking, open/close cross-collateral positions with leverage validation, and real-time health factor / maintenance margin / liquidation risk calculation.
+
 ---
 
 ## 🖼️ Layouts & Interface Previews
