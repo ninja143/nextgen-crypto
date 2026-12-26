@@ -2224,51 +2224,90 @@ app.post('/api/v1/margin/transfer', auth, async (req, res) => {
       return res.status(400).json({ status: 'error', message: { error: 'coin and positive amount required' } });
     }
 
-    // Ensure margin account exists
-    const { rows: [acct] } = await query(`SELECT * FROM margin_accounts WHERE user_id = $1`, [userId]);
-    if (!acct) {
-      return res.status(404).json({ status: 'error', message: { error: 'Margin account not found. Call GET /api/v1/margin/account first.' } });
+    // Input validation for coin (allow only USDT, BTC, ETH)
+    const SUPPORTED_COINS = ['USDT', 'BTC', 'ETH'];
+    const normalizedCoin = coin.toUpperCase();
+    if (!SUPPORTED_COINS.includes(normalizedCoin)) {
+      return res.status(400).json({ status: 'error', message: { error: `Unsupported coin: ${normalizedCoin}. Supported: ${SUPPORTED_COINS.join(', ')}` } });
     }
 
-    const walletRows = await query(`SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`, [userId]);
-    const wallet = walletRows.rows[0];
-    if (!wallet) {
-      return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
-    }
+    // Start transaction for atomic operations
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
 
-    const balances = JSON.parse(JSON.stringify(wallet.balances));
-    const collatBalances = JSON.parse(JSON.stringify(acct.collateral_balances));
-
-    const walletBal = Number(balances[coin] || 0);
-    const marginBal = Number(collatBalances[coin] || 0);
-
-    if (dir === 'to_margin') {
-      if (walletBal < amt) {
-        return res.status(400).json({ status: 'error', message: { error: `Insufficient ${coin} in wallet` } });
+      // Validate user exists
+      const { rows: [user] } = await query('SELECT id FROM users WHERE id = $1', [userId]);
+      if (!user) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
       }
-      balances[coin] = Number((walletBal - amt).toFixed(8));
-      collatBalances[coin] = Number((marginBal + amt).toFixed(8));
-    } else {
-      if (marginBal < amt) {
-        return res.status(400).json({ status: 'error', message: { error: `Insufficient ${coin} in margin account` } });
+
+      // Ensure margin account exists
+      const { rows: [acct] } = await client.query(`SELECT * FROM margin_accounts WHERE user_id = $1 FOR UPDATE`, [userId]);
+      if (!acct) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', message: { error: 'Margin account not found. Call GET /api/v1/margin/account first.' } });
       }
-      balances[coin] = Number((walletBal + amt).toFixed(8));
-      collatBalances[coin] = Number((marginBal - amt).toFixed(8));
+
+      // Get wallet with lock
+      const walletResult = await client.query(`SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`, [userId]);
+      const wallet = walletResult.rows[0];
+      if (!wallet) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+      }
+
+      const balances = JSON.parse(JSON.stringify(wallet.balances));
+      const collatBalances = JSON.parse(JSON.stringify(acct.collateral_balances));
+
+      const walletBal = Number(balances[normalizedCoin] || 0);
+      const marginBal = Number(collatBalances[normalizedCoin] || 0);
+
+      // Calculate new balances
+      let newWalletBal, newMarginBal;
+      if (dir === 'to_margin') {
+        if (walletBal < amt) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ status: 'error', message: { error: `Insufficient ${normalizedCoin} in wallet` } });
+        }
+        newWalletBal = Number((walletBal - amt).toFixed(8));
+        newMarginBal = Number((marginBal + amt).toFixed(8));
+        // Validate wallet balance doesn't go negative
+        if (newWalletBal < 0) newWalletBal = 0;
+      } else {
+        if (marginBal < amt) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ status: 'error', message: { error: `Insufficient ${normalizedCoin} in margin account` } });
+        }
+        newWalletBal = Number((walletBal + amt).toFixed(8));
+        newMarginBal = Number((marginBal - amt).toFixed(8));
+        // Validate margin balance doesn't go negative
+        if (newMarginBal < 0) newMarginBal = 0;
+      }
+
+      // Update balances in transaction
+      await client.query(
+        `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
+        [JSON.stringify({ ...balances, [normalizedCoin]: newWalletBal }), userId]
+      );
+      await client.query(
+        `UPDATE margin_accounts SET collateral_balances = $1, updated_at = NOW() WHERE user_id = $2`,
+        [JSON.stringify({ ...collatBalances, [normalizedCoin]: newMarginBal }), userId]
+      );
+
+      await client.query('COMMIT');
+
+      res.status(200).json({
+        status: 'success',
+        data: { coin: normalizedCoin, amount: amt, direction: dir, walletBalance: newWalletBal, marginBalance: newMarginBal },
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
     }
-
-    await query(`UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`, [
-      JSON.stringify(balances),
-      userId,
-    ]);
-    await query(`UPDATE margin_accounts SET collateral_balances = $1, updated_at = NOW() WHERE user_id = $2`, [
-      JSON.stringify(collatBalances),
-      userId,
-    ]);
-
-    res.status(200).json({
-      status: 'success',
-      data: { coin, amount: amt, direction: dir, walletBalance: balances[coin], marginBalance: collatBalances[coin] },
-    });
   } catch (err) {
     console.error('Margin transfer error:', err.message);
     res.status(500).json({ status: 'error', message: { error: 'Failed to transfer collateral' } });
@@ -2279,6 +2318,13 @@ app.post('/api/v1/margin/transfer', auth, async (req, res) => {
 app.get('/api/v1/margin/positions', auth, async (req, res) => {
   try {
     const userId = req.user.id;
+
+    // Validate user exists
+    const { rows: [user] } = await query('SELECT id FROM users WHERE id = $1', [userId]);
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    }
+
     const { rows: [acct] } = await query(`SELECT id FROM margin_accounts WHERE user_id = $1`, [userId]);
     if (!acct) {
       return res.status(200).json({ status: 'success', data: { positions: [] } });
@@ -2305,6 +2351,7 @@ app.post('/api/v1/margin/position', auth, async (req, res) => {
     const qty = Number(quantity);
     const lev = Number(leverage) || 1;
 
+    // Input validation
     if (!symbol || !side || !Number.isFinite(price) || !Number.isFinite(qty) || qty <= 0) {
       return res.status(400).json({
         status: 'error',
@@ -2312,32 +2359,93 @@ app.post('/api/v1/margin/position', auth, async (req, res) => {
       });
     }
 
-    const { rows: [acct] } = await query(`SELECT * FROM margin_accounts WHERE user_id = $1 FOR UPDATE`, [userId]);
-    if (!acct || !acct.is_active) {
-      return res.status(404).json({ status: 'error', message: { error: 'Active margin account not found' } });
-    }
-
-    // Check available margin
-    const collatBalances = JSON.parse(JSON.stringify(acct.collateral_balances));
-    const totalCollateralUSDT = 0; // simplified: assume USDT-dominant portfolio
-    Object.entries(collatBalances).forEach(([c, bal]) => {
-      if (c === 'USDT') totalCollateralUSDT += Number(bal);
-    });
-    const requiredMargin = (price * qty) / lev;
-    if (totalCollateralUSDT < requiredMargin) {
+    // Validate side (case-insensitive)
+    const normalizedSide = side.toUpperCase();
+    if (normalizedSide !== 'LONG' && normalizedSide !== 'SHORT') {
       return res.status(400).json({
         status: 'error',
-        message: { error: `Insufficient collateral for required margin ${requiredMargin.toFixed(2)} USDT` },
+        message: { error: 'side must be either "LONG" or "SHORT"' },
       });
     }
 
-    const { rows: [position] } = await query(
-      `INSERT INTO cross_collateral_positions (margin_account_id, symbol, side, entry_price, quantity, maintenance_margin_req)
-       VALUES ($1, $2, $3, $4, $5, 0.05) RETURNING *`,
-      [acct.id, symbol.toUpperCase(), side === 'LONG' || side === 'long' ? 'LONG' : 'SHORT', price, qty]
-    );
+    // Validate leverage
+    if (!Number.isFinite(lev) || lev < 1) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'leverage must be a number >= 1' },
+      });
+    }
 
-    res.status(201).json({ status: 'success', data: { position } });
+    // Normalize symbol (uppercase, remove possible duplicates)
+    const normalizedSymbol = symbol.trim().toUpperCase();
+    if (!/^([A-Z]+)$/.test(normalizedSymbol)) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'symbol can only contain uppercase letters' },
+      });
+    }
+
+    // Start transaction for atomic operations
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      // Validate user exists
+      const { rows: [user] } = await query('SELECT id FROM users WHERE id = $1', [userId]);
+      if (!user) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+      }
+
+      const { rows: [acct] } = await client.query(`SELECT * FROM margin_accounts WHERE user_id = $1 FOR UPDATE`, [userId]);
+      if (!acct || !acct.is_active) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', message: { error: 'Active margin account not found' } });
+      }
+
+      // Check available collateral
+      const collatBalances = JSON.parse(JSON.stringify(acct.collateral_balances));
+      let totalCollateralUSDT = 0;
+
+      Object.entries(collatBalances).forEach(([c, bal]) => {
+        const normalizedC = c.toUpperCase();
+        if (normalizedC === 'USDT') {
+          totalCollateralUSDT += Number(bal);
+        } else if (normalizedC === 'BTC') {
+          totalCollateralUSDT += Number(bal) * 97250;
+        } else if (normalizedC === 'ETH') {
+          totalCollateralUSDT += Number(bal) * 3450;
+        }
+      });
+
+      const requiredMargin = (price * qty) / lev;
+      if (totalCollateralUSDT < requiredMargin) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          status: 'error',
+          message: { error: `Insufficient collateral for required margin ${requiredMargin.toFixed(2)} USDT` },
+        });
+      }
+
+      // Calculate risk metrics
+      const riskMultiplier = lev > 10 ? 1.5 : 1.0;
+      const normalizedMaintenanceMargin = Math.min(0.05 * riskMultiplier, 0.2);
+
+      const { rows: [position] } = await client.query(
+        `INSERT INTO cross_collateral_positions (margin_account_id, symbol, side, entry_price, quantity, maintenance_margin_req)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+        [acct.id, normalizedSymbol, normalizedSide, price, qty, normalizedMaintenanceMargin]
+      );
+
+      await client.query('COMMIT');
+
+      res.status(201).json({ status: 'success', data: { position } });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   } catch (err) {
     console.error('Open margin position error:', err.message);
     res.status(500).json({ status: 'error', message: { error: 'Failed to open margin position' } });
@@ -2348,7 +2456,17 @@ app.post('/api/v1/margin/position', auth, async (req, res) => {
 app.delete('/api/v1/margin/position/:id', auth, async (req, res) => {
   try {
     const userId = req.user.id;
+
+    // Validate user exists
+    const { rows: [user] } = await query('SELECT id FROM users WHERE id = $1', [userId]);
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    }
+
     const { id } = req.params;
+    if (!Number.isInteger(parseInt(id)) || parseInt(id) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid position ID' } });
+    }
 
     const { rows: [acct] } = await query(`SELECT id FROM margin_accounts WHERE user_id = $1`, [userId]);
     if (!acct) return res.status(404).json({ status: 'error', message: { error: 'Margin account not found' } });
@@ -2358,6 +2476,11 @@ app.delete('/api/v1/margin/position/:id', auth, async (req, res) => {
       [id, acct.id]
     );
     if (!pos) return res.status(404).json({ status: 'error', message: { error: 'Position not found' } });
+
+    // Additional security: validate position belongs to user
+    if (pos.margin_account_id !== acct.id) {
+      return res.status(404).json({ status: 'error', message: { error: 'Position not found' } });
+    }
 
     await query(`DELETE FROM cross_collateral_positions WHERE id = $1`, [id]);
 
@@ -2372,6 +2495,13 @@ app.delete('/api/v1/margin/position/:id', auth, async (req, res) => {
 app.get('/api/v1/margin/health', auth, async (req, res) => {
   try {
     const userId = req.user.id;
+
+    // Validate user exists
+    const { rows: [user] } = await query('SELECT id FROM users WHERE id = $1', [userId]);
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    }
+
     const { rows: [acct] } = await query(`SELECT * FROM margin_accounts WHERE user_id = $1`, [userId]);
     if (!acct) {
       return res.status(404).json({ status: 'error', message: { error: 'Margin account not found' } });
@@ -2387,9 +2517,14 @@ app.get('/api/v1/margin/health', auth, async (req, res) => {
     let totalMaintenance = 0;
 
     Object.entries(collatBalances).forEach(([c, bal]) => {
-      if (c === 'USDT') totalEquity += Number(bal);
-      else if (c === 'BTC') totalEquity += Number(bal) * 97250;
-      else if (c === 'ETH') totalEquity += Number(bal) * 3450;
+      const normalizedC = c.toUpperCase();
+      if (normalizedC === 'USDT') {
+        totalEquity += Number(bal);
+      } else if (normalizedC === 'BTC') {
+        totalEquity += Number(bal) * 97250;
+      } else if (normalizedC === 'ETH') {
+        totalEquity += Number(bal) * 3450;
+      }
     });
 
     positions.forEach((p) => {
