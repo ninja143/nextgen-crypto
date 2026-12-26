@@ -962,6 +962,376 @@ app.post('/api/v1/staking/unstake', auth, async (req, res) => {
   }
 });
 
+// ── Admin & Compliance Dashboard (#15) ──────────────────────────────
+// Role gate: only users with role 'admin' may access these routes
+const isAdmin = (req, res, next) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ status: 'error', message: { error: 'Admin access required' } });
+  }
+  next();
+};
+
+// GET /api/v1/admin/users — list all users (paginated, filterable)
+app.get('/api/v1/admin/users', auth, isAdmin, async (req, res) => {
+  try {
+    const { page = 1, limit = 20, role, kyc_level, is_active } = req.query;
+    const offset = (Number(page) - 1) * Number(limit);
+    const params = [];
+    let q = `SELECT id, name, email, role, kyc_level, kyc_status, referral_code, referred_by, is_active, created_at FROM users WHERE 1=1`;
+
+    if (role) {
+      params.push(role);
+      q += ` AND role = $${params.length}`;
+    }
+    if (kyc_level) {
+      params.push(kyc_level);
+      q += ` AND kyc_level = $${params.length}`;
+    }
+    if (is_active !== undefined) {
+      params.push(is_active === 'true');
+      q += ` AND is_active = $${params.length}`;
+    }
+
+    q += ` ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+    params.push(Number(limit), offset);
+
+    const { rows, rowCount } = await query(q, params);
+
+    const countParams = [];
+    let countQ = `SELECT COUNT(*)::int AS total FROM users WHERE 1=1`;
+    if (role) {
+      countParams.push(role);
+      countQ += ` AND role = $${countParams.length}`;
+    }
+    if (kyc_level) {
+      countParams.push(kyc_level);
+      countQ += ` AND kyc_level = $${countParams.length}`;
+    }
+    if (is_active !== undefined) {
+      countParams.push(is_active === 'true');
+      countQ += ` AND is_active = $${countParams.length}`;
+    }
+
+    const { rows: [countRow] } = await query(countQ, countParams);
+
+    return res.status(200).json({
+      status: 'success',
+      data: { users: rows, total: countRow.total, page: Number(page), limit: Number(limit) },
+    });
+  } catch (err) {
+    console.error('admin users error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch users' } });
+  }
+});
+
+// GET /api/v1/admin/users/:id — get a single user with wallet & stakes
+app.get('/api/v1/admin/users/:id', auth, isAdmin, async (req, res) => {
+  try {
+    const userId = Number(req.params.id);
+    const { rows: [user] } = await query(
+      `SELECT id, name, email, role, kyc_level, kyc_status, referral_code, referred_by, is_active, created_at, updated_at
+       FROM users WHERE id = $1`,
+      [userId]
+    );
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    }
+
+    const { rows: [wallet] } = await query(
+      `SELECT id, balances, total_deposited, total_withdrawn, updated_at FROM wallets WHERE user_id = $1`,
+      [userId]
+    );
+
+    const { rows: stakes } = await query(
+      `SELECT id, coin, type, amount, apy, locked_until, accumulated_reward, status, created_at FROM user_stakes WHERE user_id = $1 ORDER BY created_at DESC`,
+      [userId]
+    );
+
+    return res.status(200).json({
+      status: 'success',
+      data: { user, wallet, stakes },
+    });
+  } catch (err) {
+    console.error('admin user detail error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch user' } });
+  }
+});
+
+// GET /api/v1/admin/kyc — list KYC submissions for review
+app.get('/api/v1/admin/kyc', auth, isAdmin, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, name, email, kyc_level, kyc_status, created_at, updated_at
+       FROM users WHERE kyc_level IN ('pending', 'verified', 'rejected')
+       ORDER BY updated_at DESC`
+    );
+    return res.status(200).json({ status: 'success', data: { kyc: rows } });
+  } catch (err) {
+    console.error('admin kyc error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC submissions' } });
+  }
+});
+
+// PUT /api/v1/admin/kyc/:id/approve — approve a user's KYC
+app.put('/api/v1/admin/kyc/:id/approve', auth, isAdmin, async (req, res) => {
+  try {
+    const userId = Number(req.params.id);
+    const { rows: [user] } = await query(`SELECT id FROM users WHERE id = $1`, [userId]);
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    }
+
+    await query(
+      `UPDATE users SET kyc_level = 'verified', kyc_status = jsonb_build_object('reviewed_by', $1, 'reviewed_at', NOW(), 'decision', 'approved') WHERE id = $2`,
+      [req.user.id, userId]
+    );
+
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at) VALUES ($1, 'KYC_APPROVED', $2, NOW())`,
+      [userId, JSON.stringify({ reviewed_by: req.user.id })]
+    );
+
+    return res.status(200).json({ status: 'success', message: { message: 'KYC approved' } });
+  } catch (err) {
+    console.error('admin kyc approve error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to approve KYC' } });
+  }
+});
+
+// PUT /api/v1/admin/kyc/:id/reject — reject a user's KYC
+app.put('/api/v1/admin/kyc/:id/reject', auth, isAdmin, async (req, res) => {
+  try {
+    const userId = Number(req.params.id);
+    const { rows: [user] } = await query(`SELECT id FROM users WHERE id = $1`, [userId]);
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    }
+
+    await query(
+      `UPDATE users SET kyc_level = 'rejected', kyc_status = jsonb_build_object('reviewed_by', $1, 'reviewed_at', NOW(), 'decision', 'rejected') WHERE id = $2`,
+      [req.user.id, userId]
+    );
+
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at) VALUES ($1, 'KYC_REJECTED', $2, NOW())`,
+      [userId, JSON.stringify({ reviewed_by: req.user.id })]
+    );
+
+    return res.status(200).json({ status: 'success', message: { message: 'KYC rejected' } });
+  } catch (err) {
+    console.error('admin kyc reject error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to reject KYC' } });
+  }
+});
+
+// GET /api/v1/admin/deposits — list all deposits (admin view)
+app.get('/api/v1/admin/deposits', auth, isAdmin, async (req, res) => {
+  try {
+    const { status: statusQuery } = req.query;
+    let q = `SELECT t.id, t.user_id, u.email, t.coin, t.amount, t.fee, t.address, t.txid, t.status, t.created_at
+             FROM transactions t JOIN users u ON u.id = t.user_id WHERE t.type = 'DEPOSIT'`;
+    const params = [];
+    if (statusQuery) {
+      params.push(statusQuery);
+      q += ` AND t.status = $${params.length}`;
+    }
+    q += ` ORDER BY t.created_at DESC`;
+    const { rows } = await query(q, params);
+    return res.status(200).json({ status: 'success', data: { deposits: rows } });
+  } catch (err) {
+    console.error('admin deposits error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch deposits' } });
+  }
+});
+
+// PUT /api/v1/admin/deposits/:id — approve or reject a deposit
+app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const depositId = Number(req.params.id);
+    const { status: newStatus } = req.body;
+    if (!newStatus || !['COMPLETED', 'REJECTED'].includes(newStatus)) {
+      return res.status(400).json({ status: 'error', message: { error: "status must be 'COMPLETED' or 'REJECTED'" } });
+    }
+
+    await client.query('BEGIN');
+
+    const { rows: [deposit] } = await client.query(
+      `SELECT * FROM transactions WHERE id = $1 AND type = 'DEPOSIT' FOR UPDATE`,
+      [depositId]
+    );
+    if (!deposit) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Deposit not found' } });
+    }
+    if (deposit.status !== 'PENDING') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Deposit already processed' } });
+    }
+
+    await client.query(
+      `UPDATE transactions SET status = $1, updated_at = NOW() WHERE id = $2`,
+      [newStatus, depositId]
+    );
+
+    if (newStatus === 'COMPLETED') {
+      const { rows: [wallet] } = await client.query(
+        `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
+        [deposit.user_id]
+      );
+      if (!wallet) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+      }
+      const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+      await client.query(
+        `UPDATE wallets SET balances = $1, total_deposited = total_deposited + $2, updated_at = NOW() WHERE user_id = $3`,
+        [JSON.stringify({ ...balances, [deposit.coin]: Number((Number(balances[deposit.coin] || 0) + Number(deposit.amount)).toFixed(8)) }), Number(deposit.amount), deposit.user_id]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at) VALUES ($1, 'DEPOSIT_REVIEWED', $2, NOW())`,
+      [deposit.user_id, JSON.stringify({ deposit_id: depositId, decision: newStatus, reviewed_by: req.user.id })]
+    );
+
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', message: { message: `Deposit ${newStatus.toLowerCase()}` } });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('admin deposit review error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to review deposit' } });
+  } finally {
+    client.release();
+  }
+});
+
+// GET /api/v1/admin/withdrawals — list all withdrawals (admin view)
+app.get('/api/v1/admin/withdrawals', auth, isAdmin, async (req, res) => {
+  try {
+    const { status: statusQuery } = req.query;
+    let q = `SELECT t.id, t.user_id, u.email, t.coin, t.amount, t.fee, t.address, t.txid, t.status, t.created_at
+             FROM transactions t JOIN users u ON u.id = t.user_id WHERE t.type = 'WITHDRAWAL'`;
+    const params = [];
+    if (statusQuery) {
+      params.push(statusQuery);
+      q += ` AND t.status = $${params.length}`;
+    }
+    q += ` ORDER BY t.created_at DESC`;
+    const { rows } = await query(q, params);
+    return res.status(200).json({ status: 'success', data: { withdrawals: rows } });
+  } catch (err) {
+    console.error('admin withdrawals error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch withdrawals' } });
+  }
+});
+
+// PUT /api/v1/admin/withdrawals/:id — approve or reject a withdrawal
+app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const withdrawalId = Number(req.params.id);
+    const { status: newStatus } = req.body;
+    if (!newStatus || !['COMPLETED', 'REJECTED'].includes(newStatus)) {
+      return res.status(400).json({ status: 'error', message: { error: "status must be 'COMPLETED' or 'REJECTED'" } });
+    }
+
+    await client.query('BEGIN');
+
+    const { rows: [withdrawal] } = await client.query(
+      `SELECT * FROM transactions WHERE id = $1 AND type = 'WITHDRAWAL' FOR UPDATE`,
+      [withdrawalId]
+    );
+    if (!withdrawal) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Withdrawal not found' } });
+    }
+    if (withdrawal.status !== 'PENDING') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Withdrawal already processed' } });
+    }
+
+    await client.query(
+      `UPDATE transactions SET status = $1, updated_at = NOW() WHERE id = $2`,
+      [newStatus, withdrawalId]
+    );
+
+    if (newStatus === 'REJECTED') {
+      const { rows: [wallet] } = await client.query(
+        `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
+        [withdrawal.user_id]
+      );
+      if (wallet) {
+        const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+        await client.query(
+          `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
+          [JSON.stringify({ ...balances, [withdrawal.coin]: Number((Number(balances[withdrawal.coin] || 0) + Number(withdrawal.amount)).toFixed(8)) }), withdrawal.user_id]
+        );
+      }
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at) VALUES ($1, 'WITHDRAWAL_REVIEWED', $2, NOW())`,
+      [withdrawal.user_id, JSON.stringify({ withdrawal_id: withdrawalId, decision: newStatus, reviewed_by: req.user.id })]
+    );
+
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', message: { message: `Withdrawal ${newStatus.toLowerCase()}` } });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('admin withdrawal review error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to review withdrawal' } });
+  } finally {
+    client.release();
+  }
+});
+
+// GET /api/v1/admin/audit-logs — list audit logs
+app.get('/api/v1/admin/audit-logs', auth, isAdmin, async (req, res) => {
+  try {
+    const { limit = 100 } = req.query;
+    const { rows } = await query(
+      `SELECT al.id, al.user_id, u.email, al.action, al.details, al.ip_address, al.created_at
+       FROM audit_logs al LEFT JOIN users u ON u.id = al.user_id
+       ORDER BY al.created_at DESC LIMIT $1`,
+      [Number(limit)]
+    );
+    return res.status(200).json({ status: 'success', data: { audit_logs: rows } });
+  } catch (err) {
+    console.error('admin audit logs error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch audit logs' } });
+  }
+});
+
+// GET /api/v1/admin/stats — platform overview stats
+app.get('/api/v1/admin/stats', auth, isAdmin, async (req, res) => {
+  try {
+    const { rows: [totalUsers] } = await query(`SELECT COUNT(*)::int AS total FROM users`);
+    const { rows: [totalDeposits] } = await query(`SELECT COALESCE(SUM(amount),0)::numeric AS total FROM transactions WHERE type = 'DEPOSIT' AND status = 'COMPLETED'`);
+    const { rows: [totalWithdrawals] } = await query(`SELECT COALESCE(SUM(amount),0)::numeric AS total FROM transactions WHERE type = 'WITHDRAWAL' AND status = 'COMPLETED'`);
+    const { rows: [pendingKyc] } = await query(`SELECT COUNT(*)::int AS total FROM users WHERE kyc_level = 'pending'`);
+    const { rows: [pendingDeposits] } = await query(`SELECT COUNT(*)::int AS total FROM transactions WHERE type = 'DEPOSIT' AND status = 'PENDING'`);
+    const { rows: [pendingWithdrawals] } = await query(`SELECT COUNT(*)::int AS total FROM transactions WHERE type = 'WITHDRAWAL' AND status = 'PENDING'`);
+    const { rows: [totalStaked] } = await query(`SELECT COALESCE(SUM(amount),0)::numeric AS total FROM user_stakes WHERE status = 'active'`);
+
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        total_users: totalUsers.total,
+        total_deposited: Number(totalDeposits.total),
+        total_withdrawn: Number(totalWithdrawals.total),
+        pending_kyc: pendingKyc.total,
+        pending_deposits: pendingDeposits.total,
+        pending_withdrawals: pendingWithdrawals.total,
+        total_staked: Number(totalStaked.total),
+      },
+    });
+  } catch (err) {
+    console.error('admin stats error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch stats' } });
+  }
+});
+
 // ── Order endpoints ───────────────────────────────────────────────
 
 // POST /api/v1/orders — submit a new limit or market order
