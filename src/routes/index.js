@@ -98,6 +98,7 @@ export default function Router() {
         { path: 'faq', element: <FAQ /> },
         { path: 'ai-copilot', element: <AITradingCopilot /> },
         { path: 'proof-of-reserves', element: <ZKPProofOfReserves /> },
+        { path: 'portfolio-margin', element: <PortfolioMargin /> },
         { path: 'Contact-us', element: <ContactUs /> }
       ]
     },
@@ -137,6 +138,7 @@ const MemberTier = Loadable(lazy(() => import('../pages/MemberTier')));
 const FAQ = Loadable(lazy(() => import('../pages/FAQ')));
 const AITradingCopilot = Loadable(lazy(() => import('../pages/AITradingCopilot')));
 const ZKPProofOfReserves = Loadable(lazy(() => import('../pages/ZKPProofOfReserves')));
+const PortfolioMargin = Loadable(lazy(() => import('../pages/PortfolioMargin')));
 const ContactUs = Loadable(lazy(() => import('../pages/ContactUs')));
 const UpdatePassword = Loadable(lazy(() => import('../pages/UpdatePassword')));
 const UpdateTransactionKey = Loadable(lazy(() => import('../pages/UpdateTransactionKey')));
