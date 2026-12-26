@@ -1,28 +1,179 @@
+# NextGen Crypto — Institutional Digital Asset Management Platform
+
 <div align="center">
-    <h1>Crypto AI Trading</h1>
-    <p>Node.js 22 or newer | Express | React</p>
+
+[![React](https://img.shields.io/badge/Frontend-React%2018%20%2B%20MUI%20v5-blue?style=for-the-badge&logo=react)](https://reactjs.org/)
+[![Node.js](https://img.shields.io/badge/Backend-Node.js%20%2B%20Express%20ESM-green?style=for-the-badge&logo=node.js)](https://nodejs.org/)
+[![PostgreSQL](https://img.shields.io/badge/Database-PostgreSQL-336791?style=for-the-badge&logo=postgresql)](https://www.postgresql.org/)
+[![Redis](https://img.shields.io/badge/Cache-Redis-DC382D?style=for-the-badge&logo=redis)](https://redis.io/)
+[![License](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](LICENSE)
+
 </div>
 
-This project is an AI trading web app. Traders open an account, fund a wallet, and manage crypto positions from one dashboard. The site shows market data, member tiers, deposits, withdrawals, and transfers. An Express API stores accounts and wallet activity in MongoDB and protects the trading routes with a signed login token.
+---
 
-## What you can do
+## 🚀 What This Platform Does
 
-- Create an account, sign in, and reset a password with a verification code.
-- View a wallet and live market prices.
-- Deposit, withdraw, and send a friendly transfer.
-- Upgrade a member tier and update the transaction key.
-- Read the FAQ and contact support.
-- Admins can send a message or an email.
+**NextGen Crypto** is an institutional-grade, high-security digital asset management and cryptocurrency portfolio platform. It bridges robust, high-performance backend infrastructure with an ultra-refined, Ledger-inspired minimalist user interface (warm paper `#FAFAF8`, deep slate ink `#0E1621`, hairline borders, and precise IBM Plex Mono typography). 
 
-## Run
+The platform enables users to securely manage cryptocurrency portfolios, execute internal and external transfers, track real-time market trends, participate in tiered membership programs, and perform administrative oversight with cryptographic integrity.
 
-Install Node.js 22 or newer, then from this folder:
+---
 
-```bash
-npm install
-npm start
+## 🏛️ Architecture Design
+
+NextGen Crypto is built on a decoupled, scalable client-server architecture designed for high availability, low latency, and strict security boundaries.
+
+```
+┌────────────────────────────────────────────────────────┐
+│                      Client Tier                       │
+│    React SPA (CRA + react-app-rewired) & MUI v5        │
+│          (Running on http://localhost:3000)            │
+└──────────────────────────┬─────────────────────────────┘
+                           │ HTTPS / REST (JWT in Headers)
+                           ▼
+┌────────────────────────────────────────────────────────┐
+│                     API Gateway                        │
+│          Node.js / Express ESM REST API                │
+│          (Running on http://localhost:5001)            │
+└──────────┬──────────────────────────┬──────────────────┘
+           │                          │
+           ▼                          ▼
+┌────────────────────┐     ┌─────────────────────┐
+│ PostgreSQL Storage │     │     Redis Cache     │
+│   (Relational DB)  │     │ (Session & Caching) │
+└────────────────────┘     └─────────────────────┘
 ```
 
-`npm start` runs the API on port 5001 and the website on http://localhost:3000.
+- **Frontend Tier**: React Single Page Application utilizing Material-UI (MUI v5) with custom theme overrides, Redux state management, Formik/Yup validation, and Axios HTTP client with automatic token injection.
+- **Backend Tier**: Node.js & Express (ESM modules) providing RESTful endpoints, cryptographic password hashing (`bcryptjs`), JWT issuance and verification middleware, and structured error handling.
+- **Data Persistence**: PostgreSQL relational database storing user profiles, transactional ledgers, wallet balances, and authentication logs with ACID guarantees.
+- **Caching Layer**: Redis (`ioredis`) for high-speed caching, session management, and rate-limiting safeguards.
 
-Create a `config.env` (see the keys in `config.env.example` style: DB_HOST/DB_USER/DB_PASSWORD/DB_NAME for PostgreSQL, MONGODB_URI for MongoDB, REDIS_HOST/REDIS_PORT) with your own credentials before using the account and wallet features.
+---
+
+## ✨ Core Features & Use Cases
+
+### 1. Secure Authentication & Role-Based Access Control (RBAC)
+- **Use Case**: Protects institutional assets by enforcing strict multi-layered authentication.
+- **Features**: JWT-based session handling, encrypted password storage with bcrypt, Guest and User/Admin route guards (`AuthGuard`, `GuestGuard`, `RoleBasedGuard`), and secure logout routines.
+
+### 2. Multi-Currency Wallet & Balance Management
+- **Use Case**: Allows users to monitor crypto and fiat asset distributions across multiple chains in real time.
+- **Features**: Current and total balance aggregation, trending asset performance indicators, dynamic balance updating via JSONB wallet structures.
+
+### 3. Deposits, Withdrawals & Verification Workflows
+- **Use Case**: Seamlessly moves funds on and off-platform while maintaining strict compliance audit trails.
+- **Features**: Deposit creation with transaction hash validation, multi-step withdrawal requests, verification logs, and status tracking (`pending`, `completed`, `failed`).
+
+### 4. Friendly Peer-to-Peer Transfers
+- **Use Case**: Enables instant internal asset transfers between platform users using email or referral handles.
+- **Features**: Instant ledger updates, transaction fee calculation, and friendly transfer history tracking.
+
+### 5. Tiered Memberships & Upgrades (`MemberTiers`)
+- **Use Case**: Incentivizes platform engagement through feature tiers (Starter, Premium, Institutional).
+- **Features**: Dynamic tier comparison cards, upgrade modals, and tier-based benefits mapping.
+
+### 6. Comprehensive Admin Control Center
+- **Use Case**: Empowers administrators to manage platform users, review flagged transactions, and broadcast announcements.
+- **Features**: User management panels, email broadcast tools, system messaging forms, and transaction audit logs.
+
+### 7. Interactive Market Analytics & ECharts Visualization
+- **Use Case**: Provides institutional traders with deep visualization of portfolio performance and market trends.
+- **Features**: Responsive charting powered by Apache ECharts, custom dark/light palette adaptation, and clean metric cards.
+
+---
+
+## 🖼️ Layouts & Interface Previews
+
+NextGen Crypto features two primary layout paradigms tailored for conversion and deep workflow execution:
+
+### 1. Landing Page (`Home Page.PNG`)
+Designed to showcase institutional credibility, security guarantees, and high-performance capabilities with a Ledger-inspired aesthetic.
+<div align="center">
+  <img src="Home Page.PNG" alt="Landing Page Preview" width="800px" />
+</div>
+
+### 2. Dashboard (`dashboard.PNG`)
+The core operational workspace featuring real-time wallet balances, performance charts, quick action hubs, and seamless navigation.
+<div align="center">
+  <img src="dashboard.PNG" alt="Dashboard Preview" width="800px" />
+</div>
+
+---
+
+## 📦 Dependencies
+
+### Frontend (`package.json`)
+- **Core**: `react` (18.x), `react-dom`, `react-router-dom`
+- **UI & Styling**: `@mui/material` (v5), `@mui/icons-material`, `@emotion/react`, `@emotion/styled`, `notistack`, `simplebar-react`
+- **Charts & Animation**: `echarts`, `echarts-for-react`, `framer-motion`
+- **State & Forms**: `redux`, `react-redux`, `redux-thunk`, `formik`, `yup`
+- **Utilities**: `axios`, `jwt-decode`, `lodash`, `moment`, `numeral`
+
+### Backend (`package.json`)
+- **Server**: `express`, `cors`, `dotenv`
+- **Database & Cache**: `pg` (PostgreSQL client), `ioredis`
+- **Security & Auth**: `bcryptjs`, `jsonwebtoken`
+- **Development**: `nodemon`
+
+---
+
+## 🏁 Getting Started & Scripts
+
+### Prerequisites
+- Node.js (v18+ recommended)
+- PostgreSQL database instance
+- Redis server instance
+
+### Environment Setup
+Create a `.env` file in the root directory based on `.env.example`:
+```env
+PORT=5001
+DATABASE_URL=postgres://username:password@localhost:5432/nextgen_crypto
+REDIS_URL=redis://localhost:6379
+JWT_SECRET=your_super_secret_jwt_key_here
+FRONTEND_URL=http://localhost:3000
+```
+
+### Installation & Execution
+```bash
+# Install dependencies for both client and server
+npm install
+
+# Seed default database accounts (User & Admin)
+node server/seed.js
+
+# Launch both API server (port 5001) and React client (port 3000) concurrently
+npm start
+
+# Or run them individually:
+npm run server   # Backend API (nodemon)
+npm run client   # React Frontend (react-app-rewired)
+```
+
+### Default Seed Accounts
+- **User Account**: `user@example.com` / `User@12345`
+- **Admin Account**: `admin@example.com` / `Admin@12345`
+
+### Additional Commands
+```bash
+npm run build    # Build production React bundle
+npm run lint     # Run ESLint validation on ./src
+```
+
+---
+
+## 🔮 Future Development Roadmap
+
+1. **Real-Time WebSocket Price Streaming**: Integration with live exchange feeds (Binance / CoinGecko APIs) for live ticker updates and order books.
+2. **Multi-Signature Custody Integration**: Support for hardware wallets (Ledger, Trezor) and multi-sig treasury management.
+3. **Advanced Institutional Liquidity Router**: Smart order routing across decentralized and centralized liquidity pools.
+4. **Automated KYC/AML Compliance Engine**: Third-party identity verification pipelines (Sumsub / Persona) integrated into onboarding.
+5. **Options & Derivatives Trading Desk**: Margin trading, perpetual futures, and risk management calculators.
+
+---
+
+## 📄 License
+
+Distributed under the MIT License. See `LICENSE` for more information.
