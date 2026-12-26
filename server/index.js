@@ -9,7 +9,8 @@ import { Server as SocketIOServer } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
-import { default as pool, initializeDatabase, query } from './database.js';
+import pool, { query } from './database/connections/database.js';
+import { initializeDatabase } from './database/migrations/001_init.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -2180,6 +2181,241 @@ app.delete('/api/v1/api-keys/:id', auth, async (req, res) => {
 });
 
 // ── API Key authentication middleware (already defined above)
+
+// ── Portfolio Margin & Cross-Collateralization ───────────────────────
+
+// GET /api/v1/margin/account — get or create user's margin account
+app.get('/api/v1/margin/account', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows: [account] } = await query(
+      `SELECT * FROM margin_accounts WHERE user_id = $1`,
+      [userId]
+    );
+
+    if (account) {
+      return res.status(200).json({ status: 'success', data: account });
+    }
+
+    // Auto-create on first access
+    const { rows: [created] } = await query(
+      `INSERT INTO margin_accounts (user_id, collateral_balances, max_leverage, margin_level, is_active)
+       VALUES ($1, '{}'::jsonb, 10.00, 0, TRUE)
+       RETURNING *`,
+      [userId]
+    );
+
+    res.status(200).json({ status: 'success', data: created });
+  } catch (err) {
+    console.error('Get margin account error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch margin account' } });
+  }
+});
+
+// POST /api/v1/margin/transfer — transfer collateral between wallet and margin account
+app.post('/api/v1/margin/transfer', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { coin, amount, direction } = req.body;
+    const amt = Number(amount);
+    const dir = direction === 'to_margin' ? 'to_margin' : 'from_margin';
+
+    if (!coin || !Number.isFinite(amt) || amt <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'coin and positive amount required' } });
+    }
+
+    // Ensure margin account exists
+    const { rows: [acct] } = await query(`SELECT * FROM margin_accounts WHERE user_id = $1`, [userId]);
+    if (!acct) {
+      return res.status(404).json({ status: 'error', message: { error: 'Margin account not found. Call GET /api/v1/margin/account first.' } });
+    }
+
+    const walletRows = await query(`SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`, [userId]);
+    const wallet = walletRows.rows[0];
+    if (!wallet) {
+      return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+    }
+
+    const balances = JSON.parse(JSON.stringify(wallet.balances));
+    const collatBalances = JSON.parse(JSON.stringify(acct.collateral_balances));
+
+    const walletBal = Number(balances[coin] || 0);
+    const marginBal = Number(collatBalances[coin] || 0);
+
+    if (dir === 'to_margin') {
+      if (walletBal < amt) {
+        return res.status(400).json({ status: 'error', message: { error: `Insufficient ${coin} in wallet` } });
+      }
+      balances[coin] = Number((walletBal - amt).toFixed(8));
+      collatBalances[coin] = Number((marginBal + amt).toFixed(8));
+    } else {
+      if (marginBal < amt) {
+        return res.status(400).json({ status: 'error', message: { error: `Insufficient ${coin} in margin account` } });
+      }
+      balances[coin] = Number((walletBal + amt).toFixed(8));
+      collatBalances[coin] = Number((marginBal - amt).toFixed(8));
+    }
+
+    await query(`UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`, [
+      JSON.stringify(balances),
+      userId,
+    ]);
+    await query(`UPDATE margin_accounts SET collateral_balances = $1, updated_at = NOW() WHERE user_id = $2`, [
+      JSON.stringify(collatBalances),
+      userId,
+    ]);
+
+    res.status(200).json({
+      status: 'success',
+      data: { coin, amount: amt, direction: dir, walletBalance: balances[coin], marginBalance: collatBalances[coin] },
+    });
+  } catch (err) {
+    console.error('Margin transfer error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to transfer collateral' } });
+  }
+});
+
+// GET /api/v1/margin/positions — list open cross-collateral positions
+app.get('/api/v1/margin/positions', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows: [acct] } = await query(`SELECT id FROM margin_accounts WHERE user_id = $1`, [userId]);
+    if (!acct) {
+      return res.status(200).json({ status: 'success', data: { positions: [] } });
+    }
+
+    const { rows } = await query(
+      `SELECT * FROM cross_collateral_positions WHERE margin_account_id = $1 ORDER BY created_at DESC`,
+      [acct.id]
+    );
+
+    res.status(200).json({ status: 'success', data: { positions: rows } });
+  } catch (err) {
+    console.error('List margin positions error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch margin positions' } });
+  }
+});
+
+// POST /api/v1/margin/position — open a new cross-collateral position
+app.post('/api/v1/margin/position', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { symbol, side, entryPrice, quantity, leverage } = req.body;
+    const price = Number(entryPrice);
+    const qty = Number(quantity);
+    const lev = Number(leverage) || 1;
+
+    if (!symbol || !side || !Number.isFinite(price) || !Number.isFinite(qty) || qty <= 0) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: 'symbol, side, entryPrice, and positive quantity required' },
+      });
+    }
+
+    const { rows: [acct] } = await query(`SELECT * FROM margin_accounts WHERE user_id = $1 FOR UPDATE`, [userId]);
+    if (!acct || !acct.is_active) {
+      return res.status(404).json({ status: 'error', message: { error: 'Active margin account not found' } });
+    }
+
+    // Check available margin
+    const collatBalances = JSON.parse(JSON.stringify(acct.collateral_balances));
+    const totalCollateralUSDT = 0; // simplified: assume USDT-dominant portfolio
+    Object.entries(collatBalances).forEach(([c, bal]) => {
+      if (c === 'USDT') totalCollateralUSDT += Number(bal);
+    });
+    const requiredMargin = (price * qty) / lev;
+    if (totalCollateralUSDT < requiredMargin) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: `Insufficient collateral for required margin ${requiredMargin.toFixed(2)} USDT` },
+      });
+    }
+
+    const { rows: [position] } = await query(
+      `INSERT INTO cross_collateral_positions (margin_account_id, symbol, side, entry_price, quantity, maintenance_margin_req)
+       VALUES ($1, $2, $3, $4, $5, 0.05) RETURNING *`,
+      [acct.id, symbol.toUpperCase(), side === 'LONG' || side === 'long' ? 'LONG' : 'SHORT', price, qty]
+    );
+
+    res.status(201).json({ status: 'success', data: { position } });
+  } catch (err) {
+    console.error('Open margin position error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to open margin position' } });
+  }
+});
+
+// DELETE /api/v1/margin/position/:id — close a cross-collateral position
+app.delete('/api/v1/margin/position/:id', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+
+    const { rows: [acct] } = await query(`SELECT id FROM margin_accounts WHERE user_id = $1`, [userId]);
+    if (!acct) return res.status(404).json({ status: 'error', message: { error: 'Margin account not found' } });
+
+    const { rows: [pos] } = await query(
+      `SELECT * FROM cross_collateral_positions WHERE id = $1 AND margin_account_id = $2`,
+      [id, acct.id]
+    );
+    if (!pos) return res.status(404).json({ status: 'error', message: { error: 'Position not found' } });
+
+    await query(`DELETE FROM cross_collateral_positions WHERE id = $1`, [id]);
+
+    res.status(200).json({ status: 'success', data: { id: pos.id, closed: true } });
+  } catch (err) {
+    console.error('Close margin position error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to close margin position' } });
+  }
+});
+
+// GET /api/v1/margin/health — calculate margin level / health factor
+app.get('/api/v1/margin/health', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows: [acct] } = await query(`SELECT * FROM margin_accounts WHERE user_id = $1`, [userId]);
+    if (!acct) {
+      return res.status(404).json({ status: 'error', message: { error: 'Margin account not found' } });
+    }
+
+    const { rows: positions } = await query(
+      `SELECT * FROM cross_collateral_positions WHERE margin_account_id = $1`,
+      [acct.id]
+    );
+
+    const collatBalances = JSON.parse(JSON.stringify(acct.collateral_balances));
+    let totalEquity = 0;
+    let totalMaintenance = 0;
+
+    Object.entries(collatBalances).forEach(([c, bal]) => {
+      if (c === 'USDT') totalEquity += Number(bal);
+      else if (c === 'BTC') totalEquity += Number(bal) * 97250;
+      else if (c === 'ETH') totalEquity += Number(bal) * 3450;
+    });
+
+    positions.forEach((p) => {
+      const notional = Number(p.entry_price) * Number(p.quantity);
+      totalMaintenance += notional * Number(p.maintenance_margin_req);
+    });
+
+    const marginLevel = totalMaintenance > 0 ? (totalEquity / totalMaintenance) * 100 : Infinity;
+    const isLiquidationRisk = marginLevel < 100;
+
+    res.status(200).json({
+      status: 'success',
+      data: {
+        account: acct,
+        positions,
+        equity: totalEquity.toFixed(4),
+        maintenanceMarginRequired: totalMaintenance.toFixed(4),
+        marginLevel: marginLevel === Infinity ? '∞' : Number(marginLevel.toFixed(2)),
+        isLiquidationRisk,
+      },
+    });
+  } catch (err) {
+    console.error('Margin health error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to calculate margin health' } });
+  }
+});
 
 // ── Protected API endpoints (using apiAuth middleware) ───────────────
 // Example: GET /api/v1/balance (accessible via API key)

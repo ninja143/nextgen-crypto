@@ -10,6 +10,9 @@
   "scripts": {
     "start": "concurrently -n server,client -c blue,green \"npm run server\" \"npm run client\"",
     "server": "nodemon --ignore src --ignore public --ignore build server/index.js",
+    "seed": "node server/database/seeders/seed.js",
+    "db:migrate": "node server/database/migrations/run.js",
+    "db:seed": "node server/database/seeders/run.js",
     "client": "react-app-rewired start",
     "build": "react-app-rewired build",
     "test": "react-app-rewired test",
