@@ -1,7 +1,7 @@
 // Portfolio Margin & Cross-Collateralization — frontend page
 // Users can transfer collateral, view margin health, and manage cross-collateral positions.
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   Box,
   Container,
@@ -23,6 +23,7 @@ import {
   Grid,
   MenuItem
 } from '@mui/material';
+import io from 'socket.io-client';
 import axios from '../utils/axios';
 import Page from '../components/Page';
 
@@ -31,6 +32,10 @@ export default function PortfolioMargin() {
   const [positions, setPositions] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+
+  const [livePrices, setLivePrices] = useState({});
+  const [subscribedSymbols, setSubscribedSymbols] = useState(new Set());
+  const socketRef = useRef(null);
 
   const [transferForm, setTransferForm] = useState({ coin: 'USDT', amount: '', direction: 'to_margin' });
   const [positionForm, setPositionForm] = useState({
@@ -75,7 +80,43 @@ export default function PortfolioMargin() {
   useEffect(() => {
     fetchAccount();
     fetchPositions();
-  }, [fetchAccount, fetchPositions]);
+
+    const accessToken = window.localStorage.getItem('accessToken');
+    const socket = io(
+      process.env.REACT_APP_NODE_CLIENT_ENV === 'production' ? 'https://api-cr.onrender.com' : 'http://localhost:5001',
+      {
+        auth: { token: accessToken },
+        transports: ['websocket', 'polling']
+      }
+    );
+
+    socketRef.current = socket;
+
+    socket.on('connect', () => {
+      console.log('Price WebSocket connected:', socket.id);
+    });
+
+    socket.on('connect_error', (err) => {
+      console.error('Price WebSocket connection error:', err.message);
+    });
+
+    socket.on('price-update', (data) => {
+      setLivePrices((prev) => ({ ...prev, [data.symbol]: data }));
+    });
+
+    // Subscribe to price rooms for each open position symbol
+    positions.forEach((pos) => {
+      if (!subscribedSymbols.has(pos.symbol)) {
+        socket.emit('join-price-room', pos.symbol);
+        setSubscribedSymbols((prev) => new Set([...prev, pos.symbol]));
+      }
+    });
+
+    return () => {
+      subscribedSymbols.forEach((symbol) => socket.emit('leave-price-room', symbol));
+      socket.disconnect();
+    };
+  }, [fetchAccount, fetchPositions, positions, subscribedSymbols]);
 
   const handleTransfer = async (e) => {
     e.preventDefault();
@@ -129,6 +170,29 @@ export default function PortfolioMargin() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleSubscribePrice = (symbol) => {
+    const socket = socketRef.current;
+    if (!socket || subscribedSymbols.has(symbol)) return;
+    socket.emit('join-price-room', symbol);
+    setSubscribedSymbols((prev) => new Set([...prev, symbol]));
+  };
+
+  const handleUnsubscribePrice = (symbol) => {
+    const socket = socketRef.current;
+    if (!socket || !subscribedSymbols.has(symbol)) return;
+    socket.emit('leave-price-room', symbol);
+    setSubscribedSymbols((prev) => {
+      const next = new Set(prev);
+      next.delete(symbol);
+      return next;
+    });
+    setLivePrices((prev) => {
+      const next = { ...prev };
+      delete next[symbol];
+      return next;
+    });
   };
 
   const health = account ? fetchHealth() : null;
@@ -423,6 +487,86 @@ export default function PortfolioMargin() {
                             </TableRow>
                           );
                         })}
+                      </TableBody>
+                    </Table>
+                  </TableContainer>
+                )}
+              </CardContent>
+            </Card>
+          </Grid>
+
+          {/* Live Price Feed */}
+          <Grid item xs={12}>
+            <Card>
+              <CardHeader title="Live Price Feed" />
+              <CardContent>
+                <Box sx={{ mb: 2, display: 'flex', gap: 2, flexWrap: 'wrap' }}>
+                  {positions.length > 0 ? (
+                    positions.map((pos) => (
+                      <Button
+                        key={pos.symbol}
+                        size="small"
+                        variant={subscribedSymbols.has(pos.symbol) ? 'contained' : 'outlined'}
+                        onClick={() =>
+                          subscribedSymbols.has(pos.symbol)
+                            ? handleUnsubscribePrice(pos.symbol)
+                            : handleSubscribePrice(pos.symbol)
+                        }
+                      >
+                        {subscribedSymbols.has(pos.symbol) ? `Unsubscribe ${pos.symbol}` : `Subscribe ${pos.symbol}`}
+                      </Button>
+                    ))
+                  ) : (
+                    <Typography color="text.secondary">Open a position to subscribe to its price feed.</Typography>
+                  )}
+                </Box>
+
+                {Object.keys(livePrices).length === 0 && !loading && (
+                  <Typography color="text.secondary">No live price updates yet.</Typography>
+                )}
+
+                {Object.keys(livePrices).length > 0 && (
+                  <TableContainer>
+                    <Table>
+                      <TableHead>
+                        <TableRow>
+                          <TableCell>Symbol</TableCell>
+                          <TableCell>Bid</TableCell>
+                          <TableCell>Ask</TableCell>
+                          <TableCell>Mid Price</TableCell>
+                          <TableCell>24h Volume</TableCell>
+                          <TableCell>24h Change</TableCell>
+                          <TableCell>Updated</TableCell>
+                          <TableCell>Action</TableCell>
+                        </TableRow>
+                      </TableHead>
+                      <TableBody>
+                        {Object.entries(livePrices).map(([symbol, data]) => (
+                          <TableRow key={symbol}>
+                            <TableCell>
+                              <Chip label={symbol} size="small" />
+                            </TableCell>
+                            <TableCell>{data.bid?.toFixed(2)}</TableCell>
+                            <TableCell>{data.ask?.toFixed(2)}</TableCell>
+                            <TableCell>{data.midPrice?.toFixed(2)}</TableCell>
+                            <TableCell>{data.volume24h?.toLocaleString()}</TableCell>
+                            <TableCell>
+                              <Chip
+                                label={`${data.priceChange24h >= 0 ? '+' : ''}${data.priceChange24h?.toFixed(2)}%`}
+                                color={data.priceChange24h >= 0 ? 'success' : 'error'}
+                                size="small"
+                              />
+                            </TableCell>
+                            <TableCell>{new Date(data.timestamp).toLocaleTimeString()}</TableCell>
+                            <TableCell>
+                              {subscribedSymbols.has(symbol) && (
+                                <Button variant="outlined" size="small" onClick={() => handleUnsubscribePrice(symbol)}>
+                                  Unsubscribe
+                                </Button>
+                              )}
+                            </TableCell>
+                          </TableRow>
+                        ))}
                       </TableBody>
                     </Table>
                   </TableContainer>

@@ -94,6 +94,7 @@
     "simplebar": "^6.3.3",
     "simplebar-react": "^3.3.2",
     "socket.io": "^4.8.4",
+    "socket.io-client": "^4.8.4",
     "speakeasy": "^2.0.0",
     "stream-browserify": "^3.0.0",
     "stylis": "^4.4.0",

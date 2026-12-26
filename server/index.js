@@ -6,6 +6,10 @@ import express from 'express';
 import http from 'http';
 import cors from 'cors';
 import { Server as SocketIOServer } from 'socket.io';
+import { createRequire } from 'module';
+
+const require = createRequire(import.meta.url);
+const LiquidityRouter = require('../src/services/LiquidityRouter.js');
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
@@ -2640,6 +2644,40 @@ async function start() {
       credentials: true,
     },
     path: '/socket.io',
+  });
+
+  // ── Liquidity Router price streaming ──────────────────────────────
+  const liquidityRouter = new LiquidityRouter();
+  liquidityRouter.onPriceUpdate = (symbol, priceData) => {
+    broadcastPriceUpdate(io, symbol, priceData);
+  };
+
+  // Helper to broadcast price updates to all subscribers
+  const broadcastPriceUpdate = (ioInstance, symbol, priceData) => {
+    ioInstance.to(`price-${symbol}`).emit('price-update', {
+      symbol,
+      ...priceData,
+      timestamp: Date.now(),
+    });
+  };
+
+  // ── WebSocket event handlers ─────────────────────────────────────
+  io.on('connection', (socket) => {
+    console.log('WebSocket client connected:', socket.id);
+
+    socket.on('join-price-room', (symbol) => {
+      socket.join(`price-${symbol}`);
+      console.log(`Client joined price room for ${symbol}`);
+    });
+
+    socket.on('leave-price-room', (symbol) => {
+      socket.leave(`price-${symbol}`);
+      console.log(`Client left price room for ${symbol}`);
+    });
+
+    socket.on('disconnect', () => {
+      console.log('WebSocket client disconnected:', socket.id);
+    });
   });
 
   // Authenticate socket connections via JWT query param ?token=...
