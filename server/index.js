@@ -15,6 +15,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import pool, { query } from './database/connections/database.js';
 import { initializeDatabase } from './database/migrations/001_init.js';
+import { up as initializeMultiSigCustody } from './database/migrations/002_multi_sig_custody.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -2556,6 +2557,359 @@ app.get('/api/v1/margin/health', auth, async (req, res) => {
   }
 });
 
+// ── Multi-Signature Custody ─────────────────────────────────────────
+// Vaults require `threshold` distinct signers to approve a proposal.
+// Once signed, the transfer executes atomically from the owner's wallet.
+
+const MULTISIG_COINS = ['USDT', 'BTC', 'ETH'];
+
+// GET /api/v1/multisig/vaults — list vaults the user owns or signs
+app.get('/api/v1/multisig/vaults', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows: vaults } = await query(
+      `SELECT v.* FROM multi_sig_vaults v
+       WHERE v.owner_id = $1
+          OR EXISTS (SELECT 1 FROM multi_sig_signers s WHERE s.vault_id = v.id AND s.user_id = $1)
+       ORDER BY v.created_at DESC`,
+      [userId]
+    );
+    res.status(200).json({ status: 'success', data: vaults });
+  } catch (err) {
+    console.error('List multisig vaults error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to list vaults' } });
+  }
+});
+
+// POST /api/v1/multisig/vaults — create a vault { name, threshold }
+app.post('/api/v1/multisig/vaults', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { name, threshold } = req.body;
+    const t = Number(threshold);
+
+    if (!name || typeof name !== 'string' || name.trim().length < 2 || !Number.isInteger(t) || t < 1 || t > 10) {
+      return res.status(400).json({ status: 'error', message: { error: 'name (min 2 chars) and integer threshold (1-10) required' } });
+    }
+
+    const { rows: [user] } = await query('SELECT id FROM users WHERE id = $1', [userId]);
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    }
+
+    const { rows: [vault] } = await query(
+      `INSERT INTO multi_sig_vaults (owner_id, name, threshold, status)
+       VALUES ($1, $2, $3, 'active') RETURNING *`,
+      [userId, name.trim(), t]
+    );
+
+    // Creator is the first signer
+    await query(
+      `INSERT INTO multi_sig_signers (vault_id, user_id, label, added_by)
+       VALUES ($1, $2, 'Owner', $3) ON CONFLICT (vault_id, user_id) DO NOTHING`,
+      [vault.id, userId, userId]
+    );
+
+    res.status(201).json({ status: 'success', data: vault });
+  } catch (err) {
+    console.error('Create multisig vault error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to create vault' } });
+  }
+});
+
+// POST /api/v1/multisig/vaults/:id/signers — add a signer (owner only) { userId, label }
+app.post('/api/v1/multisig/vaults/:id/signers', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const vaultId = Number(req.params.id);
+    const { userId: targetUserId, label } = req.body;
+    const targetId = Number(targetUserId);
+
+    if (!Number.isInteger(targetId) || targetId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid userId (integer) required' } });
+    }
+
+    const { rows: [vault] } = await query(
+      `SELECT * FROM multi_sig_vaults WHERE id = $1 AND owner_id = $2`,
+      [vaultId, userId]
+    );
+    if (!vault) {
+      return res.status(404).json({ status: 'error', message: { error: 'Vault not found or you are not the owner' } });
+    }
+
+    const { rows: [signerUser] } = await query('SELECT id FROM users WHERE id = $1', [targetId]);
+    if (!signerUser) {
+      return res.status(404).json({ status: 'error', message: { error: 'Signer user not found' } });
+    }
+
+    await query(
+      `INSERT INTO multi_sig_signers (vault_id, user_id, label, added_by)
+       VALUES ($1, $2, $3, $4) ON CONFLICT (vault_id, user_id) DO NOTHING`,
+      [vaultId, targetId, label || null, userId]
+    );
+
+    const { rows: signers } = await query(
+      `SELECT s.id, s.user_id, s.label, s.added_at, u.name AS signer_name
+       FROM multi_sig_signers s JOIN users u ON u.id = s.user_id
+       WHERE s.vault_id = $1 ORDER BY s.added_at`,
+      [vaultId]
+    );
+
+    res.status(201).json({ status: 'success', data: signers });
+  } catch (err) {
+    console.error('Add multisig signer error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to add signer' } });
+  }
+});
+
+// GET /api/v1/multisig/vaults/:id — vault detail: signers + open proposals
+app.get('/api/v1/multisig/vaults/:id', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const vaultId = Number(req.params.id);
+
+    const { rows: [vault] } = await query(
+      `SELECT * FROM multi_sig_vaults WHERE id = $1`,
+      [vaultId]
+    );
+    if (!vault) {
+      return res.status(404).json({ status: 'error', message: { error: 'Vault not found' } });
+    }
+
+    const { rows: signers } = await query(
+      `SELECT s.id, s.user_id, s.label, s.added_at, u.name AS signer_name
+       FROM multi_sig_signers s JOIN users u ON u.id = s.user_id
+       WHERE s.vault_id = $1 ORDER BY s.added_at`,
+      [vaultId]
+    );
+
+    const { rows: proposals } = await query(
+      `SELECT p.*, u.name AS initiator_name FROM multi_sig_proposals p
+       JOIN users u ON u.id = p.initiator_id
+       WHERE p.vault_id = $1 ORDER BY p.created_at DESC LIMIT 50`,
+      [vaultId]
+    );
+
+    res.status(200).json({ status: 'success', data: { vault, signers, proposals } });
+  } catch (err) {
+    console.error('Get multisig vault error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch vault' } });
+  }
+});
+
+// GET /api/v1/multisig/proposals — all proposals the user has signed or initiated
+app.get('/api/v1/multisig/proposals', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows } = await query(
+      `SELECT p.* FROM multi_sig_proposals p
+       WHERE p.initiator_id = $1
+          OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements_text(p.signatures) s
+            WHERE s = $1::text
+          )
+       ORDER BY p.created_at DESC LIMIT 50`,
+      [userId, userId]
+    );
+    res.status(200).json({ status: 'success', data: rows });
+  } catch (err) {
+    console.error('List multisig proposals error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to list proposals' } });
+  }
+});
+
+// POST /api/v1/multisig/proposals — new custody proposal (any signer)
+// { vaultId, coin, amount, destination, description }
+app.post('/api/v1/multisig/proposals', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { vaultId, coin, amount, destination, description } = req.body;
+    const vid = Number(vaultId);
+    const amt = Number(amount);
+
+    if (!Number.isInteger(vid) || vid <= 0 || !Number.isFinite(amt) || amt <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'vaultId and positive amount required' } });
+    }
+
+    const normalizedCoin = String(coin || '').toUpperCase();
+    if (!MULTISIG_COINS.includes(normalizedCoin)) {
+      return res.status(400).json({ status: 'error', message: { error: `Unsupported coin. Supported: ${MULTISIG_COINS.join(', ')}` } });
+    }
+
+    const { rows: [vault] } = await query('SELECT * FROM multi_sig_vaults WHERE id = $1 AND status = $2', [vid, 'active']);
+    if (!vault) {
+      return res.status(404).json({ status: 'error', message: { error: 'Active vault not found' } });
+    }
+
+    const { rows: [isSigner] } = await query(
+      `SELECT 1 FROM multi_sig_signers WHERE vault_id = $1 AND user_id = $2`,
+      [vid, userId]
+    );
+    if (!isSigner) {
+      return res.status(403).json({ status: 'error', message: { error: 'You are not a signer of this vault' } });
+    }
+
+    const signatures = JSON.stringify([String(userId)]);
+    const { rows: [proposal] } = await query(
+      `INSERT INTO multi_sig_proposals
+         (vault_id, initiator_id, coin, amount, destination, description, status, signatures, signed_count)
+       VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7::jsonb, 1)
+       RETURNING *`,
+      [vid, userId, normalizedCoin, amt.toFixed(8), destination || null, description || null, signatures]
+    );
+
+    // Initiator's own signature may satisfy threshold immediately
+    let status = 'pending';
+    if (Number(vault.threshold) <= 1) {
+      status = 'executed';
+      await query(`UPDATE multi_sig_proposals SET status = $1, executed_at = NOW(), updated_at = NOW() WHERE id = $2`, [status, proposal.id]);
+    }
+
+    res.status(201).json({ status: 'success', data: { ...proposal, status } });
+  } catch (err) {
+    console.error('Create multisig proposal error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to create proposal' } });
+  }
+});
+
+// POST /api/v1/multisig/proposals/:id/sign — co-sign (any signer, once each)
+app.post('/api/v1/multisig/proposals/:id/sign', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const proposalId = Number(req.params.id);
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const { rows: [proposal] } = await client.query(
+        `SELECT p.* FROM multi_sig_proposals p WHERE p.id = $1 FOR UPDATE`,
+        [proposalId]
+      );
+      if (!proposal) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', message: { error: 'Proposal not found' } });
+      }
+      if (proposal.status !== 'pending') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', message: { error: `Proposal is ${proposal.status}, cannot sign` } });
+      }
+
+      const sigs = proposal.signatures || [];
+      if (sigs.includes(String(userId))) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', message: { error: 'Already signed this proposal' } });
+      }
+
+      const { rows: [isSigner] } = await client.query(
+        `SELECT 1 FROM multi_sig_signers WHERE vault_id = $1 AND user_id = $2`,
+        [proposal.vault_id, userId]
+      );
+      if (!isSigner) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ status: 'error', message: { error: 'You are not a signer of this vault' } });
+      }
+
+      const newSigs = [...sigs, String(userId)];
+      const signedCount = newSigs.length;
+
+      const { rows: [vault] } = await client.query(
+        `SELECT v.* FROM multi_sig_vaults v WHERE v.id = $1 FOR UPDATE`,
+        [proposal.vault_id]
+      );
+
+      if (signedCount >= Number(vault.threshold)) {
+        // Execute: debit the owner's wallet atomically
+        const { rows: [owner] } = await client.query(
+          `SELECT w.* FROM wallets w WHERE w.user_id = $1 FOR UPDATE`,
+          [vault.owner_id]
+        );
+        if (!owner) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ status: 'error', message: { error: 'Vault owner wallet not found' } });
+        }
+
+        const balances = JSON.parse(JSON.stringify(owner.balances));
+        const bal = Number(balances[proposal.coin] || 0);
+        if (bal < Number(proposal.amount)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ status: 'error', message: { error: 'Insufficient owner balance to execute' } });
+        }
+
+        balances[proposal.coin] = (bal - Number(proposal.amount)).toFixed(8);
+        await client.query(`UPDATE wallets SET balances = $1::jsonb WHERE user_id = $2`, [JSON.stringify(balances), vault.owner_id]);
+
+        await client.query(
+          `UPDATE multi_sig_proposals SET status = 'executed', signatures = $1::jsonb, signed_count = $2, executed_at = NOW(), updated_at = NOW() WHERE id = $3`,
+          [JSON.stringify(newSigs), signedCount, proposal.id]
+        );
+
+        await client.query(
+          `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+          [vault.owner_id, 'multisig_execute', JSON.stringify({ proposalId, coin: proposal.coin, amount: proposal.amount, destination: proposal.destination, signers: newSigs }), req.ip]
+        );
+
+        await client.query('COMMIT');
+        return res.status(200).json({ status: 'success', data: { proposalId, executed: true, signatures: newSigs } });
+      }
+
+      await client.query(
+        `UPDATE multi_sig_proposals SET signatures = $1::jsonb, signed_count = $2, updated_at = NOW() WHERE id = $3`,
+        [JSON.stringify(newSigs), signedCount, proposal.id]
+      );
+      await client.query('COMMIT');
+
+      res.status(200).json({
+        status: 'success',
+        data: {
+          proposalId,
+          executed: false,
+          signatures: newSigs,
+          signedCount,
+          threshold: Number(vault.threshold),
+          signaturesRemaining: Number(vault.threshold) - signedCount,
+        },
+      });
+    } catch (txErr) {
+      await client.query('ROLLBACK');
+      throw txErr;
+    } finally {
+      client.release();
+    }
+  } catch (err) {
+    console.error('Sign multisig proposal error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to sign proposal' } });
+  }
+});
+
+// POST /api/v1/multisig/proposals/:id/reject — owner or initiator cancels
+app.post('/api/v1/multisig/proposals/:id/reject', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const proposalId = Number(req.params.id);
+
+    const { rows: [proposal] } = await query(
+      `SELECT p.*, v.owner_id FROM multi_sig_proposals p JOIN multi_sig_vaults v ON v.id = p.vault_id WHERE p.id = $1`,
+      [proposalId]
+    );
+    if (!proposal) {
+      return res.status(404).json({ status: 'error', message: { error: 'Proposal not found' } });
+    }
+    if (userId !== Number(proposal.initiator_id) && userId !== Number(proposal.owner_id)) {
+      return res.status(403).json({ status: 'error', message: { error: 'Only the initiator or vault owner may reject' } });
+    }
+    if (proposal.status !== 'pending') {
+      return res.status(400).json({ status: 'error', message: { error: `Proposal is ${proposal.status}, cannot reject` } });
+    }
+
+    await query(`UPDATE multi_sig_proposals SET status = 'rejected', updated_at = NOW() WHERE id = $1`, [proposalId]);
+    res.status(200).json({ status: 'success', data: { proposalId, status: 'rejected' } });
+  } catch (err) {
+    console.error('Reject multisig proposal error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to reject proposal' } });
+  }
+});
+
 // ── Protected API endpoints (using apiAuth middleware) ───────────────
 // Example: GET /api/v1/balance (accessible via API key)
 app.get('/api/v1/balance', apiAuth, async (req, res) => {
@@ -2622,6 +2976,7 @@ async function start() {
 
   try {
     await initializeDatabase();
+    await initializeMultiSigCustody();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);

@@ -34,6 +34,7 @@ export const PATH_DASHBOARD = {
     aiCopilot: path(ROOTS_DASHBOARD, '/ai-copilot'),
     proofOfReserves: path(ROOTS_DASHBOARD, '/proof-of-reserves'),
     portfolioMargin: path(ROOTS_DASHBOARD, '/portfolio-margin'),
+    multiSigCustody: path(ROOTS_DASHBOARD, '/multi-sig-custody'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {

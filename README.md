@@ -86,6 +86,14 @@ NextGen Crypto is built on a decoupled, scalable client-server architecture desi
 - **Use Case**: Enables leveraged trading by allowing users to collateralize assets across multiple coins and open cross-collateral positions.
 - **Features**: Margin account auto-creation, wallet↔margin collateral transfers with row-level locking, open/close cross-collateral positions with leverage validation, and real-time health factor / maintenance margin / liquidation risk calculation.
 
+### 9. Multi-Signature Custody
+- **Use Case**: Institutional treasuries require multiple authorized signers to approve large withdrawals or transfers before funds leave the platform.
+- **Features**: Multi-sig vault creation with configurable signing thresholds, signer management by vault owner, custody proposals that require N-of-M signatures before execution, atomic threshold execution with row-level locking and wallet debit, and full audit logging of every executed transfer.
+
+### 10. Real-Time Price Streaming
+- **Use Case**: Traders need live ticker updates without polling, especially when monitoring leveraged margin positions.
+- **Features**: WebSocket price stream on the Portfolio Margin page using live exchange feeds, with automatic reconnection and per-coin tick updates.
+
 ---
 
 ## 🖼️ Layouts & Interface Previews
@@ -170,8 +178,8 @@ npm run lint     # Run ESLint validation on ./src
 
 ## 🔮 Future Development Roadmap
 
-1. **Real-Time WebSocket Price Streaming**: Integration with live exchange feeds (Binance / CoinGecko APIs) for live ticker updates and order books.
-2. **Multi-Signature Custody Integration**: Support for hardware wallets (Ledger, Trezor) and multi-sig treasury management.
+1. ✅ **Real-Time WebSocket Price Streaming** (shipped — see §10): Integration with live exchange feeds (Binance / CoinGecko APIs) for live ticker updates and order books.
+2. ✅ **Multi-Signature Custody Integration** (shipped — see §9): Multi-sig treasury management with threshold-gated custody proposals. Hardware wallet (Ledger / Trezor) device pairing remains a future extension.
 3. **Advanced Institutional Liquidity Router**: Smart order routing across decentralized and centralized liquidity pools.
 4. **Automated KYC/AML Compliance Engine**: Third-party identity verification pipelines (Sumsub / Persona) integrated into onboarding.
 5. **Options & Derivatives Trading Desk**: Margin trading, perpetual futures, and risk management calculators.
