@@ -17,6 +17,7 @@ import pool, { query } from './database/connections/database.js';
 import { initializeDatabase } from './database/migrations/001_init.js';
 import { up as initializeMultiSigCustody } from './database/migrations/002_multi_sig_custody.js';
 import { up as initializeKycCompliance } from './database/migrations/003_kyc_compliance.js';
+import { up as initializeDerivativesDesk } from './database/migrations/004_derivatives_desk.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -2197,6 +2198,300 @@ app.put('/api/v1/admin/kyc/documents/:id/decision', auth, isAdmin, async (req, r
   }
 });
 
+// ── Options & Derivatives Trading Desk (Roadmap #5) ─────────────────
+// Perpetual futures and European options on a fixed USDT collateral pool.
+// Mark prices follow the simulated feed: BTC/USDT 97250, ETH/USDT 3450, BNB/USDT 595.
+// Collateral is debited on open, credited on close/liquidate (atomic, row-locked).
+
+const DERIV_SYMBOLS = ['BTC/USDT', 'ETH/USDT', 'BNB/USDT'];
+const DERIV_MARK_PRICES = { 'BTC/USDT': 97250.5, 'ETH/USDT': 3450.25, 'BNB/USDT': 595.3 };
+const PERP_MARGIN = 0.1; // 10% initial margin, 5% maintenance
+const OPTION_PREMIUM = 0.05; // 5% of notional premium (simulated pricing)
+
+const derivUnrealizedPnl = (pos, mark) => {
+  const qty = Number(pos.quantity);
+  const entry = Number(pos.entry_price);
+  if (pos.type === 'perpetual') {
+    const dir = pos.side === 'long' ? 1 : -1;
+    return dir * (mark - entry) * qty;
+  }
+  // option: value at expiry or settlement mark
+  const intrinsic = pos.side === 'call' ? Math.max(mark - entry, 0) : Math.max(entry - mark, 0);
+  return intrinsic * qty;
+};
+
+// GET /api/v1/derivatives/account — get or create user's derivatives account
+app.get('/api/v1/derivatives/account', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const client = await pool.connect();
+    try {
+      const { rows: [acct] } = await client.query(
+        `SELECT * FROM derivatives_accounts WHERE user_id = $1`,
+        [userId]
+      );
+      if (acct) {
+        return res.status(200).json({ status: 'success', data: acct });
+      }
+      const { rows: [created] } = await client.query(
+        `INSERT INTO derivatives_accounts (user_id, balances, is_active)
+         VALUES ($1, '{"USDT": 10000}'::jsonb, true) RETURNING *`,
+        [userId]
+      );
+      res.status(201).json({ status: 'success', data: created });
+    } finally {
+      client.release();
+    }
+  } catch (err) {
+    console.error('Derivatives account error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch derivatives account' } });
+  }
+});
+
+// GET /api/v1/derivatives/positions — list open + closed positions with live PnL
+app.get('/api/v1/derivatives/positions', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { status } = req.query;
+    const { rows } = await query(
+      `SELECT * FROM derivatives_positions WHERE user_id = $1
+       ${status ? `AND status = $2` : ''}
+       ORDER BY created_at DESC LIMIT 100`,
+      status ? [userId, status] : [userId]
+    );
+    const positions = rows.map((p) => {
+      const mark = p.symbol in DERIV_MARK_PRICES ? DERIV_MARK_PRICES[p.symbol] : Number(p.entry_price);
+      const unrealized = p.status === 'open' ? derivUnrealizedPnl(p, mark) : 0;
+      return {
+        ...p,
+        mark_price: mark,
+        unrealized_pnl: Number(unrealized.toFixed(4)),
+        total_pnl: Number((Number(p.realized_pnl) + unrealized).toFixed(4)),
+        liq_price: p.type === 'perpetual'
+          ? p.side === 'long'
+            ? Number((Number(p.entry_price) * (1 - (PERP_MARGIN - 0.05) / Number(p.leverage))).toFixed(2))
+            : Number((Number(p.entry_price) * (1 + (PERP_MARGIN - 0.05) / Number(p.leverage))).toFixed(2))
+          : null,
+      };
+    });
+    res.status(200).json({ status: 'success', data: positions });
+  } catch (err) {
+    console.error('List derivatives positions error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to list derivatives positions' } });
+  }
+});
+
+// POST /api/v1/derivatives/positions — open a perpetual or option
+app.post('/api/v1/derivatives/positions', auth, async (req, res) => {
+  const userId = req.user.id;
+  const { type, symbol, side, entryPrice, quantity, leverage, strike, expiry, notional } = req.body;
+  const t = type === 'option' ? 'option' : 'perpetual';
+  const s = String(symbol || '').toUpperCase();
+  const qty = Number(quantity);
+  const lev = t === 'perpetual' ? Number(leverage || 1) : 1;
+  const entry = t === 'perpetual' ? Number(entryPrice) : Number(strike);
+
+  if (!DERIV_SYMBOLS.includes(s)) {
+    return res.status(400).json({ status: 'error', message: { error: `Unsupported symbol: ${symbol}. Supported: ${DERIV_SYMBOLS.join(', ')}` } });
+  }
+  const validSides = t === 'perpetual' ? ['long', 'short'] : ['call', 'put'];
+  if (!validSides.includes(side)) {
+    return res.status(400).json({ status: 'error', message: { error: `Invalid side for ${t}. Use: ${validSides.join(', ')}` } });
+  }
+  if (!Number.isFinite(qty) || qty <= 0) {
+    return res.status(400).json({ status: 'error', message: { error: 'Positive quantity required' } });
+  }
+  if (!Number.isFinite(entry) || entry <= 0) {
+    const field = t === 'perpetual' ? 'entryPrice' : 'strike';
+    return res.status(400).json({ status: 'error', message: { error: `Positive ${field} required` } });
+  }
+  if (t === 'perpetual' && (!Number.isInteger(lev) || lev < 1 || lev > 100)) {
+    return res.status(400).json({ status: 'error', message: { error: 'Leverage must be an integer 1-100' } });
+  }
+  if (t === 'option' && (!expiry || isNaN(new Date(expiry).getTime()))) {
+    return res.status(400).json({ status: 'error', message: { error: 'Valid expiry (ISO date) required for options' } });
+  }
+
+  const notionalValue = entry * qty * (t === 'perpetual' ? lev : 1);
+  const marginReq = t === 'perpetual' ? notionalValue * PERP_MARGIN : notionalValue * OPTION_PREMIUM;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [acct] } = await client.query(
+      `SELECT * FROM derivatives_accounts WHERE user_id = $1 FOR UPDATE`,
+      [userId]
+    );
+    if (!acct) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Derivatives account not found. Call GET /api/v1/derivatives/account first.' } });
+    }
+    const balances = JSON.parse(JSON.stringify(acct.balances));
+    const usdt = Number(balances.USDT || 0);
+    if (usdt < marginReq) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: `Insufficient USDT collateral: need ${marginReq.toFixed(2)}, have ${usdt.toFixed(2)}` } });
+    }
+    balances.USDT = Number((usdt - marginReq).toFixed(4));
+    await client.query(
+      `UPDATE derivatives_accounts SET balances = $1, updated_at = NOW() WHERE id = $2`,
+      [JSON.stringify(balances), acct.id]
+    );
+
+    const { rows: [pos] } = await client.query(
+      `INSERT INTO derivatives_positions (user_id, type, symbol, side, entry_price, quantity, leverage, strike, expiry, open_margin, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'open') RETURNING *`,
+      [userId, t, s, side, entry, qty, lev, t === 'option' ? entry : null, t === 'option' ? new Date(expiry) : null, marginReq]
+    );
+
+    await client.query(
+      `INSERT INTO derivatives_settlements (position_id, user_id, action, price, pnl, details)
+       VALUES ($1,$2,'open',$3,$4,$5)`,
+      [pos.id, userId, entry, 0, JSON.stringify({ margin: marginReq, ...(notional ? { notional: Number(notional) } : {}) })]
+    );
+
+    await client.query('COMMIT');
+    res.status(201).json({
+      status: 'success',
+      data: { position: pos, marginRequired: Number(marginReq.toFixed(4)), remainingUSDT: balances.USDT },
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Open derivatives position error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to open derivatives position' } });
+  } finally {
+    client.release();
+  }
+});
+
+// DELETE /api/v1/derivatives/positions/:id — close a position at a price
+app.delete('/api/v1/derivatives/positions/:id', auth, async (req, res) => {
+  const userId = req.user.id;
+  const { closePrice } = req.body || {};
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [pos] } = await client.query(
+      `SELECT * FROM derivatives_positions WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [req.params.id, userId]
+    );
+    if (!pos) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Position not found' } });
+    }
+    if (pos.status !== 'open') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Position is already closed' } });
+    }
+    const mark = Number(closePrice) || DERIV_MARK_PRICES[pos.symbol] || Number(pos.entry_price);
+    const pnl = derivUnrealizedPnl(pos, mark);
+    const total = Number(pos.realized_pnl) + pnl;
+
+    const { rows: [acct] } = await client.query(
+      `SELECT * FROM derivatives_accounts WHERE user_id = $1 FOR UPDATE`,
+      [userId]
+    );
+    const balances = acct ? JSON.parse(JSON.stringify(acct.balances)) : { USDT: 0 };
+    const usdt = Number(balances.USDT || 0) + Number(pos.open_margin) + total;
+    balances.USDT = Number(Math.max(usdt, 0).toFixed(4));
+    if (acct) {
+      await client.query(
+        `UPDATE derivatives_accounts SET balances = $1, updated_at = NOW() WHERE id = $2`,
+        [JSON.stringify(balances), acct.id]
+      );
+    }
+
+    await client.query(
+      `UPDATE derivatives_positions SET status = 'closed', realized_pnl = $1, closed_at = NOW() WHERE id = $2`,
+      [total, pos.id]
+    );
+    await client.query(
+      `INSERT INTO derivatives_settlements (position_id, user_id, action, price, pnl, details)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [pos.id, userId, 'close', mark, total, JSON.stringify({ openMargin: Number(pos.open_margin) })]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1,$2,$3,$4)`,
+      [userId, `derivatives_closed`, JSON.stringify({ positionId: pos.id, symbol: pos.symbol, price: mark, pnl: total }), req.ip]
+    );
+
+    await client.query('COMMIT');
+    res.status(200).json({
+      status: 'success',
+      data: { positionId: pos.id, price: mark, realizedPnl: Number(total.toFixed(4)), total: Number((Number(pos.realized_pnl) + pnl).toFixed(4)) },
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Close derivatives position error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to close derivatives position' } });
+  } finally {
+    client.release();
+  }
+});
+
+// GET /api/v1/derivatives/settlements — PnL history
+app.get('/api/v1/derivatives/settlements', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows } = await query(
+      `SELECT s.*, p.symbol, p.side, p.type FROM derivatives_settlements s
+       JOIN derivatives_positions p ON p.id = s.position_id
+       WHERE s.user_id = $1 ORDER BY s.created_at DESC LIMIT 100`,
+      [userId]
+    );
+    res.status(200).json({ status: 'success', data: rows });
+  } catch (err) {
+    console.error('List derivatives settlements error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to list settlements' } });
+  }
+});
+
+// GET /api/v1/derivatives/options — option pricing + risk calculator
+app.get('/api/v1/derivatives/options', auth, async (req, res) => {
+  const { symbol, strike, expiry } = req.query;
+  const s = String(symbol || '').toUpperCase();
+  if (!DERIV_SYMBOLS.includes(s)) {
+    return res.status(400).json({ status: 'error', message: { error: `Unsupported symbol. Supported: ${DERIV_SYMBOLS.join(', ')}` } });
+  }
+  const spot = DERIV_MARK_PRICES[s];
+  const k = Number(strike) || spot;
+  const days = Math.max((new Date(expiry || Date.now() + 30 * 864e5).getTime() - Date.now()) / 864e5, 1);
+  const annualVol = 0.55; // simulated 55% annualized vol
+  const r = 0.02;
+  const sigma = annualVol * Math.sqrt(days / 365);
+  const d1 = (Math.log(spot / k) + (r + 0.5 * annualVol * annualVol) * (days / 365)) / sigma;
+  const d2 = d1 - sigma;
+  // CDF approximation (Abramowitz & Stegun 26.2.17)
+  const cdf = (x) => {
+    const a1 = 0.252422707, a2 = 0.539498933, a3 = 0.783102464, a4 = -4.432198129, a5 = 14.21413323;
+    const p = 0.332694575;
+    const z = Math.abs(x);
+    const t = 1 / (1 + p * z);
+    const pdf = t * Math.exp(-z * z / 2) * Math.sqrt(2 / Math.PI);
+    const c = ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * pdf;
+    return x < 0 ? 1 - c : c;
+  };
+  const call = Math.max(spot - k * Math.exp(-r * days / 365), 0);
+  const put = Math.max(k - spot, 0);
+  const premiumC = Math.max(spot - k, 0) + sigma * spot * cdf(d1); // simplified approximation
+  const premiumP = k - Math.max(spot - k, 0) + sigma * k * cdf(-d1);
+  res.status(200).json({
+    status: 'success',
+    data: {
+      symbol: s,
+      spot,
+      strike: k,
+      expiryDays: Number(days.toFixed(1)),
+      intrinsic: { call: call, put: put },
+      timeValue: { call: Number(Math.max(premiumC - call, 0).toFixed(4)), put: Number(Math.max(premiumP - put, 0).toFixed(4)) },
+      premium: { call: Number(premiumC.toFixed(4)), put: Number(premiumP.toFixed(4)) },
+      d1, d2,
+      breakeven: { call: Number((k + premiumC).toFixed(2)), put: Number(Math.max(k - premiumP, 0).toFixed(2)) },
+      moneyness: k < spot ? 'in-the-money' : k > spot ? 'out-of-the-money' : 'at-the-money',
+    },
+  });
+});
+
 // ── Deposit & Withdrawal endpoints ──────────────────────────────────
 // GET /api/v1/wallets/getBalance  ← already defined above
 // GET /api/v1/deposits — list user's deposits
@@ -3228,6 +3523,7 @@ async function start() {
     await initializeDatabase();
     await initializeMultiSigCustody();
     await initializeKycCompliance();
+    await initializeDerivativesDesk();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);

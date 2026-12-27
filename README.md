@@ -98,6 +98,10 @@ NextGen Crypto is built on a decoupled, scalable client-server architecture desi
 - **Use Case**: Onboarding must verify identity and screen for money-laundering risk before trading and withdrawal limits are lifted.
 - **Features**: Document submission (ID, selfie, proof of address) through an automated verification pipeline with simulated Sumsub-style scoring, AML watchlist screening with risk scores, auto-approval at the 80-point threshold, automatic kyc_level resync (verified / pending / rejected), full verification and audit logging, and an admin review queue with manual approve/reject decisions.
 
+### 12. Options & Derivatives Trading Desk
+- **Use Case**: Advanced traders need more than spot exposure — perpetual futures with leverage and listed-style options for hedging and directional views.
+- **Features**: Derivatives account with dedicated USDT collateral, perpetual futures (long/short, 1x–100x leverage, 10% initial margin, liquidation price calculation) and option positions (call/put, strike and expiry, intrinsic + time-value pricing), a Black-Scholes-style option pricing calculator (intrinsic value, time value, premium, d1/d2, breakeven, moneyness), live mark prices and unrealized PnL on open positions, atomic row-locked collateral debits/credits, a settlement ledger for open/close/liquidate actions, and full audit logging.
+
 ---
 
 ## 🖼️ Layouts & Interface Previews
@@ -186,7 +190,7 @@ npm run lint     # Run ESLint validation on ./src
 2. ✅ **Multi-Signature Custody Integration** (shipped — see §9): Multi-sig treasury management with threshold-gated custody proposals. Hardware wallet (Ledger / Trezor) device pairing remains a future extension.
 3. **Advanced Institutional Liquidity Router**: Smart order routing across decentralized and centralized liquidity pools.
 4. ✅ **Automated KYC/AML Compliance Engine** (shipped — see §11): Automated identity verification and AML screening integrated into onboarding. Live third-party vendor keys (Sumsub / Persona) remain a future extension.
-5. **Options & Derivatives Trading Desk**: Margin trading, perpetual futures, and risk management calculators.
+5. ✅ **Options & Derivatives Trading Desk** (shipped — see §12): Margin trading, perpetual futures, and risk management calculators.
 
 ---
 

@@ -36,6 +36,7 @@ export const PATH_DASHBOARD = {
     portfolioMargin: path(ROOTS_DASHBOARD, '/portfolio-margin'),
     multiSigCustody: path(ROOTS_DASHBOARD, '/multi-sig-custody'),
     kycCompliance: path(ROOTS_DASHBOARD, '/kyc-compliance'),
+    derivativesDesk: path(ROOTS_DASHBOARD, '/derivatives-desk'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {
