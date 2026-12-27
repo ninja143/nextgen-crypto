@@ -37,6 +37,7 @@ export const PATH_DASHBOARD = {
     multiSigCustody: path(ROOTS_DASHBOARD, '/multi-sig-custody'),
     kycCompliance: path(ROOTS_DASHBOARD, '/kyc-compliance'),
     derivativesDesk: path(ROOTS_DASHBOARD, '/derivatives-desk'),
+    liquidityRouter: path(ROOTS_DASHBOARD, '/liquidity-router'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {

@@ -102,6 +102,10 @@ NextGen Crypto is built on a decoupled, scalable client-server architecture desi
 - **Use Case**: Advanced traders need more than spot exposure — perpetual futures with leverage and listed-style options for hedging and directional views.
 - **Features**: Derivatives account with dedicated USDT collateral, perpetual futures (long/short, 1x–100x leverage, 10% initial margin, liquidation price calculation) and option positions (call/put, strike and expiry, intrinsic + time-value pricing), a Black-Scholes-style option pricing calculator (intrinsic value, time value, premium, d1/d2, breakeven, moneyness), live mark prices and unrealized PnL on open positions, atomic row-locked collateral debits/credits, a settlement ledger for open/close/liquidate actions, and full audit logging.
 
+### 13. Advanced Institutional Liquidity Router
+- **Use Case**: Institutional desks need smart order routing across centralized and decentralized venues to minimize slippage, fees, and market impact at scale.
+- **Features**: Six simulated liquidity venues (Binance Spot, Kraken Pro, Coinbase Advanced, Uniswap V3, dYdX, Osmosis) with per-venue fee, depth, speed, and risk profiles, optimal-route solver with maker-rebate and impact-aware scoring, simulated execution with slippage in bps and full fee breakdown, live provider health checks, batch order execution across symbols (up to 20 orders), and a VaR-based risk analysis panel (95%/99% VaR, margin requirements, RED/YELLOW/GREEN recommendation) — all wired to the dashboard route `/liquidity-router` and streamed to clients via the existing price pipeline.
+
 ---
 
 ## 🖼️ Layouts & Interface Previews
@@ -188,7 +192,7 @@ npm run lint     # Run ESLint validation on ./src
 
 1. ✅ **Real-Time WebSocket Price Streaming** (shipped — see §10): Integration with live exchange feeds (Binance / CoinGecko APIs) for live ticker updates and order books.
 2. ✅ **Multi-Signature Custody Integration** (shipped — see §9): Multi-sig treasury management with threshold-gated custody proposals. Hardware wallet (Ledger / Trezor) device pairing remains a future extension.
-3. **Advanced Institutional Liquidity Router**: Smart order routing across decentralized and centralized liquidity pools.
+3. ✅ **Advanced Institutional Liquidity Router** (shipped — see §13): Smart order routing across decentralized and centralized liquidity pools.
 4. ✅ **Automated KYC/AML Compliance Engine** (shipped — see §11): Automated identity verification and AML screening integrated into onboarding. Live third-party vendor keys (Sumsub / Persona) remain a future extension.
 5. ✅ **Options & Derivatives Trading Desk** (shipped — see §12): Margin trading, perpetual futures, and risk management calculators.
 

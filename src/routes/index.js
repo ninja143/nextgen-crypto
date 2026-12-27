@@ -102,6 +102,7 @@ export default function Router() {
         { path: 'multi-sig-custody', element: <MultiSigCustody /> },
         { path: 'kyc-compliance', element: <KycCompliance /> },
         { path: 'derivatives-desk', element: <DerivativesDesk /> },
+        { path: 'liquidity-router', element: <LiquidityRouter /> },
         { path: 'Contact-us', element: <ContactUs /> }
       ]
     },
@@ -145,6 +146,7 @@ const PortfolioMargin = Loadable(lazy(() => import('../pages/PortfolioMargin')))
 const MultiSigCustody = Loadable(lazy(() => import('../pages/MultiSigCustody')));
 const KycCompliance = Loadable(lazy(() => import('../pages/KycCompliance')));
 const DerivativesDesk = Loadable(lazy(() => import('../pages/DerivativesDesk')));
+const LiquidityRouter = Loadable(lazy(() => import('../pages/LiquidityRouter')));
 const ContactUs = Loadable(lazy(() => import('../pages/ContactUs')));
 const UpdatePassword = Loadable(lazy(() => import('../pages/UpdatePassword')));
 const UpdateTransactionKey = Loadable(lazy(() => import('../pages/UpdateTransactionKey')));

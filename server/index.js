@@ -2492,6 +2492,132 @@ app.get('/api/v1/derivatives/options', auth, async (req, res) => {
   });
 });
 
+// ── Liquidity Router (Roadmap #3) ─────────────────────────────────
+const liquidityRouter = new LiquidityRouter();
+const LQ_SYMBOLS = ['BTC', 'ETH', 'BNB'];
+const LIQUIDITY_PROVIDERS = [
+  { name: 'Binance Spot', type: 'cex', baseFeeRate: 0.001, liquidityDepth: 2500000, maxOrderSize: 5000000, speedScore: 0.95, riskScore: 0.12, makerRebate: 0 },
+  { name: 'Kraken Pro', type: 'cex', baseFeeRate: 0.0012, liquidityDepth: 900000, maxOrderSize: 2000000, speedScore: 0.85, riskScore: 0.18, makerRebate: 0 },
+  { name: 'Coinbase Advanced', type: 'cex', baseFeeRate: 0.004, liquidityDepth: 1200000, maxOrderSize: 3000000, speedScore: 0.9, riskScore: 0.1, makerRebate: 0 },
+  { name: 'Uniswap V3', type: 'dex', baseFeeRate: 0.003, liquidityDepth: 1800000, maxOrderSize: 4000000, speedScore: 0.65, riskScore: 0.35, makerRebate: 0 },
+  { name: 'dYdX', type: 'dex', baseFeeRate: 0.002, liquidityDepth: 700000, maxOrderSize: 1500000, speedScore: 0.75, riskScore: 0.3, makerRebate: 0.0002 },
+  { name: 'Osmosis', type: 'dex', baseFeeRate: 0.0025, liquidityDepth: 400000, maxOrderSize: 1000000, speedScore: 0.6, riskScore: 0.4, makerRebate: 0 },
+];
+for (const p of LIQUIDITY_PROVIDERS) liquidityRouter.registerProvider(p.name, p);
+
+// GET /api/v1/liquidity/providers — registered liquidity providers
+app.get('/api/v1/liquidity/providers', auth, async (_req, res) => {
+  try {
+    const providers = Array.from(liquidityRouter.providers.values()).map((p) => ({
+      name: p.name,
+      type: p.type,
+      isActive: p.isActive,
+      baseFeeRate: p.baseFeeRate,
+      liquidityDepth: p.liquidityDepth,
+      maxOrderSize: p.maxOrderSize,
+      speedScore: p.speedScore,
+      riskScore: p.riskScore,
+      makerRebate: p.makerRebate,
+      lastHealthCheck: p.lastHealthCheck,
+    }));
+    res.status(200).json({ status: 'success', data: { providers } });
+  } catch (err) {
+    console.error('list liquidity providers error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to list liquidity providers' } });
+  }
+});
+
+// POST /api/v1/liquidity/route — smart-route an order across providers
+app.post('/api/v1/liquidity/route', auth, async (req, res) => {
+  try {
+    const { symbol, side, quantity, useCase } = req.body || {};
+    const s = String(symbol || '').toUpperCase();
+    if (!LQ_SYMBOLS.includes(s)) {
+      return res.status(400).json({ status: 'error', message: { error: `Unsupported symbol. Supported: ${LQ_SYMBOLS.join(', ')}` } });
+    }
+    const sSide = String(side || 'BUY').toUpperCase();
+    if (!['BUY', 'SELL'].includes(sSide)) {
+      return res.status(400).json({ status: 'error', message: { error: "Side must be 'BUY' or 'SELL'" } });
+    }
+    const q = Number(quantity);
+    if (!Number.isFinite(q) || q <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be a positive number' } });
+    }
+    const result = await liquidityRouter.findOptimalRoute(s, sSide, q, useCase || 'institutional');
+    res.status(200).json({ status: 'success', data: result });
+  } catch (err) {
+    if (String(err.message || '').startsWith('No liquidity')) {
+      return res.status(400).json({ status: 'error', message: { error: err.message } });
+    }
+    console.error('liquidity route error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to route order' } });
+  }
+});
+
+// POST /api/v1/liquidity/batch — batch-execute multiple orders
+app.post('/api/v1/liquidity/batch', auth, async (req, res) => {
+  try {
+    const { orders } = req.body || {};
+    if (!Array.isArray(orders) || orders.length === 0 || orders.length > 20) {
+      return res.status(400).json({ status: 'error', message: { error: 'orders must be a non-empty array of at most 20 entries' } });
+    }
+    for (const o of orders) {
+      const s = String(o?.symbol || '').toUpperCase();
+      if (!LQ_SYMBOLS.includes(s) || !Number.isFinite(Number(o?.quantity)) || Number(o?.quantity) <= 0) {
+        return res.status(400).json({ status: 'error', message: { error: 'Each order needs a supported symbol and a positive quantity' } });
+      }
+    }
+    const result = await liquidityRouter.batchExecute(orders);
+    await query(
+      'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
+      [req.user.id, 'liquidity_batch', JSON.stringify({ batchId: result.batchId, totalOrders: result.totalOrders }), req.ip]
+    );
+    res.status(201).json({ status: 'success', data: result });
+  } catch (err) {
+    console.error('liquidity batch error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to execute batch orders' } });
+  }
+});
+
+// GET /api/v1/liquidity/risk — institutional risk analysis for an order
+app.get('/api/v1/liquidity/risk', auth, async (req, res) => {
+  try {
+    const { symbol, quantity, side, leverage } = req.query;
+    const s = String(symbol || '').toUpperCase();
+    if (!LQ_SYMBOLS.includes(s)) {
+      return res.status(400).json({ status: 'error', message: { error: `Unsupported symbol. Supported: ${LQ_SYMBOLS.join(', ')}` } });
+    }
+    const q = Number(quantity);
+    if (!Number.isFinite(q) || q <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be a positive number' } });
+    }
+    const sSide = String(side || 'BUY').toUpperCase();
+    if (!['BUY', 'SELL'].includes(sSide)) {
+      return res.status(400).json({ status: 'error', message: { error: "Side must be 'BUY' or 'SELL'" } });
+    }
+    const lev = Number(leverage) || 1;
+    if (!Number.isFinite(lev) || lev < 1 || lev > 50) {
+      return res.status(400).json({ status: 'error', message: { error: 'Leverage must be between 1 and 50' } });
+    }
+    const result = await liquidityRouter.riskAnalysis(s, q, sSide, lev);
+    res.status(200).json({ status: 'success', data: result });
+  } catch (err) {
+    console.error('liquidity risk error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to run risk analysis' } });
+  }
+});
+
+// GET /api/v1/liquidity/health — provider health check
+app.get('/api/v1/liquidity/health', auth, async (_req, res) => {
+  try {
+    const results = await liquidityRouter.healthCheck();
+    res.status(200).json({ status: 'success', data: { health: results } });
+  } catch (err) {
+    console.error('liquidity health error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to check provider health' } });
+  }
+});
+
 // ── Deposit & Withdrawal endpoints ──────────────────────────────────
 // GET /api/v1/wallets/getBalance  ← already defined above
 // GET /api/v1/deposits — list user's deposits
@@ -3549,7 +3675,6 @@ async function start() {
   });
 
   // ── Liquidity Router price streaming ──────────────────────────────
-  const liquidityRouter = new LiquidityRouter();
   liquidityRouter.onPriceUpdate = (symbol, priceData) => {
     broadcastPriceUpdate(io, symbol, priceData);
   };
