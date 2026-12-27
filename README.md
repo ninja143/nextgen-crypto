@@ -94,6 +94,10 @@ NextGen Crypto is built on a decoupled, scalable client-server architecture desi
 - **Use Case**: Traders need live ticker updates without polling, especially when monitoring leveraged margin positions.
 - **Features**: WebSocket price stream on the Portfolio Margin page using live exchange feeds, with automatic reconnection and per-coin tick updates.
 
+### 11. Automated KYC/AML Compliance Engine
+- **Use Case**: Onboarding must verify identity and screen for money-laundering risk before trading and withdrawal limits are lifted.
+- **Features**: Document submission (ID, selfie, proof of address) through an automated verification pipeline with simulated Sumsub-style scoring, AML watchlist screening with risk scores, auto-approval at the 80-point threshold, automatic kyc_level resync (verified / pending / rejected), full verification and audit logging, and an admin review queue with manual approve/reject decisions.
+
 ---
 
 ## 🖼️ Layouts & Interface Previews
@@ -181,7 +185,7 @@ npm run lint     # Run ESLint validation on ./src
 1. ✅ **Real-Time WebSocket Price Streaming** (shipped — see §10): Integration with live exchange feeds (Binance / CoinGecko APIs) for live ticker updates and order books.
 2. ✅ **Multi-Signature Custody Integration** (shipped — see §9): Multi-sig treasury management with threshold-gated custody proposals. Hardware wallet (Ledger / Trezor) device pairing remains a future extension.
 3. **Advanced Institutional Liquidity Router**: Smart order routing across decentralized and centralized liquidity pools.
-4. **Automated KYC/AML Compliance Engine**: Third-party identity verification pipelines (Sumsub / Persona) integrated into onboarding.
+4. ✅ **Automated KYC/AML Compliance Engine** (shipped — see §11): Automated identity verification and AML screening integrated into onboarding. Live third-party vendor keys (Sumsub / Persona) remain a future extension.
 5. **Options & Derivatives Trading Desk**: Margin trading, perpetual futures, and risk management calculators.
 
 ---

@@ -100,6 +100,7 @@ export default function Router() {
         { path: 'proof-of-reserves', element: <ZKPProofOfReserves /> },
         { path: 'portfolio-margin', element: <PortfolioMargin /> },
         { path: 'multi-sig-custody', element: <MultiSigCustody /> },
+        { path: 'kyc-compliance', element: <KycCompliance /> },
         { path: 'Contact-us', element: <ContactUs /> }
       ]
     },
@@ -141,6 +142,7 @@ const AITradingCopilot = Loadable(lazy(() => import('../pages/AITradingCopilot')
 const ZKPProofOfReserves = Loadable(lazy(() => import('../pages/ZKPProofOfReserves')));
 const PortfolioMargin = Loadable(lazy(() => import('../pages/PortfolioMargin')));
 const MultiSigCustody = Loadable(lazy(() => import('../pages/MultiSigCustody')));
+const KycCompliance = Loadable(lazy(() => import('../pages/KycCompliance')));
 const ContactUs = Loadable(lazy(() => import('../pages/ContactUs')));
 const UpdatePassword = Loadable(lazy(() => import('../pages/UpdatePassword')));
 const UpdateTransactionKey = Loadable(lazy(() => import('../pages/UpdateTransactionKey')));

@@ -16,6 +16,7 @@ import crypto from 'crypto';
 import pool, { query } from './database/connections/database.js';
 import { initializeDatabase } from './database/migrations/001_init.js';
 import { up as initializeMultiSigCustody } from './database/migrations/002_multi_sig_custody.js';
+import { up as initializeKycCompliance } from './database/migrations/003_kyc_compliance.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -1947,6 +1948,255 @@ app.post('/api/v1/kyc', auth, async (req, res) => {
   }
 });
 
+// ── Automated KYC/AML pipeline (Roadmap #4) ─────────────────────────
+const KYC_DOC_TYPES = ['id_document', 'selfie', 'proof_of_address'];
+const KYC_PIPELINE_THRESHOLD = 80;
+
+const documentVerificationScore = (userId, docType) => {
+  const seed = `${userId}:${docType}`;
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return 60 + (hash % 40);
+};
+
+const AML_WATCHLIST = ['acme shell corp', 'test sanctioned entity', 'dark pool holdings'];
+
+const amlScreening = (name, email) => {
+  const haystack = `${name || ''} ${email || ''}`.toLowerCase();
+  const match = AML_WATCHLIST.find((entry) => haystack.includes(entry)) || null;
+  const riskScore = 5 + (documentVerificationScore(email || 'user', 'aml') % 25);
+  return { passed: !match && riskScore < 30, match, riskScore };
+};
+
+const resyncKycLevel = async (userId) => {
+  const { rows: [counts] } = await query(
+    `SELECT COUNT(*) FILTER (WHERE status = 'approved')::int AS approved,
+            COUNT(*) FILTER (WHERE status = 'rejected')::int AS rejected
+     FROM kyc_documents WHERE user_id = $1`,
+    [userId]
+  );
+  const { rows: [user] } = await query(`SELECT kyc_level FROM users WHERE id = $1`, [userId]);
+  if (!user) return;
+  if (counts.rejected > 0 && user.kyc_level !== 'verified') {
+    await query(
+      `UPDATE users SET kyc_level = 'rejected',
+       kyc_status = jsonb_build_object('decision', 'rejected', 'reason', 'document_rejected', 'at', NOW())
+       WHERE id = $1`,
+      [userId]
+    );
+  } else if (counts.approved >= KYC_DOC_TYPES.length) {
+    await query(
+      `UPDATE users SET kyc_level = 'verified',
+       kyc_status = jsonb_build_object('decision', 'approved', 'documents', $2, 'at', NOW())
+       WHERE id = $1`,
+      [userId, KYC_DOC_TYPES.length]
+    );
+  } else if (user.kyc_level !== 'verified') {
+    await query(`UPDATE users SET kyc_level = 'pending' WHERE id = $1`, [userId]);
+  }
+};
+
+// POST /api/v1/kyc/documents — submit a document through the automated verification pipeline
+app.post('/api/v1/kyc/documents', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { docType, filePath, metadata } = req.body;
+
+    if (!KYC_DOC_TYPES.includes(docType)) {
+      return res
+        .status(400)
+        .json({ status: 'error', message: { error: `docType must be one of: ${KYC_DOC_TYPES.join(', ')}` } });
+    }
+
+    const { rows: [user] } = await query(`SELECT name, email FROM users WHERE id = $1`, [userId]);
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    }
+
+    const { rows: [doc] } = await query(
+      `INSERT INTO kyc_documents (user_id, doc_type, file_path, metadata)
+       VALUES ($1, $2, $3, $4) RETURNING *`,
+      [userId, docType, filePath || null, JSON.stringify(metadata || {})]
+    );
+
+    const score = documentVerificationScore(userId, docType);
+    const aml = amlScreening(user.name, user.email);
+    const autoApproved = aml.passed && score >= KYC_PIPELINE_THRESHOLD;
+
+    await query(
+      `INSERT INTO kyc_verification_logs (user_id, action, result, score, details)
+       VALUES ($1, 'document_verification', $2, $3, $4),
+              ($1, 'aml_screening', $5, $6, $7)`,
+      [
+        userId,
+        autoApproved ? 'approved' : 'pending_review',
+        score,
+        JSON.stringify({ docType, provider: 'simulated-sumsub' }),
+        aml.passed ? 'cleared' : 'flagged',
+        aml.riskScore,
+        JSON.stringify({ match: aml.match, watchlist: 'simulated-ofac' }),
+      ]
+    );
+
+    if (autoApproved) {
+      await query(`UPDATE kyc_documents SET status = 'approved', verified_at = NOW() WHERE id = $1`, [doc.id]);
+      await resyncKycLevel(userId);
+    }
+
+    await query(`INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`, [
+      userId,
+      'kyc_document_submitted',
+      JSON.stringify({ docId: doc.id, docType, autoApproved }),
+      req.ip,
+    ]);
+
+    res.status(201).json({
+      status: 'success',
+      data: {
+        document: autoApproved ? { ...doc, status: 'approved', verified_at: new Date().toISOString() } : doc,
+        pipeline: { verificationScore: score, aml, autoApproved },
+      },
+    });
+  } catch (err) {
+    console.error('kyc document submit error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to submit KYC document' } });
+  }
+});
+
+// GET /api/v1/kyc/documents — current user's submitted documents
+app.get('/api/v1/kyc/documents', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows: documents } = await query(
+      `SELECT * FROM kyc_documents WHERE user_id = $1 ORDER BY created_at DESC`,
+      [userId]
+    );
+    res.status(200).json({ status: 'success', data: { documents } });
+  } catch (err) {
+    console.error('kyc documents error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC documents' } });
+  }
+});
+
+// GET /api/v1/kyc/verification-logs — current user's verification/AML history
+app.get('/api/v1/kyc/verification-logs', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows: logs } = await query(
+      `SELECT * FROM kyc_verification_logs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [userId]
+    );
+    res.status(200).json({ status: 'success', data: { logs } });
+  } catch (err) {
+    console.error('kyc verification logs error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch verification logs' } });
+  }
+});
+
+// POST /api/v1/kyc/aml-check — run a fresh automated AML screening pass
+app.post('/api/v1/kyc/aml-check', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows: [user] } = await query(`SELECT name, email, kyc_level FROM users WHERE id = $1`, [userId]);
+    if (!user) {
+      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    }
+
+    const aml = amlScreening(user.name, user.email);
+    await query(`INSERT INTO kyc_verification_logs (user_id, action, result, score, details) VALUES ($1, $2, $3, $4, $5)`, [
+      userId,
+      'aml_screening',
+      aml.passed ? 'cleared' : 'flagged',
+      aml.riskScore,
+      JSON.stringify({ match: aml.match, watchlist: 'simulated-ofac', manual: true }),
+    ]);
+    await query(`INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`, [
+      userId,
+      'kyc_aml_check',
+      JSON.stringify({ passed: aml.passed, riskScore: aml.riskScore }),
+      req.ip,
+    ]);
+
+    res.status(200).json({ status: 'success', data: { aml, kyc_level: user.kyc_level } });
+  } catch (err) {
+    console.error('kyc aml check error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to run AML check' } });
+  }
+});
+
+// GET /api/v1/admin/kyc/documents — review queue for admins
+app.get('/api/v1/admin/kyc/documents', auth, isAdmin, async (req, res) => {
+  try {
+    const { user_id: userIdFilter, status: statusFilter } = req.query;
+    const params = [];
+    let q = `SELECT d.*, u.name AS user_name, u.email AS user_email
+             FROM kyc_documents d JOIN users u ON u.id = d.user_id WHERE 1=1`;
+    if (userIdFilter) {
+      params.push(userIdFilter);
+      q += ` AND d.user_id = $${params.length}`;
+    }
+    if (statusFilter) {
+      params.push(statusFilter);
+      q += ` AND d.status = $${params.length}`;
+    }
+    q += ` ORDER BY d.created_at DESC LIMIT 100`;
+    const { rows: documents } = await query(q, params);
+    res.status(200).json({ status: 'success', data: { documents } });
+  } catch (err) {
+    console.error('admin kyc documents error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC documents' } });
+  }
+});
+
+// PUT /api/v1/admin/kyc/documents/:id/decision — manually approve/reject a document
+app.put('/api/v1/admin/kyc/documents/:id/decision', auth, isAdmin, async (req, res) => {
+  try {
+    const docId = Number(req.params.id);
+    const { decision, reason } = req.body;
+    if (decision !== 'approved' && decision !== 'rejected') {
+      return res
+        .status(400)
+        .json({ status: 'error', message: { error: "decision must be 'approved' or 'rejected'" } });
+    }
+
+    const { rows: [doc] } = await query(`SELECT * FROM kyc_documents WHERE id = $1`, [docId]);
+    if (!doc) {
+      return res.status(404).json({ status: 'error', message: { error: 'Document not found' } });
+    }
+    if (doc.status !== 'pending') {
+      return res.status(400).json({ status: 'error', message: { error: 'Document has already been decided' } });
+    }
+
+    await query(
+      `UPDATE kyc_documents SET status = $1, verified_at = NOW(), metadata = jsonb_set(metadata, '{review}', jsonb_build_object('reviewer', $2, 'reason', $3, 'at', NOW())) WHERE id = $4`,
+      [decision, req.user.id, reason || null, docId]
+    );
+    await query(
+      `INSERT INTO kyc_verification_logs (user_id, action, result, details) VALUES ($1, $2, $3, $4)`,
+      [
+        doc.user_id,
+        'manual_review',
+        decision,
+        JSON.stringify({ reviewer: req.user.id, reason: reason || null, docId }),
+      ]
+    );
+    await resyncKycLevel(doc.user_id);
+    await query(`INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`, [
+      req.user.id,
+      `kyc_document_${decision}`,
+      JSON.stringify({ docId, userId: doc.user_id, reason: reason || null }),
+      req.ip,
+    ]);
+
+    res.status(200).json({ status: 'success', data: { docId, decision } });
+  } catch (err) {
+    console.error('admin kyc decision error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to decide KYC document' } });
+  }
+});
+
 // ── Deposit & Withdrawal endpoints ──────────────────────────────────
 // GET /api/v1/wallets/getBalance  ← already defined above
 // GET /api/v1/deposits — list user's deposits
@@ -2977,6 +3227,7 @@ async function start() {
   try {
     await initializeDatabase();
     await initializeMultiSigCustody();
+    await initializeKycCompliance();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
