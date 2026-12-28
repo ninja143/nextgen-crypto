@@ -105,6 +105,7 @@ export default function Router() {
         { path: 'liquidity-router', element: <LiquidityRouter /> },
         { path: 'copy-trading', element: <CopyTrading /> },
         { path: 'referral-affiliate', element: <ReferralAffiliate /> },
+        { path: 'otc-desk', element: <OtcDesk /> },
         { path: 'Contact-us', element: <ContactUs /> }
       ]
     },
@@ -151,6 +152,7 @@ const DerivativesDesk = Loadable(lazy(() => import('../pages/DerivativesDesk')))
 const LiquidityRouter = Loadable(lazy(() => import('../pages/LiquidityRouter')));
 const CopyTrading = Loadable(lazy(() => import('../pages/CopyTrading')));
 const ReferralAffiliate = Loadable(lazy(() => import('../pages/ReferralAffiliate')));
+const OtcDesk = Loadable(lazy(() => import('../pages/OtcDesk')));
 const ContactUs = Loadable(lazy(() => import('../pages/ContactUs')));
 const UpdatePassword = Loadable(lazy(() => import('../pages/UpdatePassword')));
 const UpdateTransactionKey = Loadable(lazy(() => import('../pages/UpdateTransactionKey')));

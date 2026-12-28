@@ -40,6 +40,7 @@ export const PATH_DASHBOARD = {
     liquidityRouter: path(ROOTS_DASHBOARD, '/liquidity-router'),
     copyTrading: path(ROOTS_DASHBOARD, '/copy-trading'),
     referralAffiliate: path(ROOTS_DASHBOARD, '/referral-affiliate'),
+    otcDesk: path(ROOTS_DASHBOARD, '/otc-desk'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {

@@ -20,6 +20,7 @@ import { up as initializeKycCompliance } from './database/migrations/003_kyc_com
 import { up as initializeDerivativesDesk } from './database/migrations/004_derivatives_desk.js';
 import { up as initializeCopyTrading } from './database/migrations/005_copy_trading.js';
 import { up as initializeReferralAffiliate } from './database/migrations/006_referral_affiliate.js';
+import { up as initializeOtcDesk } from './database/migrations/007_otc_desk.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -714,6 +715,181 @@ app.get('/api/v1/affiliate/payouts', auth, async (req, res) => {
   } catch (err) {
     console.error('affiliate payout history error:', err.message);
     res.status(500).json({ status: 'error', message: { error: 'Failed to fetch payouts' } });
+  }
+});
+
+// ── OTC Trading Desk & Block Trades (#19) ──────────────────────────
+// Zero-slippage over-the-counter settlement for large orders. Orders
+// capture a reference mid price at creation; execution settles exactly
+// at the limit price (or reference price) with no market slippage.
+const OTC_SYMBOLS = ['BTC', 'ETH', 'BNB'];
+const OTC_FEE_RATE = 0.001;
+
+async function executeOtcOrder(order) {
+  const execPrice = Number(order.limit_price ?? order.reference_price);
+  const notionalUsdt = Number((Number(order.quantity) * execPrice).toFixed(2));
+  const feeUsdt = Number((notionalUsdt * OTC_FEE_RATE).toFixed(2));
+
+  const { rows: [wallet] } = await query('SELECT * FROM wallets WHERE user_id = $1', [order.user_id]);
+  if (!wallet) {
+    await query(
+      `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'FAILED', 'Wallet not found']
+    );
+    throw new Error('Wallet not found');
+  }
+
+  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+  const coin = order.symbol.toLowerCase();
+  if (order.side === 'BUY') {
+    const totalCost = notionalUsdt + feeUsdt;
+    if (Number(balances.USDT || 0) < totalCost) {
+      await query(
+        `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'FAILED', 'Insufficient USDT balance']
+      );
+      throw new Error('Insufficient USDT balance for OTC settlement');
+    }
+    await query(
+      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
+      [JSON.stringify({ ...balances, USDT: Number((Number(balances.USDT || 0) - totalCost).toFixed(8)), [coin]: Number((Number(balances[coin] || 0) + Number(order.quantity)).toFixed(8)) }), order.user_id]
+    );
+  } else {
+    if (Number(balances[coin] || 0) < Number(order.quantity)) {
+      await query(
+        `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'FAILED', `Insufficient ${order.symbol} balance`]
+      );
+      throw new Error(`Insufficient ${order.symbol} balance for OTC settlement`);
+    }
+    await query(
+      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
+      [JSON.stringify({ ...balances, [coin]: Number((Number(balances[coin] || 0) - Number(order.quantity)).toFixed(8)), USDT: Number((Number(balances.USDT || 0) + notionalUsdt - feeUsdt).toFixed(8)) }), order.user_id]
+    );
+  }
+
+  await query(
+    `UPDATE otc_orders SET status = 'FILLED', updated_at = NOW() WHERE id = $1`,
+    [order.id]
+  );
+  const { rows: [execution] } = await query(
+    `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     RETURNING *`,
+    [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'COMPLETED', 'Zero-slippage OTC settlement']
+  );
+  return execution;
+}
+
+// POST /api/v1/otc/orders — place a block-trade order (reference price captured live)
+app.post('/api/v1/otc/orders', auth, async (req, res) => {
+  try {
+    const { side, symbol, quantity, limitPrice } = req.body || {};
+    const sSide = String(side || '').toUpperCase();
+    const sSymbol = String(symbol || '').toUpperCase();
+    if (!OTC_SYMBOLS.includes(sSymbol)) {
+      return res.status(400).json({ status: 'error', message: { error: `Unsupported OTC symbol. Supported: ${OTC_SYMBOLS.join(', ')}` } });
+    }
+    if (!['BUY', 'SELL'].includes(sSide)) {
+      return res.status(400).json({ status: 'error', message: { error: "Side must be 'BUY' or 'SELL'" } });
+    }
+    const q = Number(quantity);
+    if (!Number.isFinite(q) || q <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be a positive number' } });
+    }
+    const limit = limitPrice === undefined || limitPrice === null ? null : Number(limitPrice);
+    if (limit !== null && (!Number.isFinite(limit) || limit <= 0)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Limit price must be a positive number' } });
+    }
+
+    const ref = await liquidityRouter.getCurrentPrice(sSymbol);
+    const notionalUsdt = Number((q * ref.midPrice).toFixed(2));
+    const { rows: [order] } = await query(
+      `INSERT INTO otc_orders (user_id, side, symbol, quantity, limit_price, reference_price, notional_usdt)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [req.user.id, sSide, sSymbol, q, limit, ref.midPrice, notionalUsdt]
+    );
+    res.status(201).json({ status: 'success', data: { order, referencePrice: ref.midPrice } });
+  } catch (err) {
+    console.error('otc order error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to place OTC order' } });
+  }
+});
+
+// GET /api/v1/otc/orders — user's block-trade orders
+app.get('/api/v1/otc/orders', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT * FROM otc_orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+      [req.user.id]
+    );
+    res.status(200).json({ status: 'success', data: { orders: rows } });
+  } catch (err) {
+    console.error('otc orders error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch OTC orders' } });
+  }
+});
+
+// POST /api/v1/otc/orders/:id/cancel — cancel a pending block-trade order
+app.post('/api/v1/otc/orders/:id/cancel', auth, async (req, res) => {
+  try {
+    const { rows: [order] } = await query(
+      `UPDATE otc_orders SET status = 'CANCELLED', updated_at = NOW() WHERE id = $1 AND user_id = $2 AND status = 'PENDING' RETURNING *`,
+      [req.params.id, req.user.id]
+    );
+    if (!order) {
+      return res.status(404).json({ status: 'error', message: { error: 'Pending OTC order not found' } });
+    }
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'OTC_ORDER_CANCELLED', JSON.stringify({ orderId: order.id, symbol: order.symbol, quantity: String(order.quantity) }), req.ip]
+    );
+    res.status(200).json({ status: 'success', data: { order } });
+  } catch (err) {
+    console.error('otc cancel error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to cancel OTC order' } });
+  }
+});
+
+// POST /api/v1/otc/orders/:id/execute — zero-slippage settlement of a pending order
+app.post('/api/v1/otc/orders/:id/execute', auth, async (req, res) => {
+  try {
+    const { rows: [order] } = await query(
+      `SELECT * FROM otc_orders WHERE id = $1 AND user_id = $2 AND status = 'PENDING' FOR UPDATE`,
+      [req.params.id, req.user.id]
+    );
+    if (!order) {
+      return res.status(404).json({ status: 'error', message: { error: 'Pending OTC order not found' } });
+    }
+    const execution = await executeOtcOrder(order);
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'OTC_EXECUTION', JSON.stringify({ orderId: order.id, executionId: execution.id, symbol: order.symbol, side: order.side, quantity: String(order.quantity), executionPrice: String(execution.execution_price), feeUsdt: String(execution.fee_usdt) }), req.ip]
+    );
+    res.status(200).json({ status: 'success', data: { execution } });
+  } catch (err) {
+    console.error('otc execute error:', err.message);
+    if (err.message === 'Wallet not found' || err.message.startsWith('Insufficient')) {
+      return res.status(400).json({ status: 'error', message: { error: err.message } });
+    }
+    res.status(500).json({ status: 'error', message: { error: 'OTC execution failed' } });
+  }
+});
+
+// GET /api/v1/otc/executions — user's settlement history
+app.get('/api/v1/otc/executions', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT * FROM otc_executions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+      [req.user.id]
+    );
+    res.status(200).json({ status: 'success', data: { executions: rows } });
+  } catch (err) {
+    console.error('otc executions error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch OTC executions' } });
   }
 });
 
@@ -1538,6 +1714,54 @@ const isAdmin = (req, res, next) => {
   }
   next();
 };
+
+// GET /api/v1/admin/otc/orders — admin: all OTC block-trade orders (status filter)
+app.get('/api/v1/admin/otc/orders', auth, isAdmin, async (req, res) => {
+  try {
+    const status = String(req.query.status || '').toUpperCase();
+    const params = [];
+    let where = '';
+    if (['PENDING', 'FILLED', 'CANCELLED'].includes(status)) {
+      params.push(status);
+      where = `WHERE o.status = $1`;
+    }
+    const { rows } = await query(
+      `SELECT o.*, u.name FROM otc_orders o JOIN users u ON u.id = o.user_id
+       ${where} ORDER BY o.created_at DESC LIMIT 200`,
+      params
+    );
+    res.status(200).json({ status: 'success', data: { orders: rows } });
+  } catch (err) {
+    console.error('admin otc orders error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch OTC orders' } });
+  }
+});
+
+// POST /api/v1/admin/otc/orders/:id/execute — admin: desk-side settlement of a pending block trade
+app.post('/api/v1/admin/otc/orders/:id/execute', auth, isAdmin, async (req, res) => {
+  try {
+    const { rows: [order] } = await query(
+      `SELECT o.*, u.name FROM otc_orders o JOIN users u ON u.id = o.user_id
+       WHERE o.id = $1 AND o.status = 'PENDING' FOR UPDATE`,
+      [req.params.id]
+    );
+    if (!order) {
+      return res.status(404).json({ status: 'error', message: { error: 'Pending OTC order not found' } });
+    }
+    const execution = await executeOtcOrder(order);
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'OTC_ADMIN_EXECUTION', JSON.stringify({ orderId: order.id, traderId: order.user_id, traderName: order.name, executionId: execution.id, symbol: order.symbol, side: order.side, executionPrice: String(execution.execution_price) }), req.ip]
+    );
+    res.status(200).json({ status: 'success', data: { execution, order: { ...order, status: 'FILLED' } } });
+  } catch (err) {
+    console.error('admin otc execute error:', err.message);
+    if (err.message === 'Wallet not found' || err.message.startsWith('Insufficient')) {
+      return res.status(400).json({ status: 'error', message: { error: err.message } });
+    }
+    res.status(500).json({ status: 'error', message: { error: 'OTC execution failed' } });
+  }
+});
 
 // POST /api/v1/admin/affiliate/payouts/sweep — admin: automated payout pipeline for all eligible affiliates
 app.post('/api/v1/admin/affiliate/payouts/sweep', auth, isAdmin, async (req, res) => {
@@ -4272,6 +4496,7 @@ async function start() {
     await initializeDerivativesDesk();
     await initializeCopyTrading();
     await initializeReferralAffiliate();
+    await initializeOtcDesk();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
