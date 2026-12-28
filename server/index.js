@@ -18,6 +18,7 @@ import { initializeDatabase } from './database/migrations/001_init.js';
 import { up as initializeMultiSigCustody } from './database/migrations/002_multi_sig_custody.js';
 import { up as initializeKycCompliance } from './database/migrations/003_kyc_compliance.js';
 import { up as initializeDerivativesDesk } from './database/migrations/004_derivatives_desk.js';
+import { up as initializeCopyTrading } from './database/migrations/005_copy_trading.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -2618,6 +2619,394 @@ app.get('/api/v1/liquidity/health', auth, async (_req, res) => {
   }
 });
 
+// ── Copy Trading 2.0 (Roadmap #12) ─────────────────────────────────
+// Leader roster lives in memory (same convention as the liquidity
+// router). Follows and copied trades persist to Postgres so each user's
+// allocations survive restarts.
+const COPY_BASE_PRICES = { BTC: 67000, ETH: 3500, BNB: 580 };
+const COPY_LEADERS = [
+  {
+    id: 1,
+    name: 'QuantumAlpha',
+    handle: '@qalpha',
+    strategy: 'Momentum breakout on BTC/ETH with trailing stops',
+    riskLevel: 'aggressive',
+    followers: 1284,
+    avgReturnPct: 38.4,
+    maxDrawdownPct: 22.6,
+    winRatePct: 61.2,
+    sharpeRatio: 1.84,
+    totalPnlUsdt: 412500,
+    referenceEquityUsdt: 250000,
+    monthlyReturns: [3.2, 5.1, -2.4, 4.8, 6.2, 3.9, 1.1, 5.6, 4.4, -1.8, 2.7, 5.3],
+    recentTrades: [
+      { id: 'LT-1001', symbol: 'BTC', side: 'BUY', price: 65100, quantity: 0.8, pnlPct: 4.2 },
+      { id: 'LT-1002', symbol: 'ETH', side: 'SELL', price: 3420, quantity: 45, pnlPct: -1.6 },
+      { id: 'LT-1003', symbol: 'BTC', side: 'SELL', price: 67900, quantity: 0.6, pnlPct: 2.8 },
+      { id: 'LT-1004', symbol: 'BNB', side: 'BUY', price: 572, quantity: 310, pnlPct: 1.9 },
+    ],
+  },
+  {
+    id: 2,
+    name: 'SteadyYield',
+    handle: '@syield',
+    strategy: 'Grid + mean reversion, low volatility focus',
+    riskLevel: 'conservative',
+    followers: 3092,
+    avgReturnPct: 18.7,
+    maxDrawdownPct: 8.1,
+    winRatePct: 74.5,
+    sharpeRatio: 2.31,
+    totalPnlUsdt: 289400,
+    referenceEquityUsdt: 180000,
+    monthlyReturns: [1.4, 1.9, 0.8, 2.2, 1.1, 1.6, 0.9, 2.4, 1.2, 0.7, 1.8, 1.5],
+    recentTrades: [
+      { id: 'LT-2001', symbol: 'BTC', side: 'BUY', price: 66200, quantity: 0.5, pnlPct: 1.2 },
+      { id: 'LT-2002', symbol: 'ETH', side: 'BUY', price: 3480, quantity: 30, pnlPct: 0.9 },
+      { id: 'LT-2003', symbol: 'BNB', side: 'SELL', price: 585, quantity: 220, pnlPct: -0.4 },
+    ],
+  },
+  {
+    id: 3,
+    name: 'DeltaHedger',
+    handle: '@deltah',
+    strategy: 'Futures delta hedging around spot signals',
+    riskLevel: 'moderate',
+    followers: 871,
+    avgReturnPct: 24.3,
+    maxDrawdownPct: 14.9,
+    winRatePct: 66.8,
+    sharpeRatio: 1.52,
+    totalPnlUsdt: 198700,
+    referenceEquityUsdt: 150000,
+    monthlyReturns: [2.1, -1.3, 3.4, 1.8, -0.6, 2.7, 1.5, 0.9, 3.1, 2.2, -0.4, 1.9],
+    recentTrades: [
+      { id: 'LT-3001', symbol: 'ETH', side: 'BUY', price: 3455, quantity: 28, pnlPct: 1.4 },
+      { id: 'LT-3002', symbol: 'BTC', side: 'SELL', price: 67400, quantity: 0.4, pnlPct: -2.1 },
+      { id: 'LT-3003', symbol: 'BTC', side: 'BUY', price: 66800, quantity: 0.7, pnlPct: 2.3 },
+      { id: 'LT-3004', symbol: 'ETH', side: 'SELL', price: 3510, quantity: 52, pnlPct: 0.6 },
+    ],
+  },
+  {
+    id: 4,
+    name: 'MomentumMax',
+    handle: '@mommax',
+    strategy: 'High-leverage momentum scalping, wide stops',
+    riskLevel: 'aggressive',
+    followers: 542,
+    avgReturnPct: 51.2,
+    maxDrawdownPct: 34.8,
+    winRatePct: 54.3,
+    sharpeRatio: 1.12,
+    totalPnlUsdt: 265900,
+    referenceEquityUsdt: 90000,
+    monthlyReturns: [6.8, 4.2, -5.1, 8.4, 3.3, -2.9, 7.1, 5.5, -3.6, 9.2, 4.8, -1.4],
+    recentTrades: [
+      { id: 'LT-4001', symbol: 'BTC', side: 'BUY', price: 64800, quantity: 1.2, pnlPct: 6.1 },
+      { id: 'LT-4002', symbol: 'BNB', side: 'BUY', price: 558, quantity: 400, pnlPct: 3.4 },
+      { id: 'LT-4003', symbol: 'ETH', side: 'SELL', price: 3560, quantity: 60, pnlPct: -4.7 },
+    ],
+  },
+  {
+    id: 5,
+    name: 'TrendRider',
+    handle: '@trendride',
+    strategy: 'Turtle-style trend following on daily closes',
+    riskLevel: 'moderate',
+    followers: 1620,
+    avgReturnPct: 29.8,
+    maxDrawdownPct: 18.2,
+    winRatePct: 58.9,
+    sharpeRatio: 1.41,
+    totalPnlUsdt: 342100,
+    referenceEquityUsdt: 220000,
+    monthlyReturns: [2.9, 3.5, 1.1, -2.2, 4.7, 2.3, 0.8, 3.9, 1.6, 5.1, 2.4, 3.0],
+    recentTrades: [
+      { id: 'LT-5001', symbol: 'BTC', side: 'BUY', price: 65900, quantity: 0.9, pnlPct: 2.6 },
+      { id: 'LT-5002', symbol: 'ETH', side: 'BUY', price: 3410, quantity: 38, pnlPct: 1.8 },
+      { id: 'LT-5003', symbol: 'BTC', side: 'SELL', price: 68100, quantity: 0.5, pnlPct: -1.2 },
+    ],
+  },
+];
+
+const findLeader = (id) => COPY_LEADERS.find((l) => l.id === Number(id));
+
+// Simulate one new leader trade (the "signal feed" being replicated)
+function generateLeaderTrade(leader) {
+  const symbols = Object.keys(COPY_BASE_PRICES);
+  const symbol = symbols[crypto.randomInt(symbols.length)];
+  const side = crypto.randomInt(2) === 0 ? 'BUY' : 'SELL';
+  const base = COPY_BASE_PRICES[symbol];
+  const price = Number((base * (1 + (crypto.randomInt(200) - 100) / 1000)).toFixed(2));
+  const quantity = Number((crypto.randomInt(40) + 1) * 0.1).toFixed(3);
+  const pnlPct = Number(((crypto.randomInt(600) - 250) / 100).toFixed(2));
+  return {
+    id: `LT-${Date.now()}`,
+    symbol,
+    side,
+    price,
+    quantity,
+    pnlPct,
+  };
+}
+
+// GET /api/v1/copy-trading/leaderboard — top traders by selectable metric
+app.get('/api/v1/copy-trading/leaderboard', auth, async (_req, res) => {
+  try {
+    const sortBy = String(_req.query.sortBy || 'avgReturnPct');
+    const fieldMap = { avgReturnPct: 'avgReturnPct', winRatePct: 'winRatePct', sharpeRatio: 'sharpeRatio', totalPnlUsdt: 'totalPnlUsdt', followers: 'followers' };
+    const field = fieldMap[sortBy] || 'avgReturnPct';
+    const leaders = [...COPY_LEADERS].sort((a, b) => b[field] - a[field]);
+    res.status(200).json({ status: 'success', data: { leaderboard: leaders, sortBy: field } });
+  } catch (err) {
+    console.error('copy trading leaderboard error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch copy trading leaderboard' } });
+  }
+});
+
+// GET /api/v1/copy-trading/leaders/:id — trader profile + performance
+app.get('/api/v1/copy-trading/leaders/:id', auth, async (req, res) => {
+  try {
+    const leader = findLeader(req.params.id);
+    if (!leader) {
+      return res.status(404).json({ status: 'error', message: { error: 'Leader not found' } });
+    }
+    res.status(200).json({ status: 'success', data: { leader } });
+  } catch (err) {
+    console.error('copy trading leader profile error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch leader profile' } });
+  }
+});
+
+// POST /api/v1/copy-trading/follow — allocate capital to a leader
+app.post('/api/v1/copy-trading/follow', auth, async (req, res) => {
+  try {
+    const { leader_id, allocation_usdt, max_drawdown_limit_pct } = req.body || {};
+    const leader = findLeader(leader_id);
+    if (!leader) {
+      return res.status(404).json({ status: 'error', message: { error: 'Leader not found' } });
+    }
+    const allocation = Number(allocation_usdt);
+    if (!Number.isFinite(allocation) || allocation < 10) {
+      return res.status(400).json({ status: 'error', message: { error: 'allocation_usdt must be at least 10' } });
+    }
+    const ddLimit = Number(max_drawdown_limit_pct);
+    if (!Number.isFinite(ddLimit) || ddLimit < 5 || ddLimit > 80) {
+      return res.status(400).json({ status: 'error', message: { error: 'max_drawdown_limit_pct must be between 5 and 80' } });
+    }
+    const { rows: [wallet] } = await query('SELECT balances FROM wallets WHERE user_id = $1', [req.user.id]);
+    const usdtBalance = Number(wallet?.balances?.USDT || 0);
+    if (usdtBalance < allocation) {
+      return res.status(400).json({ status: 'error', message: { error: `Insufficient USDT balance. Available: ${usdtBalance}` } });
+    }
+    const existing = await query('SELECT id FROM copy_follows WHERE follower_id = $1 AND leader_id = $2', [req.user.id, leader.id]);
+    if (existing.rows.length > 0) {
+      return res.status(409).json({ status: 'error', message: { error: 'Already following this leader' } });
+    }
+    const { rows: [follow] } = await query(
+      `INSERT INTO copy_follows (follower_id, leader_id, leader_name, allocation_usdt, max_drawdown_limit_pct)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, follower_id, leader_id, leader_name, allocation_usdt, max_drawdown_limit_pct, status, created_at`,
+      [req.user.id, leader.id, leader.name, allocation, ddLimit]
+    );
+    await query(
+      'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
+      [req.user.id, 'copy_follow_create', JSON.stringify({ leaderId: leader.id, leaderName: leader.name, allocationUsdt: allocation, ddLimitPct: ddLimit }), req.ip]
+    );
+    res.status(201).json({ status: 'success', data: { follow } });
+  } catch (err) {
+    console.error('copy trading follow error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to follow leader' } });
+  }
+});
+
+// GET /api/v1/copy-trading/follows — my active copy follows
+app.get('/api/v1/copy-trading/follows', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      'SELECT id, leader_id, leader_name, allocation_usdt, max_drawdown_limit_pct, status, realized_pnl_usdt, created_at, updated_at FROM copy_follows WHERE follower_id = $1 ORDER BY created_at DESC',
+      [req.user.id]
+    );
+    const follows = rows.map((f) => {
+      const leader = findLeader(f.leader_id);
+      return {
+        ...f,
+        leader: leader ? {
+          id: leader.id,
+          name: leader.name,
+          handle: leader.handle,
+          strategy: leader.strategy,
+          riskLevel: leader.riskLevel,
+          avgReturnPct: leader.avgReturnPct,
+          maxDrawdownPct: leader.maxDrawdownPct,
+          winRatePct: leader.winRatePct,
+        } : null,
+      };
+    });
+    res.status(200).json({ status: 'success', data: { follows } });
+  } catch (err) {
+    console.error('list copy follows error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to list copy follows' } });
+  }
+});
+
+// POST /api/v1/copy-trading/follows/:id/pause — pause replication
+app.post('/api/v1/copy-trading/follows/:id/pause', auth, async (req, res) => {
+  try {
+    const { rows: [follow] } = await query(
+      `UPDATE copy_follows SET status = 'paused', updated_at = NOW() WHERE id = $1 AND follower_id = $2 AND status = 'active' RETURNING *`,
+      [req.params.id, req.user.id]
+    );
+    if (!follow) {
+      return res.status(404).json({ status: 'error', message: { error: 'Active follow not found' } });
+    }
+    await query(
+      'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
+      [req.user.id, 'copy_follow_pause', JSON.stringify({ followId: follow.id, leaderId: follow.leader_id }), req.ip]
+    );
+    res.status(200).json({ status: 'success', data: { follow } });
+  } catch (err) {
+    console.error('pause copy follow error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to pause follow' } });
+  }
+});
+
+// POST /api/v1/copy-trading/follows/:id/resume — resume replication
+app.post('/api/v1/copy-trading/follows/:id/resume', auth, async (req, res) => {
+  try {
+    const { rows: [follow] } = await query(
+      `UPDATE copy_follows SET status = 'active', updated_at = NOW() WHERE id = $1 AND follower_id = $2 AND status = 'paused' RETURNING *`,
+      [req.params.id, req.user.id]
+    );
+    if (!follow) {
+      return res.status(404).json({ status: 'error', message: { error: 'Paused follow not found' } });
+    }
+    await query(
+      'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
+      [req.user.id, 'copy_follow_resume', JSON.stringify({ followId: follow.id, leaderId: follow.leader_id }), req.ip]
+    );
+    res.status(200).json({ status: 'success', data: { follow } });
+  } catch (err) {
+    console.error('resume copy follow error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to resume follow' } });
+  }
+});
+
+// DELETE /api/v1/copy-trading/follows/:id — unfollow (stop + close open copies)
+app.delete('/api/v1/copy-trading/follows/:id', auth, async (req, res) => {
+  try {
+    const { rows: [follow] } = await query(
+      `UPDATE copy_follows SET status = 'stopped', updated_at = NOW() WHERE id = $1 AND follower_id = $2 AND status IN ('active', 'paused') RETURNING *`,
+      [req.params.id, req.user.id]
+    );
+    if (!follow) {
+      return res.status(404).json({ status: 'error', message: { error: 'Follow not found' } });
+    }
+    await query(
+      `UPDATE copied_trades SET status = 'closed', closed_at = NOW() WHERE follow_id = $1 AND status = 'open'`,
+      [follow.id]
+    );
+    await query(
+      'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
+      [req.user.id, 'copy_follow_stop', JSON.stringify({ followId: follow.id, leaderId: follow.leader_id }), req.ip]
+    );
+    res.status(200).json({ status: 'success', data: { follow } });
+  } catch (err) {
+    console.error('unfollow copy error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to stop following leader' } });
+  }
+});
+
+// POST /api/v1/copy-trading/replicate — fetch new leader signals and mirror
+// them into copied trades for the caller's active follows. Optional
+// leader_id restricts the run to a single leader.
+app.post('/api/v1/copy-trading/replicate', auth, async (req, res) => {
+  try {
+    const { leader_id } = req.body || {};
+    const leaderFilter = leader_id ? findLeader(leader_id) : null;
+    if (leader_id && !leaderFilter) {
+      return res.status(404).json({ status: 'error', message: { error: 'Leader not found' } });
+    }
+    const { rows } = await query(
+      `SELECT f.* FROM copy_follows f WHERE f.follower_id = $1 AND f.status = 'active'`,
+      [req.user.id]
+    );
+    const activeFollows = rows.filter((f) => (leaderFilter ? Number(f.leader_id) === leaderFilter.id : true));
+    const results = [];
+
+    for (const follow of activeFollows) {
+      const leader = findLeader(follow.leader_id);
+      if (!leader) continue;
+      const ratio = Number((Number(follow.allocation_usdt) / leader.referenceEquityUsdt).toFixed(6));
+
+      const leaderTrade = generateLeaderTrade(leader);
+      const copiedQuantity = Number((leaderTrade.quantity * ratio).toFixed(6));
+      const slippage = 0.0005;
+      const copiedPrice = Number((leaderTrade.price * (leaderTrade.side === 'BUY' ? 1 + slippage : 1 - slippage)).toFixed(2));
+      const tradePnl = Number(((leaderTrade.pnlPct / 100) * Number(follow.allocation_usdt)).toFixed(2));
+
+      const { rows: [copied] } = await query(
+        `INSERT INTO copied_trades (follow_id, user_id, leader_trade_id, symbol, side, leader_price, copied_price, leader_quantity, copied_quantity, allocation_ratio, pnl_usdt)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         RETURNING *`,
+        [follow.id, req.user.id, leaderTrade.id, leaderTrade.symbol, leaderTrade.side, leaderTrade.price, copiedPrice, leaderTrade.quantity, copiedQuantity, ratio, tradePnl]
+      );
+      await query(
+        `UPDATE copy_follows SET realized_pnl_usdt = realized_pnl_usdt + $1, updated_at = NOW() WHERE id = $2`,
+        [tradePnl, follow.id]
+      );
+
+      let autoPaused = false;
+      const { rows: [updatedFollow] } = await query('SELECT realized_pnl_usdt FROM copy_follows WHERE id = $1', [follow.id]);
+      const realized = Number(updatedFollow?.realized_pnl_usdt || 0);
+      const limitUsdt = (Number(follow.max_drawdown_limit_pct) / 100) * Number(follow.allocation_usdt);
+      if (realized <= -limitUsdt) {
+        await query(`UPDATE copy_follows SET status = 'paused', updated_at = NOW() WHERE id = $1`, [follow.id]);
+        autoPaused = true;
+      }
+
+      results.push({
+        followId: follow.id,
+        leaderId: follow.leader_id,
+        leaderName: leader.name,
+        leaderTrade,
+        copiedTrade: copied,
+        allocationRatio: ratio,
+        realizedPnlUsdt: realized,
+        autoPaused,
+      });
+    }
+
+    await query(
+      'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
+      [req.user.id, 'copy_replicate', JSON.stringify({ leaderId: leader_id || null, copiesMade: results.length, autoPaused: results.some((r) => r.autoPaused) }), req.ip]
+    );
+    res.status(200).json({ status: 'success', data: { replicated: results, total: results.length } });
+  } catch (err) {
+    console.error('copy trading replicate error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to replicate trades' } });
+  }
+});
+
+// GET /api/v1/copy-trading/copied-trades — my replicated trades
+app.get('/api/v1/copy-trading/copied-trades', auth, async (req, res) => {
+  try {
+    const followId = req.query.follow_id;
+    let q = `SELECT t.*, f.leader_name FROM copied_trades t JOIN copy_follows f ON f.id = t.follow_id WHERE t.user_id = $1`;
+    const params = [req.user.id];
+    if (followId) {
+      q += ` AND t.follow_id = $${params.length + 1}`;
+      params.push(followId);
+    }
+    q += ` ORDER BY t.created_at DESC LIMIT 100`;
+    const { rows } = await query(q, params);
+    res.status(200).json({ status: 'success', data: { trades: rows } });
+  } catch (err) {
+    console.error('list copied trades error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to list copied trades' } });
+  }
+});
+
 // ── Deposit & Withdrawal endpoints ──────────────────────────────────
 // GET /api/v1/wallets/getBalance  ← already defined above
 // GET /api/v1/deposits — list user's deposits
@@ -3650,6 +4039,7 @@ async function start() {
     await initializeMultiSigCustody();
     await initializeKycCompliance();
     await initializeDerivativesDesk();
+    await initializeCopyTrading();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);

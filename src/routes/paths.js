@@ -38,6 +38,7 @@ export const PATH_DASHBOARD = {
     kycCompliance: path(ROOTS_DASHBOARD, '/kyc-compliance'),
     derivativesDesk: path(ROOTS_DASHBOARD, '/derivatives-desk'),
     liquidityRouter: path(ROOTS_DASHBOARD, '/liquidity-router'),
+    copyTrading: path(ROOTS_DASHBOARD, '/copy-trading'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {
