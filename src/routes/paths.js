@@ -41,6 +41,7 @@ export const PATH_DASHBOARD = {
     copyTrading: path(ROOTS_DASHBOARD, '/copy-trading'),
     referralAffiliate: path(ROOTS_DASHBOARD, '/referral-affiliate'),
     otcDesk: path(ROOTS_DASHBOARD, '/otc-desk'),
+    dexAggregator: path(ROOTS_DASHBOARD, '/dex-aggregator'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {

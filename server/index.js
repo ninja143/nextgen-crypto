@@ -21,6 +21,7 @@ import { up as initializeDerivativesDesk } from './database/migrations/004_deriv
 import { up as initializeCopyTrading } from './database/migrations/005_copy_trading.js';
 import { up as initializeReferralAffiliate } from './database/migrations/006_referral_affiliate.js';
 import { up as initializeOtcDesk } from './database/migrations/007_otc_desk.js';
+import { up as initializeDexAggregator } from './database/migrations/008_dex_aggregator.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -1760,6 +1761,247 @@ app.post('/api/v1/admin/otc/orders/:id/execute', auth, isAdmin, async (req, res)
       return res.status(400).json({ status: 'error', message: { error: err.message } });
     }
     res.status(500).json({ status: 'error', message: { error: 'OTC execution failed' } });
+  }
+});
+
+// ── DEX Liquidity Aggregator (#20) ───────────────────────────────────
+// One-click cross-chain swap routing across Uniswap, Curve, and
+// PancakeSwap pools. Quotes are constant-product AMM math over the
+// dex_pools registry; swaps settle against the user's wallet balances.
+const DEX_NAMES = ['UNISWAP', 'CURVE', 'PANCAKESWAP'];
+const DEX_PAIRS = [
+  ['USDT', 'ETH'],
+  ['USDT', 'BTC'],
+  ['ETH', 'BTC'],
+];
+const DEX_FEE_RATE = 0.002;
+
+function ammAmmQuote(pool, fromSymbol, toSymbol, amountIn) {
+  const forward = pool.symbol_a === fromSymbol;
+  const reserveIn = Number(forward ? pool.reserve_a : pool.reserve_b);
+  const reserveOut = Number(forward ? pool.reserve_b : pool.reserve_a);
+  const fee = Number(pool.fee_bps || 30) / 10000;
+  const spot = reserveOut / reserveIn;
+  const amountAfterFee = amountIn * (1 - fee);
+  const amountOut = (reserveOut * amountAfterFee) / (reserveIn + amountAfterFee);
+  const rate = amountOut / amountIn;
+  const impactBps = spot > 0 ? Math.max(0, ((spot - rate) / spot) * 10000) : 0;
+  return {
+    dex: pool.dex,
+    chain: pool.chain,
+    poolKey: pool.pool_key,
+    reserveIn,
+    reserveOut,
+    spotRate: Number(spot.toFixed(8)),
+    amountOut: Number(amountOut.toFixed(8)),
+    rate: Number(rate.toFixed(8)),
+    priceImpactBps: Number(impactBps.toFixed(4)),
+  };
+}
+
+async function dexQuote(fromSymbol, toSymbol, amountIn, dex) {
+  const params = [fromSymbol, toSymbol, fromSymbol, toSymbol];
+  let sql = `SELECT * FROM dex_pools WHERE enabled = TRUE AND
+    ((symbol_a = $1 AND symbol_b = $2) OR (symbol_a = $3 AND symbol_b = $4))`;
+  if (dex) {
+    sql += ' AND dex = $5';
+    params.push(dex);
+  }
+  const { rows: pools } = await query(sql, params);
+  const quotes = pools
+    .map((p) => ammAmmQuote(p, fromSymbol, toSymbol, amountIn))
+    .filter((q) => q.amountOut > 0);
+  if (quotes.length === 0) return null;
+  quotes.sort((a, b) => b.amountOut - a.amountOut);
+  return quotes;
+}
+
+async function settleDexSwap(userId, fromSymbol, toSymbol, amountIn, quote) {
+  const { rows: [wallet] } = await query('SELECT * FROM wallets WHERE user_id = $1', [userId]);
+  const insertFailed = async (note) => {
+    const { rows: [row] } = await query(
+      `INSERT INTO dex_swaps (user_id, dex, chain, from_symbol, to_symbol, amount_in, amount_out, price, price_impact_bps, status, note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'FAILED', $10) RETURNING *`,
+      [userId, quote.dex, quote.chain, fromSymbol, toSymbol, amountIn, quote.amountOut, quote.rate, quote.priceImpactBps, note]
+    );
+    return row;
+  };
+  if (!wallet) {
+    throw new Error('Wallet not found');
+  }
+  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+  const fromKey = fromSymbol === 'USDT' ? 'USDT' : fromSymbol.toLowerCase();
+  const toKey = toSymbol === 'USDT' ? 'USDT' : toSymbol.toLowerCase();
+  if (Number(balances[fromKey] || 0) < amountIn) {
+    await insertFailed(`Insufficient ${fromSymbol} balance`);
+    throw new Error(`Insufficient ${fromSymbol} balance for DEX swap`);
+  }
+  const amountOutNet = Number((quote.amountOut * (1 - DEX_FEE_RATE)).toFixed(8));
+  const feeOut = quote.amountOut * DEX_FEE_RATE;
+  const feeUsdt = toSymbol === 'USDT' ? Number(feeOut.toFixed(2)) : Number((feeOut * quote.spotRate).toFixed(2));
+  await query(
+    `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
+    [
+      JSON.stringify({
+        ...balances,
+        [fromKey]: Number((Number(balances[fromKey] || 0) - amountIn).toFixed(8)),
+        [toKey]: Number((Number(balances[toKey] || 0) + amountOutNet).toFixed(8)),
+      }),
+      userId,
+    ]
+  );
+  const { rows: [swap] } = await query(
+    `INSERT INTO dex_swaps (user_id, dex, chain, from_symbol, to_symbol, amount_in, amount_out, price, price_impact_bps, fee_usdt, status, note)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'COMPLETED', 'Cross-chain DEX swap settlement')
+     RETURNING *`,
+    [userId, quote.dex, quote.chain, fromSymbol, toSymbol, amountIn, amountOutNet, quote.rate, quote.priceImpactBps, feeUsdt]
+  );
+  return swap;
+}
+
+// GET /api/v1/dex/rates — best quote per pair, one example amount, all DEXs
+app.get('/api/v1/dex/rates', auth, async (req, res) => {
+  try {
+    const exampleAmount = Number(req.query.example) || 1;
+    const all = await Promise.all(
+      DEX_PAIRS.map(async ([fromSymbol, toSymbol]) => {
+        const candidates = await dexQuote(fromSymbol, toSymbol, exampleAmount, null);
+        return {
+          pair: `${fromSymbol}/${toSymbol}`,
+          from: fromSymbol,
+          to: toSymbol,
+          amountIn: exampleAmount,
+          amountOut: candidates?.[0]?.amountOut || 0,
+          bestDex: candidates?.[0]?.dex || null,
+          chain: candidates?.[0]?.chain || null,
+          priceImpactBps: candidates?.[0]?.priceImpactBps || 0,
+          options: candidates || [],
+        };
+      })
+    );
+    res.json({ status: 'success', data: { quotes: all } });
+  } catch (err) {
+    console.error('dex rates error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch DEX rates' } });
+  }
+});
+
+// GET /api/v1/dex/pools — aggregated pool registry with depth
+app.get('/api/v1/dex/pools', auth, async (req, res) => {
+  try {
+    const { rows: pools } = await query(
+      `SELECT * FROM dex_pools ORDER BY dex, chain, symbol_a, symbol_b`
+    );
+    res.json({ status: 'success', data: { pools } });
+  } catch (err) {
+    console.error('dex pools error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch DEX pools' } });
+  }
+});
+
+// POST /api/v1/dex/swap — one-click swap: quote, route, and settle in wallet
+app.post('/api/v1/dex/swap', auth, async (req, res) => {
+  try {
+    const { from, to, amount, dex } = req.body || {};
+    const fromSymbol = String(from || '').toUpperCase();
+    const toSymbol = String(to || '').toUpperCase();
+    const amountIn = Number(amount);
+    if (!DEX_PAIRS.some(([a, b]) => (a === fromSymbol && b === toSymbol) || (b === fromSymbol && a === toSymbol))) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: `Unsupported pair. Supported: ${DEX_PAIRS.map(([a, b]) => `${a}/${b}`).join(', ')}` },
+      });
+    }
+    if (!Number.isFinite(amountIn) || amountIn <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Amount must be a positive number' } });
+    }
+    const dexFilter = dex ? String(dex).toUpperCase() : null;
+    if (dexFilter && !DEX_NAMES.includes(dexFilter)) {
+      return res.status(400).json({ status: 'error', message: { error: `Unsupported DEX. Supported: ${DEX_NAMES.join(', ')}` } });
+    }
+    const candidates = await dexQuote(fromSymbol, toSymbol, amountIn, dexFilter);
+    if (!candidates || candidates.length === 0) {
+      return res.status(404).json({ status: 'error', message: { error: 'No active liquidity pool for this pair' } });
+    }
+    const quote = candidates[0];
+    const swap = await settleDexSwap(req.user.id, fromSymbol, toSymbol, amountIn, quote);
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [
+        req.user.id,
+        'DEX_SWAP',
+        JSON.stringify({ swapId: swap.id, dex: quote.dex, chain: quote.chain, from: fromSymbol, to: toSymbol, amountIn: String(amountIn), amountOut: String(swap.amount_out), priceImpactBps: String(swap.price_impact_bps) }),
+        req.ip,
+      ]
+    );
+    res.status(201).json({ status: 'success', data: { swap, quote } });
+  } catch (err) {
+    console.error('dex swap error:', err.message);
+    if (err.message === 'Wallet not found' || err.message.startsWith('Insufficient')) {
+      return res.status(400).json({ status: 'error', message: { error: err.message } });
+    }
+    res.status(500).json({ status: 'error', message: { error: 'DEX swap failed' } });
+  }
+});
+
+// GET /api/v1/dex/swaps — user swap history
+app.get('/api/v1/dex/swaps', auth, async (req, res) => {
+  try {
+    const { rows: swaps } = await query(
+      `SELECT * FROM dex_swaps WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+      [req.user.id]
+    );
+    res.json({ status: 'success', data: { swaps } });
+  } catch (err) {
+    console.error('dex swaps error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch DEX swaps' } });
+  }
+});
+
+// GET /api/v1/admin/dex/swaps — admin: cross-user swap ledger
+app.get('/api/v1/admin/dex/swaps', auth, isAdmin, async (req, res) => {
+  try {
+    const status = String(req.query.status || '').toUpperCase();
+    const params = [];
+    let where = '';
+    if (['COMPLETED', 'FAILED'].includes(status)) {
+      where = ' WHERE s.status = $1';
+      params.push(status);
+    }
+    const { rows } = await query(
+      `SELECT s.*, u.name, u.email FROM dex_swaps s JOIN users u ON u.id = s.user_id${where}
+       ORDER BY s.created_at DESC LIMIT 200`,
+      params
+    );
+    res.json({ status: 'success', data: { swaps: rows } });
+  } catch (err) {
+    console.error('admin dex swaps error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch DEX swap ledger' } });
+  }
+});
+
+// PUT /api/v1/admin/dex/pools/:id — admin: enable/disable a pool route
+app.put('/api/v1/admin/dex/pools/:id', auth, isAdmin, async (req, res) => {
+  try {
+    const { enabled } = req.body || {};
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({ status: 'error', message: { error: 'enabled must be a boolean' } });
+    }
+    const { rows: [poolRow] } = await query(
+      `UPDATE dex_pools SET enabled = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
+      [enabled, Number(req.params.id)]
+    );
+    if (!poolRow) {
+      return res.status(404).json({ status: 'error', message: { error: 'Pool not found' } });
+    }
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'DEX_POOL_TOGGLE', JSON.stringify({ poolId: poolRow.id, poolKey: poolRow.pool_key, dex: poolRow.dex, enabled }), req.ip]
+    );
+    res.json({ status: 'success', data: { pool: poolRow } });
+  } catch (err) {
+    console.error('admin dex pool toggle error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Pool toggle failed' } });
   }
 });
 
@@ -4497,6 +4739,7 @@ async function start() {
     await initializeCopyTrading();
     await initializeReferralAffiliate();
     await initializeOtcDesk();
+    await initializeDexAggregator();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
