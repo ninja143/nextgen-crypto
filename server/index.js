@@ -19,6 +19,7 @@ import { up as initializeMultiSigCustody } from './database/migrations/002_multi
 import { up as initializeKycCompliance } from './database/migrations/003_kyc_compliance.js';
 import { up as initializeDerivativesDesk } from './database/migrations/004_derivatives_desk.js';
 import { up as initializeCopyTrading } from './database/migrations/005_copy_trading.js';
+import { up as initializeReferralAffiliate } from './database/migrations/006_referral_affiliate.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -194,46 +195,125 @@ app.post('/api/v1/users/register', async (req, res) => {
   }
 });
 
-// Credit affiliate commission to a referrer when a trade fills
+// ── Referral & affiliate commission engine (roadmap #8) ─────────────
+// 3-tier chain commissions with volume-based tier promotion.
+// Rates arrays are indexed by chain level [1, 2, 3]; index 0 = direct referrer.
+
+const AFFILIATE_TIER_RATES = [
+  { tier: 'BRONZE', minVolumeUsdt: 0, takerPct: [10, 2, 0], makerPct: [5, 1, 0] },
+  { tier: 'SILVER', minVolumeUsdt: 100000, takerPct: [12, 3, 1], makerPct: [6, 1.5, 0.5] },
+  { tier: 'GOLD', minVolumeUsdt: 1000000, takerPct: [15, 4, 2], makerPct: [7.5, 2, 1] },
+  { tier: 'PLATINUM', minVolumeUsdt: 10000000, takerPct: [20, 5, 3], makerPct: [10, 2.5, 1.5] }
+];
+const AFFILIATE_PAYOUT_MIN_USDT = 10;
+
+const affiliateTierForVolume = (volumeUsdt) => {
+  let tier = AFFILIATE_TIER_RATES[0];
+  for (const t of AFFILIATE_TIER_RATES) {
+    if (Number(volumeUsdt) >= t.minVolumeUsdt) tier = t;
+  }
+  return tier;
+};
+
+const getAffiliateProfile = async (userId) => {
+  const { rows: [prof] } = await query('SELECT * FROM referral_profiles WHERE user_id = $1', [userId]);
+  return prof || {
+    tier: 'BRONZE',
+    total_referral_volume_usdt: 0,
+    pending_earnings_usdt: 0,
+    lifetime_earnings_usdt: 0,
+    direct_referrals: 0
+  };
+};
+
+async function upsertAffiliateProfile(userId, { volume, earnings, directReferral, tierName }) {
+  const base = await getAffiliateProfile(userId);
+  const newVolume = Number((Number(base.total_referral_volume_usdt || 0) + volume).toFixed(8));
+  const newPending = Number((Number(base.pending_earnings_usdt || 0) + earnings).toFixed(8));
+  const tier = tierName || affiliateTierForVolume(newVolume).tier;
+  await query(
+    `INSERT INTO referral_profiles (user_id, tier, total_referral_volume_usdt, pending_earnings_usdt, lifetime_earnings_usdt, direct_referrals, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, NOW())
+     ON CONFLICT (user_id) DO UPDATE SET
+       tier = EXCLUDED.tier,
+       total_referral_volume_usdt = EXCLUDED.total_referral_volume_usdt,
+       pending_earnings_usdt = EXCLUDED.pending_earnings_usdt,
+       lifetime_earnings_usdt = EXCLUDED.lifetime_earnings_usdt,
+       direct_referrals = EXCLUDED.direct_referrals,
+       updated_at = NOW()`,
+    [userId, tier, newVolume, newPending, Number(base.lifetime_earnings_usdt || 0), Number(base.direct_referrals || 0) + directReferral]
+  );
+}
+
+// Credit affiliate commission across up to 3 tiers of the referral chain when a trade fills
 async function creditReferralCommission(userId, pair, price, amount, isTaker) {
   try {
-    const { rows: [user] } = await query('SELECT referred_by FROM users WHERE id = $1', [userId]);
-    if (!user || !user.referred_by) return;
+    const volume = Number((Number(price) * Number(amount)).toFixed(8));
+    if (!(volume > 0)) return;
 
-    const { rows: [ref] } = await query(
-      `SELECT taker_commission_pct, maker_commission_pct FROM referrals
-       WHERE referrer_id = $1 AND referee_id = $2 AND status = 'ACTIVE'`,
-      [user.referred_by, userId]
-    );
-    if (!ref) return;
+    const { rows: [trader] } = await query('SELECT referred_by FROM users WHERE id = $1', [userId]);
+    if (!trader?.referred_by) return;
 
-    const pct = isTaker ? ref.taker_commission_pct : ref.maker_commission_pct;
-    const commission = Number((Number(price) * Number(amount) * (pct / 100)).toFixed(8));
-    if (commission <= 0) return;
+    const chain = [];
+    let cur = trader.referred_by;
+    for (let level = 1; level <= 3 && cur; level += 1) {
+      chain.push({ level, referrerId: cur });
+      const { rows: [u] } = await query('SELECT referred_by FROM users WHERE id = $1', [cur]);
+      cur = u?.referred_by;
+    }
 
-    const { rows: [referrer] } = await query('SELECT referral_stats FROM users WHERE id = $1', [user.referred_by]);
-    const stats = typeof referrer.referral_stats === 'object' ? referrer.referral_stats : JSON.parse(referrer.referral_stats || '{}');
-    const newTotal = Number((Number(stats.total_commission_earned || 0) + commission).toFixed(8));
-    const newCount = Number(stats.commission_count || 0) + 1;
+    for (const { level, referrerId } of chain) {
+      const profile = await getAffiliateProfile(referrerId);
+      const tier = AFFILIATE_TIER_RATES.find((t) => t.tier === profile.tier) || AFFILIATE_TIER_RATES[0];
+      const pct = (isTaker ? tier.takerPct : tier.makerPct)[level - 1];
+      const commission = Number((volume * (pct / 100)).toFixed(8));
 
-    await query(
-      `UPDATE users SET referral_stats = $1 WHERE id = $2`,
-      [JSON.stringify({ ...stats, total_commission_earned: newTotal, commission_count: newCount }), user.referred_by]
-    );
+      await upsertAffiliateProfile(referrerId, { volume, earnings: commission, directReferral: level === 1 ? 1 : 0, tierName: tier.tier });
 
-    // Credit commission to referrer's USDT balance wallet
-    const { rows: [wallet] } = await query('SELECT balances FROM wallets WHERE user_id = $1', [user.referred_by]);
-    if (wallet) {
-      const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-      const current = Number(balances.USDT || 0);
-      await query(
-        `UPDATE wallets SET balances = $1, updated_at = CURRENT_TIMESTAMP WHERE user_id = $2`,
-        [JSON.stringify({ ...balances, USDT: Number((current + commission).toFixed(8)) }), user.referred_by]
-      );
+      if (commission > 0) {
+        await query(
+          `INSERT INTO affiliate_commissions (referrer_id, trader_id, tier_level, symbol, trade_volume_usdt, commission_pct, commission_usdt)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [referrerId, userId, level, pair, volume, pct, commission]
+        );
+      }
     }
   } catch (err) {
     console.error('credit referral commission error:', err.message);
   }
+}
+
+// Sweep pending affiliate earnings into the referrer's USDT wallet (payout pipeline)
+async function processAffiliatePayouts(userId) {
+  const profile = await getAffiliateProfile(userId);
+  const pending = Number(profile.pending_earnings_usdt || 0);
+  if (pending < AFFILIATE_PAYOUT_MIN_USDT) {
+    return { paidUsdt: 0, creditedToWallet: false, reason: `Below the ${AFFILIATE_PAYOUT_MIN_USDT} USDT minimum payout threshold` };
+  }
+
+  await query(
+    `UPDATE referral_profiles SET pending_earnings_usdt = 0,
+       lifetime_earnings_usdt = lifetime_earnings_usdt + $1, updated_at = NOW() WHERE user_id = $2`,
+    [pending, userId]
+  );
+  await query(`UPDATE affiliate_commissions SET status = 'PAID' WHERE referrer_id = $1 AND status = 'PENDING'`, [userId]);
+
+  const { rows: [wallet] } = await query('SELECT balances FROM wallets WHERE user_id = $1', [userId]);
+  let credited = false;
+  if (wallet) {
+    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+    await query(
+      `UPDATE wallets SET balances = $1, updated_at = CURRENT_TIMESTAMP WHERE user_id = $2`,
+      [JSON.stringify({ ...balances, USDT: Number((Number(balances.USDT || 0) + pending).toFixed(8)) }), userId]
+    );
+    credited = true;
+  }
+
+  await query(
+    `INSERT INTO affiliate_payouts (user_id, amount_usdt, status, note) VALUES ($1, $2, $3, $4)`,
+    [userId, pending, credited ? 'COMPLETED' : 'FAILED', credited ? null : 'Wallet not found - recorded in ledger only']
+  );
+  return { paidUsdt: pending, creditedToWallet: credited };
 }
 
 // ── JWT auth middleware ────────────────────────────────────────────
@@ -538,6 +618,102 @@ app.get('/api/v1/referrals', auth, async (req, res) => {
   } catch (err) {
     console.error('referrals error:', err.message);
     return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch referrals' } });
+  }
+});
+
+// ── Referral & Affiliate Commission Engine (roadmap #8) ───────────────
+// Multi-tier affiliate tracking, real-time commission ledger and automated payout pipeline.
+
+const AFFILIATE_TIER_THRESHOLDS = AFFILIATE_TIER_RATES.map((t) => ({
+  tier: t.tier,
+  minVolumeUsdt: t.minVolumeUsdt,
+  takerPct: t.takerPct,
+  makerPct: t.makerPct
+}));
+
+// GET /api/v1/affiliate/dashboard — profile, tier table, ledger & payout history
+app.get('/api/v1/affiliate/dashboard', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const profile = await getAffiliateProfile(userId);
+    const currentVolume = Number(profile.total_referral_volume_usdt || 0);
+    const tierIndex = AFFILIATE_TIER_RATES.findIndex((t) => t.tier === profile.tier);
+    const nextTier = tierIndex >= 0 ? AFFILIATE_TIER_RATES[tierIndex + 1] : null;
+
+    const { rows: commissions } = await query(
+      `SELECT c.*, u.name AS trader_name, u.email AS trader_email
+       FROM affiliate_commissions c
+       JOIN users u ON u.id = c.trader_id
+       WHERE c.referrer_id = $1
+       ORDER BY c.created_at DESC LIMIT 100`,
+      [userId]
+    );
+
+    const { rows: payouts } = await query(
+      `SELECT id, amount_usdt, status, note, created_at FROM affiliate_payouts
+       WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [userId]
+    );
+
+    const { rows: referees } = await query(
+      `SELECT r.id, r.name, r.email, r.created_at FROM users r WHERE r.referred_by = $1 ORDER BY r.created_at DESC`,
+      [userId]
+    );
+
+    res.status(200).json({
+      status: 'success',
+      data: {
+        profile: {
+          tier: profile.tier,
+          total_referral_volume_usdt: currentVolume,
+          pending_earnings_usdt: Number(profile.pending_earnings_usdt || 0),
+          lifetime_earnings_usdt: Number(profile.lifetime_earnings_usdt || 0),
+          direct_referrals: Number(profile.direct_referrals || 0),
+          next_tier: nextTier ? {
+            tier: nextTier.tier,
+            minVolumeUsdt: nextTier.minVolumeUsdt,
+            volumeToGoUsdt: Number(Math.max(0, nextTier.minVolumeUsdt - currentVolume).toFixed(2))
+          } : null,
+          tiers: AFFILIATE_TIER_THRESHOLDS
+        },
+        commissions,
+        payouts,
+        referees
+      }
+    });
+  } catch (err) {
+    console.error('affiliate dashboard error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to load affiliate dashboard' } });
+  }
+});
+
+// POST /api/v1/affiliate/payouts — sweep pending earnings to the user's USDT wallet
+app.post('/api/v1/affiliate/payouts', auth, async (req, res) => {
+  try {
+    const result = await processAffiliatePayouts(req.user.id);
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'AFFILIATE_PAYOUT', JSON.stringify(result), req.ip]
+    );
+    res.status(200).json({ status: 'success', data: result });
+  } catch (err) {
+    console.error('affiliate payout error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Payout failed' } });
+  }
+});
+
+// GET /api/v1/affiliate/payouts — payout history
+app.get('/api/v1/affiliate/payouts', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, amount_usdt, status, note, created_at FROM affiliate_payouts
+       WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
+    );
+    res.status(200).json({ status: 'success', data: { payouts: rows } });
+  } catch (err) {
+    console.error('affiliate payout history error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch payouts' } });
   }
 });
 
@@ -1362,6 +1538,61 @@ const isAdmin = (req, res, next) => {
   }
   next();
 };
+
+// POST /api/v1/admin/affiliate/payouts/sweep — admin: automated payout pipeline for all eligible affiliates
+app.post('/api/v1/admin/affiliate/payouts/sweep', auth, isAdmin, async (req, res) => {
+  try {
+    const { rows: candidates } = await query(
+      `SELECT user_id, pending_earnings_usdt FROM referral_profiles WHERE pending_earnings_usdt >= $1`,
+      [AFFILIATE_PAYOUT_MIN_USDT]
+    );
+    let swept = 0;
+    for (const c of candidates) {
+      const result = await processAffiliatePayouts(Number(c.user_id));
+      if (result.paidUsdt > 0) swept += 1;
+    }
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'AFFILIATE_PAYOUT_SWEEP', JSON.stringify({ candidates: candidates.length, swept }), req.ip]
+    );
+    res.status(200).json({
+      status: 'success',
+      data: { eligible: candidates.length, swept, minPayoutUsdt: AFFILIATE_PAYOUT_MIN_USDT }
+    });
+  } catch (err) {
+    console.error('affiliate payout sweep error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Payout sweep failed' } });
+  }
+});
+
+// GET /api/v1/admin/affiliate/ledger — admin: cross-user commission ledger
+app.get('/api/v1/admin/affiliate/ledger', auth, isAdmin, async (req, res) => {
+  try {
+    const { limit = 200, status } = req.query;
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 200), 1000);
+    const where = status ? `AND c.status = $2` : '';
+    const params = [safeLimit];
+    if (where) params.push(status);
+    const { rows } = await query(
+      `SELECT c.*, u.name AS referrer_name, t.name AS trader_name
+       FROM affiliate_commissions c
+       JOIN users u ON u.id = c.referrer_id
+       JOIN users t ON t.id = c.trader_id
+       WHERE 1 = 1 ${where}
+       ORDER BY c.created_at DESC LIMIT $1`,
+      params
+    );
+    const { rows: profiles } = await query(
+      `SELECT p.*, u.name, u.email, (SELECT COUNT(*) FROM users r WHERE r.referred_by = p.user_id) AS active_referees
+       FROM referral_profiles p JOIN users u ON u.id = p.user_id
+       ORDER BY p.total_referral_volume_usdt DESC LIMIT 200`
+    );
+    res.status(200).json({ status: 'success', data: { commissions: rows, profiles } });
+  } catch (err) {
+    console.error('affiliate ledger error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch affiliate ledger' } });
+  }
+});
 
 // GET /api/v1/admin/users — list all users (paginated, filterable)
 app.get('/api/v1/admin/users', auth, isAdmin, async (req, res) => {
@@ -4040,6 +4271,7 @@ async function start() {
     await initializeKycCompliance();
     await initializeDerivativesDesk();
     await initializeCopyTrading();
+    await initializeReferralAffiliate();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
