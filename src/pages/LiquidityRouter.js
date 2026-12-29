@@ -240,7 +240,6 @@ export default function LiquidityRouter() {
     }
   };
 
-  const typeColor = { cex: 'primary', dex: 'info' };
   const recColor = { RED: 'error', YELLOW: 'warning', GREEN: 'success' };
 
   return (
