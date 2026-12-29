@@ -27,6 +27,7 @@ import { up as initializeInsuranceFund } from './database/migrations/010_insuran
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
+import { ensureLedgerAccount, ensureUserLedgerAccount, postLedgerTransactionInTransaction } from './services/ledger/ledgerService.js';
 import { up as initializeLedgerFoundation } from './database/migrations/014_ledger_foundation.js';
 import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
 import Redis from 'ioredis';
