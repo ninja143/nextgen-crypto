@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Phase 4 · Compliance and institutional connectivity</title>
+<style>
+:root{--ink:#172033;--muted:#64748b;--line:#e2e8f0;--blue:#2855c7;--amber:#9b5a12}
+*{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:var(--ink);font:15px/1.65 Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1080px;margin:38px auto;padding:0 22px}.hero{padding:36px;border-radius:18px;color:#fff;background:linear-gradient(135deg,#111a32,#294c80)}
+.eyebrow{font-size:12px;letter-spacing:.13em;text-transform:uppercase;color:#c9d8ff;font-weight:700}.hero h1{font-size:32px;line-height:1.2;margin:10px 0}.hero p{max-width:820px;color:#e2eaff;margin:0}
+section,aside{background:#fff;border:1px solid var(--line);border-radius:14px;padding:24px;margin-top:18px}h2{font-size:20px;margin:0 0 12px}h3{font-size:15px;margin:0 0 7px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}.tile{background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:16px}.muted{color:var(--muted)}
+.pill{display:inline-block;padding:3px 9px;border-radius:99px;background:#eaf0ff;color:#214db5;font-size:12px;font-weight:700}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;vertical-align:top;padding:11px;border-bottom:1px solid var(--line)}th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+code{font-family:ui-monospace,monospace;background:#eef2f7;padding:2px 5px;border-radius:4px}.warning{border-left:4px solid var(--amber);background:#fffaf2}
+ul{padding-left:21px;margin-bottom:0}.footer{font-size:12px;color:var(--muted);margin:22px 4px}
+</style>
+</head>
+<body><main>
+<header class="hero">
+<div class="eyebrow">Product delivery · Phase 4</div>
+<h1>Compliance controls and institutional connectivity</h1>
+<p>Provide a vendor-neutral compliance layer and secure institutional API access, with auditability, least privilege and explicit operational boundaries.</p>
+</header>
+<section>
+<span class="pill">Two feature workstreams</span>
+<h2>Phase 4 scope</h2>
+<div class="grid">
+<div class="tile"><h3>9. KYC / AML Adapter</h3><p class="muted">Mock-first provider interface, KYC review lifecycle, tier policy mapping, transaction monitoring cases, sanctions-screening integration hooks and Travel Rule message records.</p></div>
+<div class="tile"><h3>10. Institutional API / FIX</h3><p class="muted">Hashed API secrets, scoped permissions, IP allowlists, rotation/revocation, shared rate limits, stable error responses, authenticated WebSocket access and a FIX 4.4 conformance profile.</p></div>
+</div>
+</section>
+<section>
+<h2>Compliance adapter boundaries</h2>
+<ul>
+<li>Provider integrations are behind a stable interface; the default provider is a local mock and does not claim identity verification.</li>
+<li>KYC status changes are auditable and require reviewer authorization.</li>
+<li>AML alerts create cases for human review; alerts are not silently converted into accusations or automated account freezes.</li>
+<li>Sanctions and blockchain analytics are adapter hooks until a provider and data-sharing policy are approved.</li>
+<li>Travel Rule records are retained with delivery status and jurisdiction/provider metadata; no third-party transmission occurs by default.</li>
+<li>Tier limits are centrally configurable and enforced server-side; missing policy configuration fails closed.</li>
+</ul>
+</section>
+<section>
+<h2>Institutional API security</h2>
+<table><thead><tr><th>Control</th><th>Requirement</th><th>Audit evidence</th></tr></thead><tbody>
+<tr><td>Secret storage</td><td>Only a one-way hash is stored; raw secret is shown once at creation/rotation.</td><td>Key id, prefix, creation and rotation timestamps.</td></tr>
+<tr><td>Permissions</td><td>Separate read, order-preview, order-write and account scopes.</td><td>Scope checked for each request and socket subscription.</td></tr>
+<tr><td>Network</td><td>Optional IP allowlist; reject requests outside configured addresses.</td><td>Rejected source IP and key id recorded.</td></tr>
+<tr><td>Rate limits</td><td>Shared per-key limits with standard retry-after responses.</td><td>Rate-limit counters and rejected requests.</td></tr>
+<tr><td>Lifecycle</td><td>Rotate, revoke and expire keys; old secret stops working immediately.</td><td>Lifecycle audit events and last-used timestamp.</td></tr>
+<tr><td>FIX</td><td>Document supported session/message subset and conformance tests before production rollout.</td><td>Session sequence, heartbeat, reject and execution-report test cases.</td></tr>
+</tbody></table>
+</section>
+<aside class="warning">
+<h2>Compliance and execution boundary</h2>
+<p>A mock KYC provider is not a KYC result. A local AML rule is not a sanctions clearance. No API key can bypass user authorization, KYC tier controls, order risk checks or kill switches. A FIX conformance profile is not a production FIX engine. Live external vendor connections and order execution require separate approval.</p>
+</aside>
+<section>
+<h2>Acceptance criteria</h2>
+<ul>
+<li>New API secrets are never stored in plaintext and can be rotated/revoked immediately.</li>
+<li>Permissions, IP allowlists, expiry and rate limits are enforced on every API-key request.</li>
+<li>Legacy plaintext API keys are disabled or rotated through a controlled migration path.</li>
+<li>KYC and AML events are immutable/auditable and provider-neutral.</li>
+<li>Withdrawal and margin policies fail closed when the user's required compliance tier is not met.</li>
+<li>Travel Rule messages are recorded without accidental external transmission.</li>
+<li>FIX session and message behaviour is covered by a conformance suite before any live connector is enabled.</li>
+</ul>
+</section>
+<div class="footer">Engineering implementation note · NextGen Crypto · Phase 4</div>
+</main></body></html>
