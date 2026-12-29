@@ -4991,13 +4991,29 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     }
 
     const { rows: [wallet] } = await client.query(
-      'SELECT id FROM wallets WHERE user_id = $1 FOR UPDATE',
+      'SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE',
       [userId]
     );
     if (!wallet) {
       await client.query('ROLLBACK');
       return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
     }
+
+    const currentBalances = typeof wallet.balances === 'object' && wallet.balances
+      ? wallet.balances
+      : JSON.parse(wallet.balances || '{}');
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId,
+      assetCode: normalizedCoin,
+      openingBalance: String(currentBalances[normalizedCoin] ?? '0'),
+      createdBy: userId
+    });
+    const withdrawalClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:withdrawal-clearing',
+      assetCode: normalizedCoin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'pending-withdrawal-reservations' }
+    });
 
     const { rows: updatedWallets } = await client.query(
       `UPDATE wallets
@@ -5017,6 +5033,20 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(400).json({ status: 'error', message: { error: 'Insufficient available balance' } });
     }
+
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `withdrawal-reserve:${withdrawal.id}`,
+      transactionType: 'WITHDRAWAL_RESERVE',
+      scope: `ledger:withdrawal-reserve:${userId}`,
+      idempotencyKey: `withdrawal:${withdrawal.id}`,
+      description: 'Reserve customer wallet funds for a withdrawal request',
+      createdBy: userId,
+      metadata: { withdrawalId: withdrawal.id, userId, assetCode: normalizedCoin },
+      entries: [
+        { accountId: userLedgerAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amountValue },
+        { accountId: withdrawalClearingAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amountValue }
+      ]
+    });
 
     await client.query(
       `INSERT INTO audit_logs (user_id, action, details, created_at)
