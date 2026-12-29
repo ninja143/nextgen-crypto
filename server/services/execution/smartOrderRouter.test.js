@@ -86,3 +86,10 @@ test('excludes stale quotes from route selection', async () => {
     /No healthy venue/
   );
 });
+
+test('uses the latest supplied market reference price', async () => {
+  const router = new SmartOrderRouter();
+  router.setReferencePrice('BTC', 101250);
+  const result = await router.preview({ symbol: 'BTC', side: 'BUY', quantity: '0.1' });
+  assert.equal(result.referencePrice, 101250);
+});
