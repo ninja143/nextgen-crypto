@@ -5243,38 +5243,62 @@ app.get('/api/v1/withdrawals', auth, async (req, res) => {
 // POST /api/v1/withdrawals — submit a withdrawal request
 app.post('/api/v1/withdrawals', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { coin, amount, address } = req.body;
+    const userId = Number(req.user.id);
+    const { coin, amount, address } = req.body || {};
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
+    const destination = typeof address === 'string' ? address.trim() : '';
 
-    if (!coin || !amount || amount <= 0) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'coin and positive amount are required' },
-      });
+    if (!/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
+      || !/^(0|[1-9]\\d{0,21})(\\.\\d{1,8})?$/.test(amountValue)
+      || Number(amountValue) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid asset and positive amount with up to 8 decimals are required' } });
+    }
+    if (!destination || destination.length > 160 || /\\s/.test(destination)) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal destination is required' } });
     }
 
-    if (!address) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'address is required' },
-      });
+    const profile = await ensureCustodyProfile(userId);
+    const allowlist = Array.isArray(profile.withdrawal_allowlist) ? profile.withdrawal_allowlist : [];
+    if (allowlist.length > 0 && !allowlist.includes(destination)) {
+      return res.status(403).json({ status: 'error', message: { error: 'Destination is not in your custody withdrawal allowlist' } });
     }
 
-    // Mock withdrawal: create pending record
-    const { rows } = await query(
-      `INSERT INTO transactions (user_id, coin, amount, address, status)
-       VALUES ($1,$2,$3,$4,'pending')
-       RETURNING id, user_id, coin, amount, address, status, created_at`,
-      [userId, coin, amount, address]
+    const availableAt = new Date(Date.now() + Number(profile.timelock_seconds || 0) * 1000);
+    const policySnapshot = {
+      custody_stage: profile.stage,
+      policy_version: profile.policy_version,
+      allowlist_enforced: allowlist.length > 0,
+      timelock_seconds: Number(profile.timelock_seconds || 0),
+      available_at: availableAt.toISOString()
+    };
+
+    const { rows: [transaction] } = await query(
+      `INSERT INTO transactions
+         (user_id, type, coin, amount, address, status, metadata, available_at, withdrawal_policy_snapshot)
+       VALUES ($1, 'WITHDRAWAL', $2, $3, $4, 'PENDING', $5::jsonb, $6, $7::jsonb)
+       RETURNING id, user_id, type, coin, amount, address, status, available_at, withdrawal_policy_snapshot, created_at`,
+      [
+        userId,
+        normalizedCoin,
+        amountValue,
+        destination,
+        JSON.stringify({ funds_reserved: false, custody_policy_version: profile.policy_version }),
+        availableAt,
+        JSON.stringify(policySnapshot)
+      ]
     );
 
-    res.status(200).json({
-      status: 'success',
-      data: { id: rows[0].id, coin: rows[0].coin, amount: rows[0].amount, address: rows[0].address, status: rows[0].status, created_at: rows[0].created_at },
-    });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'WITHDRAWAL_REQUESTED', $2, $3)`,
+      [userId, JSON.stringify({ transaction_id: transaction.id, coin: normalizedCoin, amount: amountValue, available_at: availableAt.toISOString(), policy_version: profile.policy_version }), req.ip]
+    );
+
+    return res.status(201).json({ status: 'success', data: transaction });
   } catch (err) {
     console.error('create withdrawal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create withdrawal record' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create withdrawal record' } });
   }
 });
 
