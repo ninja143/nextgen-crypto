@@ -31,6 +31,7 @@ test('limits subscription count and subscription frequency', () => {
   const socket = { data: {} };
 
   assert.deepEqual(guard(socket, 'BTC/USDT', 1000), { allowed: true });
+  assert.deepEqual(guard(socket, 'BTC/USDT', 1001), { allowed: true });
   assert.deepEqual(guard(socket, 'ETH/USDT', 1050), { allowed: false, reason: 'RATE_LIMITED' });
   assert.deepEqual(guard(socket, 'ETH/USDT', 1100), { allowed: true });
   assert.deepEqual(guard(socket, 'SOL/USDT', 1200), { allowed: false, reason: 'SUBSCRIPTION_LIMIT' });
