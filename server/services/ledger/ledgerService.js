@@ -141,7 +141,7 @@ export const postLedgerTransactionInTransaction = async (client, input) => {
      VALUES ($1, $2, 'LEDGER_TRANSACTION_POSTED', 'LEDGER_TRANSACTION', $3, $4::jsonb)`,
     [
       transaction.createdBy,
-      transaction.createdBy === null ? 'SYSTEM' : 'USER',
+      transaction.actorType,
       String(header.id),
       JSON.stringify({ transactionRef: header.transaction_ref, transactionType: transaction.transactionType })
     ]
