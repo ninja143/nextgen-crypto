@@ -3855,6 +3855,11 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(400).json({ status: 'error', message: { error: 'Withdrawal already processed' } });
     }
+    const metadata = typeof withdrawal.metadata === 'object' && withdrawal.metadata ? withdrawal.metadata : {};
+    if (newStatus === 'COMPLETED' && metadata.funds_reserved !== true) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Withdrawal cannot be completed until funds are reserved by the ledger workflow' } });
+    }
     if (withdrawal.available_at && new Date(withdrawal.available_at) > new Date()) {
       await client.query('ROLLBACK');
       return res.status(409).json({
@@ -3875,7 +3880,6 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
       [newStatus, typeof txid === 'string' ? txid.trim() : null, withdrawalId]
     );
 
-    const metadata = typeof withdrawal.metadata === 'object' && withdrawal.metadata ? withdrawal.metadata : {};
     if (newStatus === 'REJECTED' && metadata.funds_reserved === true) {
       const { rows: [wallet] } = await client.query(
         `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
