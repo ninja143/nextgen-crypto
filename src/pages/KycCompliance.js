@@ -177,6 +177,7 @@ export default function KycCompliance() {
                 label={(kyc && kyc.kyc_level) || 'pending'}
                 color={kycChipColor[(kyc && kyc.kyc_level) || 'pending']}
               />
+              <Chip label={`Tier: ${kyc?.compliance_tier || 'pending'}`} />
               {lastAml && (
                 <Chip
                   label={lastAml.status || 'AML review'}
