@@ -27,6 +27,8 @@ import { up as initializeInsuranceFund } from './database/migrations/010_insuran
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
+import { up as initializeLedgerFoundation } from './database/migrations/014_ledger_foundation.js';
+import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -4655,33 +4657,65 @@ app.get('/api/v1/deposits', auth, async (req, res) => {
   }
 });
 
-// POST /api/v1/deposits — submit a new deposit (create pending transaction record)
+// POST /api/v1/deposits — create an idempotent pending deposit record
 app.post('/api/v1/deposits', auth, async (req, res) => {
   try {
     const userId = req.user.id;
     const { coin, amount, address } = req.body;
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
+    const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
 
-    if (!coin || !amount || amount <= 0) {
+    if (
+      !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
+      || !/^(0|[1-9]\\d*)(\\.\\d{1,8})?$/.test(amountValue)
+      || Number(amountValue) <= 0
+    ) {
       return res.status(400).json({
         status: 'error',
-        message: { error: 'coin and positive amount are required' },
+        message: { error: 'A valid coin and positive amount with up to 8 decimal places are required' },
       });
     }
+    if (idempotencyKey && idempotencyKey.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key must be at most 128 characters' } });
+    }
 
-    const { rows } = await query(
-      `INSERT INTO transactions (user_id, coin, amount, address, status)
-       VALUES ($1,$2,$3,'pending', $4)
-       RETURNING id, user_id, coin, amount, address, status, created_at`,
-      [userId, coin, amount, address || null]
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ coin: normalizedCoin, amount: amountValue, address: address || null }))
+      .digest('hex');
+
+    let { rows } = await query(
+      `INSERT INTO transactions
+         (user_id, type, coin, amount, address, status, idempotency_key, request_hash)
+       VALUES ($1, 'DEPOSIT', $2, $3, $4, 'PENDING', $5, $6)
+       ON CONFLICT (user_id, type, idempotency_key)
+         WHERE idempotency_key IS NOT NULL DO NOTHING
+       RETURNING id, user_id, coin, amount, address, status, created_at, request_hash`,
+      [userId, normalizedCoin, amountValue, address || null, idempotencyKey, requestHash]
     );
 
-    res.status(200).json({
+    let deposit = rows[0];
+    if (!deposit && idempotencyKey) {
+      const existing = await query(
+        `SELECT id, user_id, coin, amount, address, status, created_at, request_hash
+         FROM transactions
+         WHERE user_id = $1 AND type = 'DEPOSIT' AND idempotency_key = $2`,
+        [userId, idempotencyKey]
+      );
+      deposit = existing.rows[0];
+      if (deposit && deposit.request_hash !== requestHash) {
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency-Key was already used for a different deposit request' } });
+      }
+    }
+    if (!deposit) throw new Error('Unable to create deposit request');
+
+    return res.status(201).json({
       status: 'success',
-      data: { id: rows[0].id, coin: rows[0].coin, amount: rows[0].amount, status: rows[0].status, created_at: rows[0].created_at },
+      data: { id: deposit.id, coin: deposit.coin, amount: deposit.amount, status: deposit.status, created_at: deposit.created_at },
     });
   } catch (err) {
     console.error('create deposit error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create deposit record' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create deposit record' } });
   }
 });
 
@@ -4717,41 +4751,116 @@ app.get('/api/v1/withdrawals', auth, async (req, res) => {
   }
 });
 
-// POST /api/v1/withdrawals — submit a withdrawal request
+// POST /api/v1/withdrawals — reserve wallet funds and create a pending request
 app.post('/api/v1/withdrawals', auth, async (req, res) => {
+  const client = await pool.connect();
   try {
     const userId = req.user.id;
     const { coin, amount, address } = req.body;
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
+    const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
 
-    if (!coin || !amount || amount <= 0) {
+    if (
+      !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
+      || !/^(0|[1-9]\\d*)(\\.\\d{1,8})?$/.test(amountValue)
+      || Number(amountValue) <= 0
+    ) {
       return res.status(400).json({
         status: 'error',
-        message: { error: 'coin and positive amount are required' },
+        message: { error: 'A valid coin and positive amount with up to 8 decimal places are required' },
       });
     }
-
-    if (!address) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'address is required' },
-      });
+    if (!address || typeof address !== 'string' || address.trim().length > 255) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal address is required' } });
+    }
+    if (idempotencyKey && idempotencyKey.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key must be at most 128 characters' } });
     }
 
-    // Mock withdrawal: create pending record
-    const { rows } = await query(
-      `INSERT INTO transactions (user_id, coin, amount, address, status)
-       VALUES ($1,$2,$3,$4,'pending')
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ coin: normalizedCoin, amount: amountValue, address: address.trim() }))
+      .digest('hex');
+
+    await client.query('BEGIN');
+
+    const { rows: insertedRows } = await client.query(
+      `INSERT INTO transactions
+         (user_id, type, coin, amount, address, status, idempotency_key, request_hash, metadata)
+       VALUES ($1, 'WITHDRAWAL', $2, $3, $4, 'PENDING', $5, $6, $7::jsonb)
+       ON CONFLICT (user_id, type, idempotency_key)
+         WHERE idempotency_key IS NOT NULL DO NOTHING
        RETURNING id, user_id, coin, amount, address, status, created_at`,
-      [userId, coin, amount, address]
+      [userId, normalizedCoin, amountValue, address.trim(), idempotencyKey, requestHash, JSON.stringify({ funds_reserved: true })]
     );
 
-    res.status(200).json({
+    let withdrawal = insertedRows[0];
+    if (!withdrawal && idempotencyKey) {
+      const { rows: [existing] } = await client.query(
+        `SELECT id, user_id, coin, amount, address, status, created_at, request_hash
+         FROM transactions
+         WHERE user_id = $1 AND type = 'WITHDRAWAL' AND idempotency_key = $2
+         FOR UPDATE`,
+        [userId, idempotencyKey]
+      );
+      if (existing && existing.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency-Key was already used for a different withdrawal request' } });
+      }
+      withdrawal = existing;
+      await client.query('COMMIT');
+      if (!withdrawal) throw new Error('Unable to create withdrawal request');
+      return res.status(200).json({
+        status: 'success',
+        data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, created_at: withdrawal.created_at },
+      });
+    }
+
+    const { rows: [wallet] } = await client.query(
+      'SELECT id FROM wallets WHERE user_id = $1 FOR UPDATE',
+      [userId]
+    );
+    if (!wallet) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+    }
+
+    const { rows: updatedWallets } = await client.query(
+      `UPDATE wallets
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$2],
+         to_jsonb(COALESCE(NULLIF(balances->>$2, '')::numeric, 0) - $3::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $1
+         AND COALESCE(NULLIF(balances->>$2, '')::numeric, 0) >= $3::numeric
+       RETURNING id`,
+      [userId, normalizedCoin, amountValue]
+    );
+    if (!updatedWallets.length) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient available balance' } });
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at)
+       VALUES ($1, 'WITHDRAWAL_RESERVED', $2, NOW())`,
+      [userId, JSON.stringify({ withdrawal_id: withdrawal.id, coin: normalizedCoin, amount: amountValue })]
+    );
+
+    await client.query('COMMIT');
+    return res.status(201).json({
       status: 'success',
-      data: { id: rows[0].id, coin: rows[0].coin, amount: rows[0].amount, address: rows[0].address, status: rows[0].status, created_at: rows[0].created_at },
+      data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, created_at: withdrawal.created_at },
     });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('create withdrawal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create withdrawal record' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create withdrawal record' } });
+  } finally {
+    client.release();
   }
 });
 
@@ -6009,6 +6118,8 @@ async function start() {
     await initializeInstitutional();
     await initializeAlgo();
     await initializeMobile();
+    await initializeLedgerFoundation();
+    await initializeTransactionLifecycle();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
