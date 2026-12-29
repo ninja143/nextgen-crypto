@@ -75,12 +75,12 @@ jobs:
         with:
           name: formatted-ui-${{ github.run_id }}
           path: |
-      src/pages/KycCompliance.js
-      src/pages/InstitutionalApiKeys.js
-      src/pages/ComplianceAdmin.js
-      src/routes/index.js
-      src/routes/paths.js
-      src/layouts/dashboard/SidebarConfig.js
+            src/pages/KycCompliance.js
+            src/pages/InstitutionalApiKeys.js
+            src/pages/ComplianceAdmin.js
+            src/routes/index.js
+            src/routes/paths.js
+            src/layouts/dashboard/SidebarConfig.js
 
       - name: Build frontend
         run: npm run build
