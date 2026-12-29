@@ -150,6 +150,71 @@ export const postLedgerTransactionInTransaction = async (client, input) => {
   return response;
 };
 
+/**
+ * Ensure a legacy wallet liability has an explicit opening balance. The offset
+ * is posted to a suspense account because historical platform asset backing has
+ * not yet been independently reconciled.
+ */
+export const ensureUserLedgerAccount = async (client, {
+  userId,
+  assetCode,
+  openingBalance = '0',
+  createdBy = null
+}) => {
+  const normalizedUserId = Number(userId);
+  const asset = String(assetCode || '').trim().toUpperCase();
+  const userAccount = await ensureLedgerAccount(client, {
+    accountCode: `user:${normalizedUserId}`,
+    assetCode: asset,
+    accountType: 'USER_LIABILITY',
+    userId: normalizedUserId,
+    metadata: { accountPurpose: 'customer-wallet-liability' }
+  });
+
+  const { rows: [lockedAccount] } = await client.query(
+    'SELECT metadata FROM ledger_accounts WHERE id = $1 FOR UPDATE',
+    [userAccount.id]
+  );
+  if (lockedAccount?.metadata?.opening_balance_seeded === true) return userAccount;
+
+  const amount = String(openingBalance ?? '0').trim();
+  if (!/^0(?:\.0+)?$/.test(amount)) {
+    const suspenseAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:opening-balance-suspense',
+      assetCode: asset,
+      accountType: 'SUSPENSE',
+      metadata: { accountPurpose: 'unreconciled-legacy-wallet-opening-balance' }
+    });
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `opening:${normalizedUserId}:${asset}`,
+      transactionType: 'OPENING_BALANCE',
+      scope: 'ledger:opening-balance',
+      idempotencyKey: `opening:${normalizedUserId}:${asset}`,
+      description: 'Legacy wallet opening balance; offset remains unreconciled suspense',
+      createdBy,
+      metadata: {
+        source: 'LEGACY_WALLET',
+        reconciliationStatus: 'UNVERIFIED',
+        userId: normalizedUserId,
+        assetCode: asset
+      },
+      entries: [
+        { accountId: suspenseAccount.id, side: 'DEBIT', assetCode: asset, amount },
+        { accountId: userAccount.id, side: 'CREDIT', assetCode: asset, amount }
+      ]
+    });
+  }
+
+  await client.query(
+    `UPDATE ledger_accounts
+     SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{opening_balance_seeded}', 'true'::jsonb, TRUE),
+         updated_at = NOW()
+     WHERE id = $1`,
+    [userAccount.id]
+  );
+  return userAccount;
+};
+
 /** Standalone posting helper for callers without an existing transaction. */
 export const postLedgerTransaction = async (input, poolArg = defaultPool) => {
   const client = await poolArg.connect();
