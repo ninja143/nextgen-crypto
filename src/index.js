@@ -10,6 +10,8 @@ import { Provider as ReduxProvider } from 'react-redux';
 // contexts
 import { SettingsProvider } from './contexts/SettingsContext';
 import { CollapseDrawerProvider } from './contexts/CollapseDrawerContext';
+// i18n
+import './locales/i18n';
 //
 import App from './App';
 import * as serviceWorkerRegistration from './serviceWorkerRegistration';

@@ -5,7 +5,9 @@ import { CssBaseline } from '@mui/material';
 import { createTheme, ThemeProvider, StyledEngineProvider } from '@mui/material/styles';
 // hooks
 import useSettings from '../hooks/useSettings';
+import useLocales from '../hooks/useLocales';
 //
+import { RTL_LANGS } from '../locales/langs';
 import shape from './shape';
 import palette from './palette';
 import typography from './typography';
@@ -21,7 +23,11 @@ ThemeConfig.propTypes = {
 
 export default function ThemeConfig({ children }) {
   const { themeMode, themeDirection } = useSettings();
+  const { currentLang } = useLocales();
   const isLight = themeMode === 'light';
+
+  // An RTL language always wins over the manual direction toggle
+  const direction = RTL_LANGS.includes(currentLang.value) ? 'rtl' : themeDirection;
 
   const themeOptions = useMemo(
     () => ({
@@ -29,11 +35,11 @@ export default function ThemeConfig({ children }) {
       shape,
       typography,
       breakpoints,
-      direction: themeDirection,
+      direction,
       shadows: isLight ? shadows.light : shadows.dark,
       customShadows: isLight ? customShadows.light : customShadows.dark
     }),
-    [isLight, themeDirection]
+    [isLight, direction]
   );
 
   const theme = createTheme(themeOptions);

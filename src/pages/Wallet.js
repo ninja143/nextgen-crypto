@@ -4,6 +4,7 @@ import axios from 'axios';
 import { Icon } from '@iconify/react';
 import _ from 'lodash';
 import ReactECharts from 'echarts-for-react';
+import { useTranslation } from 'react-i18next';
 // material
 import { useTheme } from '@mui/material/styles';
 import {
@@ -231,14 +232,15 @@ CryptoRow.propTypes = {
 
 export default function PageOne() {
   const { themeStretch } = useSettings();
+  const { t } = useTranslation();
 
   return (
-    <Page title="Wallet | CryptoEver">
+    <Page title={`${t('wallet.title')} | ${t('appName')}`}>
       <Container maxWidth={themeStretch ? false : 'lg'}>
-        <Typography variant="h3">Wallet</Typography>
+        <Typography variant="h3">{t('wallet.title')}</Typography>
         <InternalWallet />
         <Card sx={{ pb: 3, mt: 3 }}>
-          <CardHeader title="Market" subheader="Live prices and 24h / 7d trends" />
+          <CardHeader title={t('wallet.market')} subheader={t('wallet.subtitle')} />
           <Scrollbar>
             <TableContainer sx={{ minWidth: 960 }}>
               <Table sx={{ '& .MuiTableCell-head': { py: 1.5 } }}>

@@ -12,6 +12,7 @@ import SettingMode from './SettingMode';
 import SettingStretch from './SettingStretch';
 import SettingDirection from './SettingDirection';
 import SettingFullscreen from './SettingFullscreen';
+import SettingLanguage from './SettingLanguage';
 
 // ----------------------------------------------------------------------
 
@@ -115,6 +116,11 @@ export default function Settings() {
                 <Typography variant="subtitle2">Color</Typography>
                 <SettingColor />
               </Stack> */}
+
+              <Stack spacing={1.5}>
+                <Typography variant="subtitle2">Language</Typography>
+                <SettingLanguage />
+              </Stack>
 
               <Stack spacing={1.5}>
                 <Typography variant="subtitle2">Stretch</Typography>
