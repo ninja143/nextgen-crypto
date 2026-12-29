@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ledger Foundation | NextGen Crypto</title>
+  <style>
+    :root{color-scheme:light;--ink:#172033;--muted:#64748b;--line:#e2e8f0;--surface:#f8fafc;--accent:#2457d6;--green:#087e63;--amber:#a65b08}
+    *{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:var(--ink);font:15px/1.65 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+    main{max-width:1040px;margin:40px auto;padding:0 22px}.hero{padding:34px;border-radius:18px;background:linear-gradient(135deg,#101b35,#263f72);color:#fff}
+    .eyebrow{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:#b9cbff;font-weight:700}.hero h1{font-size:32px;line-height:1.2;margin:10px 0}.hero p{max-width:760px;color:#dce6ff;margin:0}
+    section,.callout{background:#fff;border:1px solid var(--line);border-radius:14px;padding:24px;margin-top:18px}
+    h2{font-size:20px;margin:0 0 12px}h3{font-size:15px;margin:18px 0 6px}.muted{color:var(--muted)}.pill{display:inline-block;padding:3px 9px;border-radius:99px;font-size:12px;font-weight:700;background:#e8f0ff;color:#214db5}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.tile{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:15px}
+    table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:11px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+    code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#eef2f7;padding:2px 5px;border-radius:4px;font-size:.92em}
+    .callout{border-left:4px solid var(--amber);background:#fffaf2}.safe{border-left:4px solid var(--green);background:#f2fbf8}
+    ul{padding-left:21px;margin-bottom:0}.footer{color:var(--muted);font-size:12px;margin:22px 4px}
+  </style>
+</head>
+<body><main>
+  <header class="hero">
+    <div class="eyebrow">Platform foundation · Phase 0</div>
+    <h1>Double-entry ledger foundation</h1>
+    <p>An additive database foundation for auditable asset accounting, request idempotency and append-only audit events. Existing wallet balances remain unchanged until a separately tested posting workflow is approved.</p>
+  </header>
+  <section>
+    <span class="pill">Migration 014</span>
+    <h2>What was introduced</h2>
+    <div class="grid">
+      <div class="tile"><h3>Ledger accounts</h3><p class="muted">Asset-specific accounts for user liabilities, platform assets, fees, clearing and suspense.</p></div>
+      <div class="tile"><h3>Ledger transactions</h3><p class="muted">A transaction envelope with reference, type, lifecycle state, creator and idempotency reference.</p></div>
+      <div class="tile"><h3>Ledger entries</h3><p class="muted">Positive debit or credit entries, tied to an account and asset. Entries cannot be updated or deleted.</p></div>
+      <div class="tile"><h3>Idempotency keys</h3><p class="muted">Scoped request keys and request hashes to support safe retries without duplicate processing.</p></div>
+      <div class="tile"><h3>Audit events</h3><p class="muted">Actor, event, resource, request and timestamp fields for traceable operational history.</p></div>
+    </div>
+  </section>
+  <section>
+    <h2>Accounting invariants for the posting service</h2>
+    <ul>
+      <li>Every posted transaction must balance debits and credits for each asset independently.</li>
+      <li>Amounts must be positive decimal values; floating-point arithmetic must not be used for money.</li>
+      <li>Posted entries are immutable. Corrections use compensating transactions, never edits.</li>
+      <li>Posting, idempotency completion and the business-state transition must commit atomically.</li>
+      <li>Reusing an idempotency key with a different request hash must be rejected.</li>
+      <li>Wallet JSON balances are not yet derived from this ledger and remain the existing application balance store.</li>
+    </ul>
+  </section>
+  <section>
+    <h2>Tables and responsibilities</h2>
+    <table><thead><tr><th>Table</th><th>Purpose</th><th>Key controls</th></tr></thead><tbody>
+      <tr><td><code>ledger_accounts</code></td><td>Chart of accounts per asset</td><td>Unique account code + asset; user liability accounts require a user</td></tr>
+      <tr><td><code>ledger_transactions</code></td><td>Transaction header and lifecycle</td><td>Unique reference; optional unique idempotency key</td></tr>
+      <tr><td><code>ledger_entries</code></td><td>Debit and credit lines</td><td>Positive amount; restricted foreign keys; update/delete trigger</td></tr>
+      <tr><td><code>idempotency_keys</code></td><td>API retry coordination</td><td>Unique scope + key; request hash and response snapshot</td></tr>
+      <tr><td><code>audit_events</code></td><td>Operational audit trail</td><td>Actor/resource indexes and append-oriented event model</td></tr>
+    </tbody></table>
+  </section>
+  <aside class="callout">
+    <h2>Not yet enabled for funds movement</h2>
+    <p>This migration does not create opening balances, post ledger entries, reconcile legacy wallet balances, or change deposit, withdrawal, transfer or staking endpoints. No customer funds are moved by applying this schema. Those integrations require transaction-level tests, reconciliation, concurrency tests and an explicit rollout decision.</p>
+  </aside>
+  <aside class="callout safe">
+    <h2>Verification still required</h2>
+    <ul>
+      <li>Apply migration 014 against a disposable PostgreSQL database and verify idempotent re-run behaviour.</li>
+      <li>Verify append-only trigger behaviour for both UPDATE and DELETE.</li>
+      <li>Test balanced and unbalanced posting attempts in the forthcoming ledger service.</li>
+      <li>Test duplicate and conflicting idempotency keys under concurrent requests.</li>
+      <li>Review migration ordering against every supported deployment path.</li>
+    </ul>
+  </aside>
+  <div class="footer">Engineering implementation note · NextGen Crypto · Phase 0</div>
+</main></body></html>
