@@ -14,6 +14,9 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import pool, { query } from './database/connections/database.js';
+import { createApiKeyAuth, requireApiKeyPermission } from './middleware/apiKeyAuth.js';
+import { createKycProvider } from './services/compliance/kycProvider.js';
+import { runInternalTransactionMonitoring } from './services/compliance/transactionMonitoring.js';
 import { initializeDatabase } from './database/migrations/001_init.js';
 import { up as initializeMultiSigCustody } from './database/migrations/002_multi_sig_custody.js';
 import { up as initializeKycCompliance } from './database/migrations/003_kyc_compliance.js';
@@ -27,6 +30,7 @@ import { up as initializeInsuranceFund } from './database/migrations/010_insuran
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
+import { up as initializePhase4Compliance } from './database/migrations/106_compliance_and_api_keys.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -64,6 +68,8 @@ redis.on('error', (err) => {
 
 // ── PostgreSQL init ────────────────────────────────────────────────
 const app = express();
+const apiKeyAuth = createApiKeyAuth(pool);
+const kycProvider = createKycProvider();
 
 // CORS — allow the CRA dev origin (and any FRONTEND_URL) to call the API
 app.use(
@@ -6009,6 +6015,7 @@ async function start() {
     await initializeInstitutional();
     await initializeAlgo();
     await initializeMobile();
+    await initializePhase4Compliance();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
