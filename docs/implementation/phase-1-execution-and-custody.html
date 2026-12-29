@@ -92,5 +92,18 @@ ul{padding-left:21px;margin-bottom:0}.footer{font-size:12px;color:var(--muted);m
 <li>Feature documentation and UI surfaces explain state, errors and audit history.</li>
 </ul>
 </aside>
+<section>
+<h2>Implemented multisig approval boundary</h2>
+<p>The existing multisig workflow has been hardened so reaching the threshold changes a proposal to <code>READY</code>; it no longer debits the owner's application wallet or reports a blockchain transfer as executed.</p>
+<ul>
+<li>Proposal amount, destination and description are validated and captured in an immutable payload snapshot.</li>
+<li>A SHA-256 payload hash is stored with the proposal and included in audit events.</li>
+<li>Only vault signers can record approvals; duplicate approvals are rejected under a row lock.</li>
+<li>Threshold completion moves the proposal to <code>READY</code> and records the timestamp. Rejection is serialized against approvals.</li>
+<li>Vault details are visible only to the owner or an authorized signer.</li>
+<li>Migration <code>102_multisig_execution_boundary.js</code> adds the ready state and execution metadata fields.</li>
+</ul>
+<p>Current approvals are authenticated application approvals, not cryptographic Safe signatures. The Safe execution adapter, signer key integration and on-chain transaction broadcast are intentionally not configured. No funds move when a proposal becomes READY.</p>
+</section>
 <div class="footer">Engineering implementation note · NextGen Crypto · Phase 1</div>
 </main></body></html>
