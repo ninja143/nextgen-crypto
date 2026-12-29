@@ -26,9 +26,10 @@ export const createSubscriptionPolicy = ({ maxSubscriptions = 10, minIntervalMs 
   if (!socket.data.marketSubscriptions) socket.data.marketSubscriptions = new Set();
 
   const subscriptions = socket.data.marketSubscriptions;
-  const previousAt = socket.data.lastMarketSubscriptionAt || 0;
+  if (subscriptions.has(pair)) return { allowed: true };
 
-  if (now - previousAt < minIntervalMs) {
+  const previousAt = socket.data.lastMarketSubscriptionAt;
+  if (previousAt !== undefined && now - previousAt < minIntervalMs) {
     return { allowed: false, reason: 'RATE_LIMITED' };
   }
   if (!subscriptions.has(pair) && subscriptions.size >= maxSubscriptions) {
