@@ -46,7 +46,9 @@ export default function InstitutionalApiKeys() {
     }
   }, []);
 
-  useEffect(() => { fetchKeys(); }, [fetchKeys]);
+  useEffect(() => {
+    fetchKeys();
+  }, [fetchKeys]);
 
   const createKey = async (event) => {
     event.preventDefault();
@@ -57,7 +59,10 @@ export default function InstitutionalApiKeys() {
     try {
       const res = await axios.post('/api/v1/api-keys', {
         name: form.name,
-        ip_whitelist: form.ipWhitelist.split(/[\n,]/).map((item) => item.trim()).filter(Boolean),
+        ip_whitelist: form.ipWhitelist
+          .split(/[\n,]/)
+          .map((item) => item.trim())
+          .filter(Boolean),
         permissions: form.permissions,
         rate_limit_per_minute: Number(form.rateLimit),
         expires_at: form.expiresAt || undefined
@@ -104,16 +109,31 @@ export default function InstitutionalApiKeys() {
   };
 
   return (
-    <Page title="Institutional API Keys" subtitle="Manage scoped API credentials with one-time secrets, IP restrictions and rate limits">
+    <Page
+      title="Institutional API Keys"
+      subtitle="Manage scoped API credentials with one-time secrets, IP restrictions and rate limits"
+    >
       <Container maxWidth="lg">
-        {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
-        {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
+        {error && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {error}
+          </Alert>
+        )}
+        {success && (
+          <Alert severity="success" sx={{ mb: 2 }}>
+            {success}
+          </Alert>
+        )}
         {oneTimeSecret && (
           <Alert severity="warning" sx={{ mb: 3 }}>
-            <Typography variant="subtitle2" sx={{ mb: 1 }}>Copy your API secret now. It will not be shown again.</Typography>
+            <Typography variant="subtitle2" sx={{ mb: 1 }}>
+              Copy your API secret now. It will not be shown again.
+            </Typography>
             <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
               <TextField size="small" fullWidth value={oneTimeSecret} InputProps={{ readOnly: true }} />
-              <Button variant="outlined" onClick={() => navigator.clipboard.writeText(oneTimeSecret)}>Copy secret</Button>
+              <Button variant="outlined" onClick={() => navigator.clipboard.writeText(oneTimeSecret)}>
+                Copy secret
+              </Button>
             </Box>
           </Alert>
         )}
@@ -121,9 +141,26 @@ export default function InstitutionalApiKeys() {
         <Card sx={{ mb: 3 }}>
           <CardHeader title="Create API Key" subheader="Use the least permissions needed for each integration" />
           <CardContent>
-            <Box component="form" onSubmit={createKey} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(2, 1fr)' }, gap: 1.5 }}>
-              <TextField size="small" label="Key Name" value={form.name} onChange={(e) => setForm((v) => ({ ...v, name: e.target.value }))} required />
-              <TextField size="small" label="Rate Limit / minute" type="number" value={form.rateLimit} onChange={(e) => setForm((v) => ({ ...v, rateLimit: e.target.value }))} inputProps={{ min: 1, max: 10000 }} />
+            <Box
+              component="form"
+              onSubmit={createKey}
+              sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(2, 1fr)' }, gap: 1.5 }}
+            >
+              <TextField
+                size="small"
+                label="Key Name"
+                value={form.name}
+                onChange={(e) => setForm((v) => ({ ...v, name: e.target.value }))}
+                required
+              />
+              <TextField
+                size="small"
+                label="Rate Limit / minute"
+                type="number"
+                value={form.rateLimit}
+                onChange={(e) => setForm((v) => ({ ...v, rateLimit: e.target.value }))}
+                inputProps={{ min: 1, max: 10000 }}
+              />
               <TextField
                 size="small"
                 select
@@ -133,7 +170,11 @@ export default function InstitutionalApiKeys() {
                 onChange={(e) => setForm((v) => ({ ...v, permissions: e.target.value }))}
                 sx={{ gridColumn: '1 / -1' }}
               >
-                {SCOPES.map((scope) => <MenuItem key={scope} value={scope}>{scope}</MenuItem>)}
+                {SCOPES.map((scope) => (
+                  <MenuItem key={scope} value={scope}>
+                    {scope}
+                  </MenuItem>
+                ))}
               </TextField>
               <TextField
                 size="small"
@@ -152,7 +193,9 @@ export default function InstitutionalApiKeys() {
                 value={form.expiresAt}
                 onChange={(e) => setForm((v) => ({ ...v, expiresAt: e.target.value }))}
               />
-              <Button type="submit" variant="contained" disabled={loading} sx={{ justifySelf: 'start' }}>Create key</Button>
+              <Button type="submit" variant="contained" disabled={loading} sx={{ justifySelf: 'start' }}>
+                Create key
+              </Button>
             </Box>
           </CardContent>
         </Card>
@@ -163,31 +206,68 @@ export default function InstitutionalApiKeys() {
             <TableContainer>
               <Table size="small">
                 <TableHead>
-                  <TableRow><TableCell>Name</TableCell><TableCell>Key ID</TableCell><TableCell>Scopes</TableCell><TableCell>Rate</TableCell><TableCell>Last Used</TableCell><TableCell>Status</TableCell><TableCell>Actions</TableCell></TableRow>
+                  <TableRow>
+                    <TableCell>Name</TableCell>
+                    <TableCell>Key ID</TableCell>
+                    <TableCell>Scopes</TableCell>
+                    <TableCell>Rate</TableCell>
+                    <TableCell>Last Used</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell>Actions</TableCell>
+                  </TableRow>
                 </TableHead>
                 <TableBody>
                   {keys.map((item) => (
                     <TableRow key={item.id}>
                       <TableCell>{item.name}</TableCell>
                       <TableCell>
-                        <Typography variant="body2" fontFamily="monospace">{item.key_id}</Typography>
-                        <Typography variant="caption" color="text.secondary">{item.secret_prefix || 'Legacy secret'}</Typography>
+                        <Typography variant="body2" fontFamily="monospace">
+                          {item.key_id}
+                        </Typography>
+                        <Typography variant="caption" color="text.secondary">
+                          {item.secret_prefix || 'Legacy secret'}
+                        </Typography>
                       </TableCell>
                       <TableCell>{(item.permissions || []).join(', ')}</TableCell>
                       <TableCell>{item.rate_limit_per_minute}/min</TableCell>
                       <TableCell>{item.last_used ? new Date(item.last_used).toLocaleString() : 'Never'}</TableCell>
                       <TableCell>
-                        {item.requires_rotation ? <Chip size="small" color="warning" label="Rotate legacy key" /> : <Chip size="small" color={item.is_active ? 'success' : 'default'} label={item.is_active ? 'Active' : 'Revoked'} />}
+                        {item.requires_rotation ? (
+                          <Chip size="small" color="warning" label="Rotate legacy key" />
+                        ) : (
+                          <Chip
+                            size="small"
+                            color={item.is_active ? 'success' : 'default'}
+                            label={item.is_active ? 'Active' : 'Revoked'}
+                          />
+                        )}
                       </TableCell>
                       <TableCell>
                         <Box sx={{ display: 'flex', gap: 0.5 }}>
-                          <Button size="small" onClick={() => rotateKey(item.id)} disabled={loading || (!item.is_active && !item.requires_rotation)}>Rotate</Button>
-                          <Button size="small" color="error" onClick={() => revokeKey(item.id)} disabled={loading || !item.is_active}>Revoke</Button>
+                          <Button
+                            size="small"
+                            onClick={() => rotateKey(item.id)}
+                            disabled={loading || (!item.is_active && !item.requires_rotation)}
+                          >
+                            Rotate
+                          </Button>
+                          <Button
+                            size="small"
+                            color="error"
+                            onClick={() => revokeKey(item.id)}
+                            disabled={loading || !item.is_active}
+                          >
+                            Revoke
+                          </Button>
                         </Box>
                       </TableCell>
                     </TableRow>
                   ))}
-                  {!keys.length && <TableRow><TableCell colSpan={7}>No API keys created.</TableCell></TableRow>}
+                  {!keys.length && (
+                    <TableRow>
+                      <TableCell colSpan={7}>No API keys created.</TableCell>
+                    </TableRow>
+                  )}
                 </TableBody>
               </Table>
             </TableContainer>

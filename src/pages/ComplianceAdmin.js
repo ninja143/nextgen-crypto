@@ -71,7 +71,9 @@ export default function ComplianceAdmin() {
     }
   }, []);
 
-  useEffect(() => { fetchAll(); }, [fetchAll]);
+  useEffect(() => {
+    fetchAll();
+  }, [fetchAll]);
 
   const reviewSubmission = async (id, decision) => {
     setLoading(true);
@@ -163,12 +165,24 @@ export default function ComplianceAdmin() {
   };
 
   return (
-    <Page title="Compliance Administration" subtitle="Manual KYC review, configurable tier policies, internal AML case handling and Travel Rule records">
+    <Page
+      title="Compliance Administration"
+      subtitle="Manual KYC review, configurable tier policies, internal AML case handling and Travel Rule records"
+    >
       <Container maxWidth="xl">
-        {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
-        {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
+        {error && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {error}
+          </Alert>
+        )}
+        {success && (
+          <Alert severity="success" sx={{ mb: 2 }}>
+            {success}
+          </Alert>
+        )}
         <Alert severity="warning" sx={{ mb: 3 }}>
-          The mock KYC provider does not verify identity or screen sanctions lists. Internal AML rules create review cases only; they do not freeze accounts. Travel Rule records are prepared locally and are never transmitted.
+          The mock KYC provider does not verify identity or screen sanctions lists. Internal AML rules create review
+          cases only; they do not freeze accounts. Travel Rule records are prepared locally and are never transmitted.
         </Alert>
 
         <Card sx={{ mb: 3 }}>
@@ -176,29 +190,72 @@ export default function ComplianceAdmin() {
           <CardContent>
             <TableContainer>
               <Table size="small">
-                <TableHead><TableRow><TableCell>Applicant</TableCell><TableCell>Requested Tier</TableCell><TableCell>Documents</TableCell><TableCell>Status</TableCell><TableCell>Submitted</TableCell><TableCell>Review</TableCell></TableRow></TableHead>
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Applicant</TableCell>
+                    <TableCell>Requested Tier</TableCell>
+                    <TableCell>Documents</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell>Submitted</TableCell>
+                    <TableCell>Review</TableCell>
+                  </TableRow>
+                </TableHead>
                 <TableBody>
                   {submissions.map((item) => (
                     <TableRow key={item.id}>
-                      <TableCell>{item.user_name}<br /><Typography variant="caption" color="text.secondary">{item.user_email}</Typography></TableCell>
+                      <TableCell>
+                        {item.user_name}
+                        <br />
+                        <Typography variant="caption" color="text.secondary">
+                          {item.user_email}
+                        </Typography>
+                      </TableCell>
                       <TableCell>{item.requested_tier}</TableCell>
                       <TableCell>{(item.document_types || []).join(', ')}</TableCell>
-                      <TableCell><Chip size="small" label={item.status} color={kycStatusColor(item.status)} /></TableCell>
+                      <TableCell>
+                        <Chip size="small" label={item.status} color={kycStatusColor(item.status)} />
+                      </TableCell>
                       <TableCell>{new Date(item.submitted_at).toLocaleString()}</TableCell>
                       <TableCell>
                         {['PENDING_REVIEW', 'NEEDS_REVIEW'].includes(item.status) && (
                           <Box sx={{ display: 'flex', gap: 0.5, alignItems: 'center' }}>
-                            <TextField size="small" select value={tierBySubmission[item.id] || item.requested_tier || 'basic'} onChange={(e) => setTierBySubmission((v) => ({ ...v, [item.id]: e.target.value }))}>
-                              {tiers.map((tier) => <MenuItem key={tier} value={tier}>{tier}</MenuItem>)}
+                            <TextField
+                              size="small"
+                              select
+                              value={tierBySubmission[item.id] || item.requested_tier || 'basic'}
+                              onChange={(e) => setTierBySubmission((v) => ({ ...v, [item.id]: e.target.value }))}
+                            >
+                              {tiers.map((tier) => (
+                                <MenuItem key={tier} value={tier}>
+                                  {tier}
+                                </MenuItem>
+                              ))}
                             </TextField>
-                            <Button size="small" onClick={() => reviewSubmission(item.id, 'VERIFIED')} disabled={loading}>Approve</Button>
-                            <Button size="small" color="error" onClick={() => reviewSubmission(item.id, 'REJECTED')} disabled={loading}>Reject</Button>
+                            <Button
+                              size="small"
+                              onClick={() => reviewSubmission(item.id, 'VERIFIED')}
+                              disabled={loading}
+                            >
+                              Approve
+                            </Button>
+                            <Button
+                              size="small"
+                              color="error"
+                              onClick={() => reviewSubmission(item.id, 'REJECTED')}
+                              disabled={loading}
+                            >
+                              Reject
+                            </Button>
                           </Box>
                         )}
                       </TableCell>
                     </TableRow>
                   ))}
-                  {!submissions.length && <TableRow><TableCell colSpan={6}>No KYC submissions in the queue.</TableCell></TableRow>}
+                  {!submissions.length && (
+                    <TableRow>
+                      <TableCell colSpan={6}>No KYC submissions in the queue.</TableCell>
+                    </TableRow>
+                  )}
                 </TableBody>
               </Table>
             </TableContainer>
@@ -206,25 +263,89 @@ export default function ComplianceAdmin() {
         </Card>
 
         <Card sx={{ mb: 3 }}>
-          <CardHeader title="Compliance Tier Policies" subheader="All tiers start disabled; configure asset-specific limits before enabling a tier" />
+          <CardHeader
+            title="Compliance Tier Policies"
+            subheader="All tiers start disabled; configure asset-specific limits before enabling a tier"
+          />
           <CardContent>
-            <Box component="form" onSubmit={savePolicy} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 1.5 }}>
-              <TextField size="small" select label="Tier" value={policyForm.tier} onChange={(e) => selectPolicy(e.target.value)}>
-                {tiers.map((tier) => <MenuItem key={tier} value={tier}>{tier}</MenuItem>)}
+            <Box
+              component="form"
+              onSubmit={savePolicy}
+              sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 1.5 }}
+            >
+              <TextField
+                size="small"
+                select
+                label="Tier"
+                value={policyForm.tier}
+                onChange={(e) => selectPolicy(e.target.value)}
+              >
+                {tiers.map((tier) => (
+                  <MenuItem key={tier} value={tier}>
+                    {tier}
+                  </MenuItem>
+                ))}
               </TextField>
-              <TextField size="small" label="Maximum Leverage" type="number" value={policyForm.maxLeverage} onChange={(e) => setPolicyForm((v) => ({ ...v, maxLeverage: e.target.value }))} />
-              <TextField size="small" label="Daily Withdrawal Limits (JSON by asset)" value={policyForm.dailyWithdrawalLimits} onChange={(e) => setPolicyForm((v) => ({ ...v, dailyWithdrawalLimits: e.target.value }))} multiline minRows={4} />
-              <TextField size="small" label="Maximum Asset Values (JSON by asset)" value={policyForm.maxAssetValues} onChange={(e) => setPolicyForm((v) => ({ ...v, maxAssetValues: e.target.value }))} multiline minRows={4} />
-              <TextField size="small" select label="Policy Enabled" value={policyForm.isEnabled ? 'true' : 'false'} onChange={(e) => setPolicyForm((v) => ({ ...v, isEnabled: e.target.value === 'true' }))}>
-                <MenuItem value="false">Disabled</MenuItem><MenuItem value="true">Enabled</MenuItem>
+              <TextField
+                size="small"
+                label="Maximum Leverage"
+                type="number"
+                value={policyForm.maxLeverage}
+                onChange={(e) => setPolicyForm((v) => ({ ...v, maxLeverage: e.target.value }))}
+              />
+              <TextField
+                size="small"
+                label="Daily Withdrawal Limits (JSON by asset)"
+                value={policyForm.dailyWithdrawalLimits}
+                onChange={(e) => setPolicyForm((v) => ({ ...v, dailyWithdrawalLimits: e.target.value }))}
+                multiline
+                minRows={4}
+              />
+              <TextField
+                size="small"
+                label="Maximum Asset Values (JSON by asset)"
+                value={policyForm.maxAssetValues}
+                onChange={(e) => setPolicyForm((v) => ({ ...v, maxAssetValues: e.target.value }))}
+                multiline
+                minRows={4}
+              />
+              <TextField
+                size="small"
+                select
+                label="Policy Enabled"
+                value={policyForm.isEnabled ? 'true' : 'false'}
+                onChange={(e) => setPolicyForm((v) => ({ ...v, isEnabled: e.target.value === 'true' }))}
+              >
+                <MenuItem value="false">Disabled</MenuItem>
+                <MenuItem value="true">Enabled</MenuItem>
               </TextField>
-              <Button type="submit" variant="contained" disabled={loading}>Save tier policy</Button>
+              <Button type="submit" variant="contained" disabled={loading}>
+                Save tier policy
+              </Button>
             </Box>
-            <Typography variant="caption" color="text.secondary">Example JSON: <code>{'{ "USDT": 10000, "BTC": 0.25 }'}</code></Typography>
+            <Typography variant="caption" color="text.secondary">
+              Example JSON: <code>{'{ "USDT": 10000, "BTC": 0.25 }'}</code>
+            </Typography>
             <TableContainer sx={{ mt: 2 }}>
               <Table size="small">
-                <TableHead><TableRow><TableCell>Tier</TableCell><TableCell>Enabled</TableCell><TableCell>Max Leverage</TableCell><TableCell>Policy Version</TableCell></TableRow></TableHead>
-                <TableBody>{policies.map((policy) => <TableRow key={policy.tier}><TableCell>{policy.tier}</TableCell><TableCell>{String(policy.is_enabled)}</TableCell><TableCell>{policy.max_leverage}</TableCell><TableCell>{policy.policy_version}</TableCell></TableRow>)}</TableBody>
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Tier</TableCell>
+                    <TableCell>Enabled</TableCell>
+                    <TableCell>Max Leverage</TableCell>
+                    <TableCell>Policy Version</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {policies.map((policy) => (
+                    <TableRow key={policy.tier}>
+                      <TableCell>{policy.tier}</TableCell>
+                      <TableCell>{String(policy.is_enabled)}</TableCell>
+                      <TableCell>{policy.max_leverage}</TableCell>
+                      <TableCell>{policy.policy_version}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
               </Table>
             </TableContainer>
           </CardContent>
@@ -235,27 +356,68 @@ export default function ComplianceAdmin() {
           <CardContent>
             <TableContainer>
               <Table size="small">
-                <TableHead><TableRow><TableCell>User</TableCell><TableCell>Risk</TableCell><TableCell>Reasons</TableCell><TableCell>Status</TableCell><TableCell>Created</TableCell><TableCell>Actions</TableCell></TableRow></TableHead>
+                <TableHead>
+                  <TableRow>
+                    <TableCell>User</TableCell>
+                    <TableCell>Risk</TableCell>
+                    <TableCell>Reasons</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell>Created</TableCell>
+                    <TableCell>Actions</TableCell>
+                  </TableRow>
+                </TableHead>
                 <TableBody>
                   {cases.map((item) => (
                     <TableRow key={item.id}>
-                      <TableCell>{item.user_name}<br /><Typography variant="caption" color="text.secondary">{item.user_email}</Typography></TableCell>
-                      <TableCell><Chip size="small" label={item.risk_level} color={item.risk_level === 'HIGH' ? 'error' : 'warning'} /></TableCell>
+                      <TableCell>
+                        {item.user_name}
+                        <br />
+                        <Typography variant="caption" color="text.secondary">
+                          {item.user_email}
+                        </Typography>
+                      </TableCell>
+                      <TableCell>
+                        <Chip
+                          size="small"
+                          label={item.risk_level}
+                          color={item.risk_level === 'HIGH' ? 'error' : 'warning'}
+                        />
+                      </TableCell>
                       <TableCell>{(item.reason_codes || []).join(', ')}</TableCell>
                       <TableCell>{item.status}</TableCell>
                       <TableCell>{new Date(item.created_at).toLocaleString()}</TableCell>
                       <TableCell>
                         {item.status !== 'CLOSED' && (
                           <Box sx={{ display: 'flex', gap: 0.5 }}>
-                            <Button size="small" onClick={() => updateCase(item.id, 'UNDER_REVIEW')} disabled={loading}>Review</Button>
-                            <Button size="small" color="success" onClick={() => updateCase(item.id, 'CLOSED')} disabled={loading}>Close</Button>
-                            <Button size="small" color="error" onClick={() => updateCase(item.id, 'ESCALATED')} disabled={loading}>Escalate</Button>
+                            <Button size="small" onClick={() => updateCase(item.id, 'UNDER_REVIEW')} disabled={loading}>
+                              Review
+                            </Button>
+                            <Button
+                              size="small"
+                              color="success"
+                              onClick={() => updateCase(item.id, 'CLOSED')}
+                              disabled={loading}
+                            >
+                              Close
+                            </Button>
+                            <Button
+                              size="small"
+                              color="error"
+                              onClick={() => updateCase(item.id, 'ESCALATED')}
+                              disabled={loading}
+                            >
+                              Escalate
+                            </Button>
                           </Box>
                         )}
                       </TableCell>
                     </TableRow>
                   ))}
-                  {!cases.length && <TableRow><TableCell colSpan={6}>No AML cases.</TableCell></TableRow>}
+                  {!cases.length && (
+                    <TableRow>
+                      <TableCell colSpan={6}>No AML cases.</TableCell>
+                    </TableRow>
+                  )}
                 </TableBody>
               </Table>
             </TableContainer>
@@ -263,21 +425,83 @@ export default function ComplianceAdmin() {
         </Card>
 
         <Card sx={{ mb: 3 }}>
-          <CardHeader title="Prepare Travel Rule Record" subheader="Stores the required information locally; does not send it to a provider" />
+          <CardHeader
+            title="Prepare Travel Rule Record"
+            subheader="Stores the required information locally; does not send it to a provider"
+          />
           <CardContent>
-            <Box component="form" onSubmit={prepareTravelRule} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(2, 1fr)' }, gap: 1.5 }}>
-              <TextField size="small" label="Transaction ID" value={travelForm.transactionId} onChange={(e) => setTravelForm((v) => ({ ...v, transactionId: e.target.value }))} required />
-              <TextField size="small" label="Jurisdiction" value={travelForm.jurisdiction} onChange={(e) => setTravelForm((v) => ({ ...v, jurisdiction: e.target.value }))} />
-              <TextField size="small" label="Originator Name" value={travelForm.originatorName} onChange={(e) => setTravelForm((v) => ({ ...v, originatorName: e.target.value }))} required />
-              <TextField size="small" label="Originator Address" value={travelForm.originatorAddress} onChange={(e) => setTravelForm((v) => ({ ...v, originatorAddress: e.target.value }))} required />
-              <TextField size="small" label="Beneficiary Name" value={travelForm.beneficiaryName} onChange={(e) => setTravelForm((v) => ({ ...v, beneficiaryName: e.target.value }))} required />
-              <TextField size="small" label="Beneficiary Address" value={travelForm.beneficiaryAddress} onChange={(e) => setTravelForm((v) => ({ ...v, beneficiaryAddress: e.target.value }))} required />
-              <Button type="submit" variant="contained" disabled={loading} sx={{ justifySelf: 'start' }}>Prepare record</Button>
+            <Box
+              component="form"
+              onSubmit={prepareTravelRule}
+              sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(2, 1fr)' }, gap: 1.5 }}
+            >
+              <TextField
+                size="small"
+                label="Transaction ID"
+                value={travelForm.transactionId}
+                onChange={(e) => setTravelForm((v) => ({ ...v, transactionId: e.target.value }))}
+                required
+              />
+              <TextField
+                size="small"
+                label="Jurisdiction"
+                value={travelForm.jurisdiction}
+                onChange={(e) => setTravelForm((v) => ({ ...v, jurisdiction: e.target.value }))}
+              />
+              <TextField
+                size="small"
+                label="Originator Name"
+                value={travelForm.originatorName}
+                onChange={(e) => setTravelForm((v) => ({ ...v, originatorName: e.target.value }))}
+                required
+              />
+              <TextField
+                size="small"
+                label="Originator Address"
+                value={travelForm.originatorAddress}
+                onChange={(e) => setTravelForm((v) => ({ ...v, originatorAddress: e.target.value }))}
+                required
+              />
+              <TextField
+                size="small"
+                label="Beneficiary Name"
+                value={travelForm.beneficiaryName}
+                onChange={(e) => setTravelForm((v) => ({ ...v, beneficiaryName: e.target.value }))}
+                required
+              />
+              <TextField
+                size="small"
+                label="Beneficiary Address"
+                value={travelForm.beneficiaryAddress}
+                onChange={(e) => setTravelForm((v) => ({ ...v, beneficiaryAddress: e.target.value }))}
+                required
+              />
+              <Button type="submit" variant="contained" disabled={loading} sx={{ justifySelf: 'start' }}>
+                Prepare record
+              </Button>
             </Box>
             <TableContainer sx={{ mt: 2 }}>
               <Table size="small">
-                <TableHead><TableRow><TableCell>Transaction</TableCell><TableCell>Jurisdiction</TableCell><TableCell>Status</TableCell><TableCell>Created</TableCell></TableRow></TableHead>
-                <TableBody>{travelMessages.map((item) => <TableRow key={item.id}><TableCell>#{item.transaction_id}</TableCell><TableCell>{item.jurisdiction || '—'}</TableCell><TableCell><Chip size="small" label={item.status} color="warning" /></TableCell><TableCell>{new Date(item.created_at).toLocaleString()}</TableCell></TableRow>)}</TableBody>
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Transaction</TableCell>
+                    <TableCell>Jurisdiction</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell>Created</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {travelMessages.map((item) => (
+                    <TableRow key={item.id}>
+                      <TableCell>#{item.transaction_id}</TableCell>
+                      <TableCell>{item.jurisdiction || '—'}</TableCell>
+                      <TableCell>
+                        <Chip size="small" label={item.status} color="warning" />
+                      </TableCell>
+                      <TableCell>{new Date(item.created_at).toLocaleString()}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
               </Table>
             </TableContainer>
           </CardContent>
