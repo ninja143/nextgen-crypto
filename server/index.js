@@ -15,6 +15,7 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import pool, { query } from './database/connections/database.js';
+import { SmartOrderRouter } from './services/execution/smartOrderRouter.js';
 import { initializeDatabase } from './database/migrations/001_init.js';
 import { up as initializeMultiSigCustody } from './database/migrations/002_multi_sig_custody.js';
 import { up as initializeKycCompliance } from './database/migrations/003_kyc_compliance.js';
@@ -28,6 +29,7 @@ import { up as initializeInsuranceFund } from './database/migrations/010_insuran
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
+import { up as initializeSmartOrderRouter } from './database/migrations/101_smart_order_router.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -4124,6 +4126,7 @@ app.get('/api/v1/derivatives/options', auth, async (req, res) => {
 
 // ── Liquidity Router (Roadmap #3) ─────────────────────────────────
 const liquidityRouter = new LiquidityRouter();
+const smartOrderRouter = new SmartOrderRouter();
 const LQ_SYMBOLS = ['BTC', 'ETH', 'BNB'];
 const LIQUIDITY_PROVIDERS = [
   { name: 'Binance Spot', type: 'cex', baseFeeRate: 0.001, liquidityDepth: 2500000, maxOrderSize: 5000000, speedScore: 0.95, riskScore: 0.12, makerRebate: 0 },
@@ -6024,6 +6027,7 @@ async function start() {
     await initializeInstitutional();
     await initializeAlgo();
     await initializeMobile();
+    await initializeSmartOrderRouter();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
