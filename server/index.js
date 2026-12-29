@@ -3185,10 +3185,18 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
         await client.query('ROLLBACK');
         return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
       }
-      const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
       await client.query(
-        `UPDATE wallets SET balances = $1, total_deposited = total_deposited + $2, updated_at = NOW() WHERE user_id = $3`,
-        [JSON.stringify({ ...balances, [deposit.coin]: Number((Number(balances[deposit.coin] || 0) + Number(deposit.amount)).toFixed(8)) }), Number(deposit.amount), deposit.user_id]
+        `UPDATE wallets
+         SET balances = jsonb_set(
+           COALESCE(balances, '{}'::jsonb),
+           ARRAY[$1],
+           to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) + $2::numeric),
+           TRUE
+         ),
+         total_deposited = total_deposited + $2::numeric,
+         updated_at = NOW()
+         WHERE user_id = $3`,
+        [deposit.coin, String(deposit.amount), deposit.user_id]
       );
     }
 
@@ -3233,9 +3241,15 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
   const client = await pool.connect();
   try {
     const withdrawalId = Number(req.params.id);
-    const { status: newStatus } = req.body;
+    const { status: newStatus, txid } = req.body;
+    if (!Number.isSafeInteger(withdrawalId) || withdrawalId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal id is required' } });
+    }
     if (!newStatus || !['COMPLETED', 'REJECTED'].includes(newStatus)) {
       return res.status(400).json({ status: 'error', message: { error: "status must be 'COMPLETED' or 'REJECTED'" } });
+    }
+    if (newStatus === 'COMPLETED' && (!txid || typeof txid !== 'string' || txid.trim().length > 255)) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid external transaction id is required to complete a withdrawal' } });
     }
 
     await client.query('BEGIN');
@@ -3253,28 +3267,66 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
       return res.status(400).json({ status: 'error', message: { error: 'Withdrawal already processed' } });
     }
 
-    await client.query(
-      `UPDATE transactions SET status = $1, updated_at = NOW() WHERE id = $2`,
-      [newStatus, withdrawalId]
-    );
+    const fundsReserved = withdrawal.metadata?.funds_reserved === true;
+    if (newStatus === 'COMPLETED' && !fundsReserved) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        status: 'error',
+        message: { error: 'This legacy withdrawal has no recorded funds reservation and cannot be completed automatically' },
+      });
+    }
 
-    if (newStatus === 'REJECTED') {
+    if (newStatus === 'REJECTED' && fundsReserved) {
       const { rows: [wallet] } = await client.query(
-        `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
+        `SELECT id FROM wallets WHERE user_id = $1 FOR UPDATE`,
         [withdrawal.user_id]
       );
-      if (wallet) {
-        const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-        await client.query(
-          `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-          [JSON.stringify({ ...balances, [withdrawal.coin]: Number((Number(balances[withdrawal.coin] || 0) + Number(withdrawal.amount)).toFixed(8)) }), withdrawal.user_id]
-        );
+      if (!wallet) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', message: { error: 'Wallet not found while releasing reserved funds' } });
       }
+      await client.query(
+        `UPDATE wallets
+         SET balances = jsonb_set(
+           COALESCE(balances, '{}'::jsonb),
+           ARRAY[$1],
+           to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) + $2::numeric),
+           TRUE
+         ),
+         updated_at = NOW()
+         WHERE user_id = $3`,
+        [withdrawal.coin, String(withdrawal.amount), withdrawal.user_id]
+      );
     }
 
     await client.query(
-      `INSERT INTO audit_logs (user_id, action, details, created_at) VALUES ($1, 'WITHDRAWAL_REVIEWED', $2, NOW())`,
-      [withdrawal.user_id, JSON.stringify({ withdrawal_id: withdrawalId, decision: newStatus, reviewed_by: req.user.id })]
+      `UPDATE transactions
+       SET status = $1,
+           txid = CASE WHEN $1 = 'COMPLETED' THEN $2 ELSE txid END,
+           updated_at = NOW()
+       WHERE id = $3`,
+      [newStatus, newStatus === 'COMPLETED' ? txid.trim() : null, withdrawalId]
+    );
+
+    if (newStatus === 'COMPLETED') {
+      await client.query(
+        `UPDATE wallets
+         SET total_withdrawn = total_withdrawn + $1::numeric, updated_at = NOW()
+         WHERE user_id = $2`,
+        [String(withdrawal.amount), withdrawal.user_id]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at)
+       VALUES ($1, 'WITHDRAWAL_REVIEWED', $2, NOW())`,
+      [withdrawal.user_id, JSON.stringify({
+        withdrawal_id: withdrawalId,
+        decision: newStatus,
+        reviewed_by: req.user.id,
+        funds_reserved: fundsReserved,
+        txid: newStatus === 'COMPLETED' ? txid.trim() : null
+      })]
     );
 
     await client.query('COMMIT');
