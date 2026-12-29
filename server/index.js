@@ -5053,7 +5053,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     }
 
     const { rows: [wallet] } = await client.query(
-      'SELECT *, COALESCE(balances->>$2, '0') AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE',
+      `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
       [userId, normalizedCoin]
     );
     if (!wallet) {
