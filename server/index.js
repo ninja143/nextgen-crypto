@@ -1007,7 +1007,7 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
 
     // Lock both wallets in ascending user-id order to avoid opposite-transfer deadlocks.
     const { rows: wallets } = await client.query(
-      `SELECT user_id, COALESCE(balances->>$1, '0') AS asset_balance FROM wallets
+      `SELECT user_id, COALESCE((balances->>$1)::numeric, 0)::text AS asset_balance FROM wallets
        WHERE user_id = ANY($2::int[])
        ORDER BY user_id
        FOR UPDATE`,
@@ -3274,7 +3274,7 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
 
     if (newStatus === 'COMPLETED') {
       const { rows: [wallet] } = await client.query(
-        `SELECT *, COALESCE(balances->>$2, '0') AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
+        `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
         [deposit.user_id, deposit.coin]
       );
       if (!wallet) {
