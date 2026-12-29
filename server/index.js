@@ -1420,6 +1420,7 @@ app.post('/api/v1/staking/unstake', auth, async (req, res) => {
         idempotencyKey: `stake-opening:${stakeId}`,
         description: 'Seed a legacy active stake into staking clearing pending reconciliation',
         createdBy: userId,
+        actorType: 'SERVICE',
         metadata: { stakeId, userId, assetCode: normalizedCoin, reconciliationStatus: 'UNVERIFIED' },
         entries: [
           { accountId: stakingOpeningSuspense.id, side: 'DEBIT', assetCode: normalizedCoin, amount: stakeAmount },
@@ -3406,6 +3407,7 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
         idempotencyKey: `deposit:${depositId}`,
         description: 'Admin-approved external deposit',
         createdBy: req.user.id,
+        actorType: 'ADMIN',
         metadata: { depositId, userId: deposit.user_id, assetCode: deposit.coin },
         entries: [
           { accountId: platformAssetAccount.id, side: 'DEBIT', assetCode: deposit.coin, amount: String(deposit.amount) },
@@ -3540,6 +3542,7 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
         idempotencyKey: `withdrawal-complete:${withdrawalId}`,
         description: 'Settle a reserved external withdrawal',
         createdBy: req.user.id,
+        actorType: 'ADMIN',
         metadata: { withdrawalId, userId: withdrawal.user_id, txid: txid.trim() },
         entries: [
           { accountId: withdrawalClearingAccount.id, side: 'DEBIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) },
@@ -3567,6 +3570,7 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
         idempotencyKey: `withdrawal-reject:${withdrawalId}`,
         description: 'Release a rejected withdrawal reservation back to the customer',
         createdBy: req.user.id,
+        actorType: 'ADMIN',
         metadata: { withdrawalId, userId: withdrawal.user_id },
         entries: [
           { accountId: withdrawalClearingAccount.id, side: 'DEBIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) },
