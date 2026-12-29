@@ -50,6 +50,21 @@ code{font-family:ui-monospace,monospace;background:#eef2f7;padding:2px 5px;borde
 <tr><td>Snapshot</td><td>Persisted root, totals, source status, generated time and SHA-256 artifact checksum.</td><td>Public JSON artifact plus independent command-line verifier.</td></tr>
 </tbody></table>
 </section>
+<section>
+<h2>Implemented persisted proof workflow</h2>
+<table><thead><tr><th>Endpoint / tool</th><th>Purpose</th><th>Access</th></tr></thead><tbody>
+<tr><td><code>POST /api/v1/admin/por/snapshots</code></td><td>Build and persist a new liability snapshot and Merkle root.</td><td>Admin only</td></tr>
+<tr><td><code>GET /api/v1/por/proof</code></td><td>Read the latest public snapshot summary and per-asset totals.</td><td>Public</td></tr>
+<tr><td><code>GET /api/v1/por/snapshots/:id/artifact</code></td><td>Download the public JSON artifact and checksum.</td><td>Public</td></tr>
+<tr><td><code>GET /api/v1/por/my-proof</code></td><td>Fetch the authenticated user's balance vector, salt and Merkle path.</td><td>Authenticated user</td></tr>
+<tr><td><code>POST /api/v1/por/verify</code></td><td>Recompute the user's leaf and verify inclusion against the persisted root.</td><td>Authenticated user</td></tr>
+<tr><td><code>GET /api/v1/por/history</code></td><td>List persisted snapshots that include the user.</td><td>Authenticated user</td></tr>
+<tr><td><code>node scripts/verify-por-proof.js proof.json</code></td><td>Independently verify a downloaded user proof without contacting the platform.</td><td>Local CLI</td></tr>
+</tbody></table>
+<p>Migration <code>103_proof_of_reserves_snapshots.js</code> stores snapshot headers, per-user leaves and reserve observations. The liability vector includes wallet balances, active staking principal plus accrued rewards, and pending withdrawals whose funds were reserved. Totals are kept separate by asset.</p>
+<p>Reserve observations are accepted only when marked confirmed and fresh within 24 hours; the latest observation per chain/address is used to avoid double-counting repeated samples. No chain-specific observer or full reserve-address coverage is configured in this implementation, so the public solvency state remains <code>INCOMPLETE</code> even when a partial observation exists.</p>
+<p>The dashboard shows liability totals by asset, reserve evidence status, Merkle root, checksum, user inclusion proof, proof export and an admin-only snapshot publishing action.</p>
+</section>
 <aside class="warning">
 <h2>Critical proof boundary</h2>
 <p>A Merkle tree proves that a published liability record is included in a snapshot. It does not prove that the platform controls sufficient external assets. Until chain-specific reserve observations are configured and independently checked, the public result must say <strong>INCOMPLETE / RESERVES NOT VERIFIED</strong>, not “solvent” or “1:1 backed”.</p>
