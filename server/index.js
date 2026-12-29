@@ -15,6 +15,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import pool, { query } from './database/connections/database.js';
 import { buildAndPersistPorSnapshot, getLatestPorSnapshot, getUserPorProof, getPorHistoryForUser, getPorPublicArtifact } from './services/proofOfReserves/proofOfReservesService.js';
+import { simulateLiquidation } from './services/transparency/liquidationSimulator.js';
 import { initializeDatabase } from './database/migrations/001_init.js';
 import { up as initializeMultiSigCustody } from './database/migrations/002_multi_sig_custody.js';
 import { up as initializeKycCompliance } from './database/migrations/003_kyc_compliance.js';
@@ -1496,6 +1497,242 @@ app.get('/api/v1/ai/history', auth, async (req, res) => {
   } catch (err) {
     console.error('ai history error:', err.message);
     return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch AI signal history' } });
+  }
+});
+
+// ── Execution transparency and margin scenarios ────────────────────
+const csvCell = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+
+const fetchExecutionHistory = async ({ userId, symbol, status, from, to, limit, offset }) => {
+  const params = [userId];
+  const conditions = ['o.user_id = $1'];
+  const addFilter = (sql, value) => {
+    params.push(value);
+    conditions.push(sql.replace('?', `${params.length}`));
+  };
+
+  if (symbol) addFilter('o.symbol = ?', symbol);
+  if (status) addFilter('o.status = ?', status);
+  if (from) addFilter('o.created_at >= ?::timestamptz', from);
+  if (to) addFilter('o.created_at <= ?::timestamptz', to);
+
+  const where = conditions.join(' AND ');
+  const countResult = await query(
+    `SELECT COUNT(*)::int AS total FROM orders o WHERE ${where}`,
+    params
+  );
+
+  const pageParams = [...params, limit, offset];
+  const { rows } = await query(
+    `SELECT o.id, o.symbol, o.side, o.order_type, o.price, o.original_quantity,
+            o.remaining_quantity, o.filled_quantity, o.average_price, o.status,
+            o.created_at, o.updated_at,
+            COALESCE(
+              json_agg(json_build_object(
+                'trade_id', t.id,
+                'price', t.price,
+                'amount', t.amount,
+                'created_at', t.created_at
+              )) FILTER (WHERE t.id IS NOT NULL),
+              '[]'::json
+            ) AS fills,
+            (
+              SELECT a.details FROM audit_logs a
+              WHERE a.user_id = o.user_id
+                AND a.action = 'ORDER_ROUTING_DECISION'
+                AND a.details->>'order_id' = o.id::text
+              ORDER BY a.created_at DESC
+              LIMIT 1
+            ) AS routing_decision
+     FROM orders o
+     LEFT JOIN trades t ON t.buy_order_id = o.id OR t.sell_order_id = o.id
+     WHERE ${where}
+     GROUP BY o.id
+     ORDER BY o.created_at DESC, o.id DESC
+     LIMIT ${pageParams.length - 1} OFFSET ${pageParams.length}`,
+    pageParams
+  );
+
+  return { rows, total: countResult.rows[0]?.total || 0 };
+};
+
+// GET /api/v1/transparency/executions — user-scoped execution history
+app.get('/api/v1/transparency/executions', auth, async (req, res) => {
+  try {
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+    const symbol = req.query.symbol ? String(req.query.symbol).trim().toUpperCase() : null;
+    const status = req.query.status ? String(req.query.status).trim().toUpperCase() : null;
+    const from = req.query.from ? new Date(req.query.from) : null;
+    const to = req.query.to ? new Date(req.query.to) : null;
+    const allowedStatuses = ['PENDING', 'NEW', 'PARTIALLY_FILLED', 'FULLY_FILLED', 'CANCELLED', 'REJECTED', 'EXPIRED'];
+
+    if (symbol && !/^[A-Z0-9._/-]{2,20}$/.test(symbol)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid symbol filter' } });
+    }
+    if (status && !allowedStatuses.includes(status)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid order status filter' } });
+    }
+    if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime())) || (from && to && from > to)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid date range' } });
+    }
+
+    const result = await fetchExecutionHistory({
+      userId: req.user.id,
+      symbol,
+      status,
+      from: from?.toISOString() || null,
+      to: to?.toISOString() || null,
+      limit,
+      offset: (page - 1) * limit
+    });
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        executions: result.rows,
+        pagination: { page, limit, total: result.total, totalPages: Math.ceil(result.total / limit) }
+      }
+    });
+  } catch (err) {
+    console.error('execution transparency history error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch execution history' } });
+  }
+});
+
+// GET /api/v1/transparency/executions/export — CSV export of filtered history
+app.get('/api/v1/transparency/executions/export', auth, async (req, res) => {
+  try {
+    const symbol = req.query.symbol ? String(req.query.symbol).trim().toUpperCase() : null;
+    const status = req.query.status ? String(req.query.status).trim().toUpperCase() : null;
+    const from = req.query.from ? new Date(req.query.from) : null;
+    const to = req.query.to ? new Date(req.query.to) : null;
+    const allowedStatuses = ['PENDING', 'NEW', 'PARTIALLY_FILLED', 'FULLY_FILLED', 'CANCELLED', 'REJECTED', 'EXPIRED'];
+
+    if (symbol && !/^[A-Z0-9._/-]{2,20}$/.test(symbol)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid symbol filter' } });
+    }
+    if (status && !allowedStatuses.includes(status)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid order status filter' } });
+    }
+    if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime())) || (from && to && from > to)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid date range' } });
+    }
+
+    const result = await fetchExecutionHistory({
+      userId: req.user.id,
+      symbol,
+      status,
+      from: from?.toISOString() || null,
+      to: to?.toISOString() || null,
+      limit: 5000,
+      offset: 0
+    });
+    const headers = ['order_id', 'symbol', 'side', 'order_type', 'price', 'quantity', 'filled_quantity', 'average_price', 'status', 'created_at'];
+    const lines = result.rows.map((order) => [
+      order.id, order.symbol, order.side, order.order_type, order.price,
+      order.original_quantity, order.filled_quantity, order.average_price,
+      order.status, order.created_at
+    ].map(csvCell).join(','));
+    return res
+      .set('Content-Type', 'text/csv; charset=utf-8')
+      .set('Content-Disposition', 'attachment; filename="execution-history.csv"')
+      .status(200)
+      .send([headers.join(','), ...lines].join('\n'));
+  } catch (err) {
+    console.error('execution transparency export error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to export execution history' } });
+  }
+});
+
+// POST /api/v1/transparency/liquidation-simulator — scenario only; no orders or positions are changed
+app.post('/api/v1/transparency/liquidation-simulator', auth, async (req, res) => {
+  try {
+    const result = simulateLiquidation(req.body || {});
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (err) {
+    const status = err.statusCode || 500;
+    return res.status(status).json({ status: 'error', message: { error: err.message } });
+  }
+});
+
+// GET /api/v1/transparency/margin-health — current stored margin account state (not a live valuation)
+app.get('/api/v1/transparency/margin-health', auth, async (req, res) => {
+  try {
+    const { rows: [account] } = await query(
+      'SELECT id, collateral_balances, max_leverage, margin_level, is_active, updated_at FROM margin_accounts WHERE user_id = $1',
+      [req.user.id]
+    );
+    if (!account) return res.status(200).json({ status: 'success', data: { available: false, valuation_status: 'UNVALUED' } });
+    const { rows: positions } = await query(
+      `SELECT id, symbol, side, entry_price, quantity, maintenance_margin_req, created_at, updated_at
+       FROM cross_collateral_positions
+       WHERE margin_account_id = $1
+       ORDER BY created_at DESC`,
+      [account.id]
+    );
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        available: true,
+        account,
+        positions,
+        valuation_status: 'UNVALUED',
+        note: 'Stored collateral and entry data are shown without a live mark-price valuation.'
+      }
+    });
+  } catch (err) {
+    console.error('margin health fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch margin health' } });
+  }
+});
+
+// POST /api/v1/transparency/margin-health/snapshots — persist the current unvalued margin state
+app.post('/api/v1/transparency/margin-health/snapshots', auth, async (req, res) => {
+  try {
+    const { rows: [account] } = await query(
+      'SELECT id, collateral_balances, margin_level FROM margin_accounts WHERE user_id = $1',
+      [req.user.id]
+    );
+    if (!account) return res.status(404).json({ status: 'error', message: { error: 'Margin account not found' } });
+    const { rows: positions } = await query(
+      `SELECT id, symbol, side, entry_price, quantity, maintenance_margin_req, created_at
+       FROM cross_collateral_positions WHERE margin_account_id = $1 ORDER BY id`,
+      [account.id]
+    );
+    const { rows: [snapshot] } = await query(
+      `INSERT INTO margin_health_snapshots
+         (user_id, margin_account_id, margin_level, collateral_balances, positions, valuation_status, source_metadata)
+       VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, 'UNVALUED', $6::jsonb)
+       RETURNING id, margin_level, collateral_balances, positions, valuation_status, created_at`,
+      [
+        req.user.id,
+        account.id,
+        account.margin_level,
+        JSON.stringify(account.collateral_balances || {}),
+        JSON.stringify(positions),
+        JSON.stringify({ source: 'stored_margin_account', valuation: 'not_marked_to_market' })
+      ]
+    );
+    return res.status(201).json({ status: 'success', data: snapshot });
+  } catch (err) {
+    console.error('margin health snapshot error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to save margin health snapshot' } });
+  }
+});
+
+// GET /api/v1/transparency/margin-health/history — user-scoped stored snapshots
+app.get('/api/v1/transparency/margin-health/history', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, margin_level, collateral_balances, positions, valuation_status, created_at
+       FROM margin_health_snapshots WHERE user_id = $1
+       ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { history: rows } });
+  } catch (err) {
+    console.error('margin health history error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch margin health history' } });
   }
 });
 
