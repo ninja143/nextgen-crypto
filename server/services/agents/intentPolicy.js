@@ -63,7 +63,9 @@ export const evaluateAgentIntent = ({ input, policy, dailyUsage = { notional: 0,
   if (!allowedAssets.includes(symbol)) throw new AgentPolicyError('Asset is not in this agent subaccount allowlist');
 
   const notional = quantity * limitPrice;
-  const estimatedLoss = Math.abs(limitPrice - stopLossPrice) * quantity;
+  const estimatedFee = notional * 0.001;
+  const estimatedSlippage = notional * 0.002;
+  const estimatedLoss = (Math.abs(limitPrice - stopLossPrice) * quantity) + estimatedFee + estimatedSlippage;
   const maxOrderNotional = Number(policy.max_order_notional);
   const dailyLimit = Number(policy.daily_notional_limit);
   const maxActions = Number(policy.max_actions_per_day);
@@ -86,7 +88,8 @@ export const evaluateAgentIntent = ({ input, policy, dailyUsage = { notional: 0,
     },
     preview: {
       estimatedNotional: Number(notional.toFixed(8)),
-      estimatedFeeAt10Bps: Number((notional * 0.001).toFixed(8)),
+      estimatedFeeAt10Bps: Number(estimatedFee.toFixed(8)),
+      estimatedSlippageAt20Bps: Number(estimatedSlippage.toFixed(8)),
       slippageAssumptionBps: 20,
       estimatedStopLossAmount: Number(estimatedLoss.toFixed(8)),
       maxOrderNotional,
