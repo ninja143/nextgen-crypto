@@ -33,6 +33,31 @@ export const runInternalTransactionMonitoring = async (pool, userId) => {
     const cases = [];
     for (const flag of flags) {
       const source = rows.find((row) => row.coin === flag.asset);
+      const { rows: [existing] } = await client.query(
+        `SELECT id FROM aml_cases
+         WHERE user_id = $1
+           AND status IN ('OPEN', 'UNDER_REVIEW')
+           AND details->>'asset' = $2
+           AND reason_codes @> ARRAY[$3]::text[]
+           AND created_at >= NOW() - INTERVAL '24 hours'
+         ORDER BY created_at DESC LIMIT 1
+         FOR UPDATE`,
+        [userId, flag.asset, flag.reasonCode]
+      );
+
+      if (existing) {
+        const { rows: [caseRow] } = await client.query(
+          `UPDATE aml_cases
+           SET risk_level = CASE WHEN $1 = 'HIGH' THEN 'HIGH' ELSE risk_level END,
+               updated_at = NOW()
+           WHERE id = $2
+           RETURNING id, risk_level, reason_codes, status, created_at`,
+          [flag.riskLevel, existing.id]
+        );
+        cases.push(caseRow);
+        continue;
+      }
+
       const { rows: [caseRow] } = await client.query(
         `INSERT INTO aml_cases (user_id, risk_level, reason_codes, details)
          VALUES ($1, $2, $3, $4::jsonb)
