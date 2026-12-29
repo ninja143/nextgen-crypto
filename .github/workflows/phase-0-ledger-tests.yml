@@ -34,5 +34,13 @@ jobs:
         with:
           node-version: 22
 
+      - name: Check changed backend JavaScript syntax
+        run: |
+          node --check server/index.js
+          node --check server/database/migrations/014_ledger_foundation.js
+          node --check server/database/migrations/015_transaction_lifecycle_hardening.js
+          node --check server/services/ledger/ledgerService.js
+          node --check server/services/ledger/ledgerValidation.js
+
       - name: Run ledger validation tests
         run: npm run test:ledger
