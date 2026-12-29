@@ -15,7 +15,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import net from 'node:net';
 import pool, { query } from './database/connections/database.js';
-import { createApiKeyAuth, requireApiKeyPermission } from './middleware/apiKeyAuth.js';
+import { authenticateApiKeyCredentials, createApiKeyAuth, hasApiPermission, requireApiKeyPermission } from './middleware/apiKeyAuth.js';
 import { createKycProvider } from './services/compliance/kycProvider.js';
 import { runInternalTransactionMonitoring } from './services/compliance/transactionMonitoring.js';
 import { initializeDatabase } from './database/migrations/001_init.js';
@@ -6418,18 +6418,81 @@ async function start() {
     });
   });
 
-  // Authenticate socket connections via JWT query param ?token=...
-  io.use((socket, next) => {
+  // JWT is used for regular app sockets; the institutional namespace also accepts scoped API keys.
+  io.use(async (socket, next) => {
     try {
       const token = socket.handshake.query.token || socket.handshake.auth?.token;
-      if (!token) return next(new Error('Authentication required'));
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      socket.userId = decoded.id;
-      socket.role = decoded.role;
-      next();
-    } catch {
-      next(new Error('Invalid or expired token'));
+      if (token) {
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        socket.userId = decoded.id;
+        socket.role = decoded.role;
+        socket.authType = 'JWT';
+        return next();
+      }
+
+      if (socket.nsp.name === '/institutional') {
+        const credentials = socket.handshake.auth || {};
+        const apiKey = await authenticateApiKeyCredentials({
+          pool,
+          keyId: credentials.apiKeyId,
+          secret: credentials.apiKeySecret,
+          ipAddress: socket.handshake.address
+        });
+        if (!hasApiPermission(apiKey.permissions, 'orders:read')) {
+          return next(new Error('Institutional WebSocket requires orders:read permission'));
+        }
+        socket.apiKey = apiKey;
+        socket.apiKeyCredentials = {
+          keyId: credentials.apiKeyId,
+          secret: credentials.apiKeySecret
+        };
+        socket.userId = apiKey.userId;
+        socket.authType = 'API_KEY';
+        return next();
+      }
+
+      return next(new Error('Authentication required'));
+    } catch (err) {
+      return next(new Error(err.message || 'Invalid or expired credentials'));
     }
+  });
+
+  // Institutional API-key namespace: read-only order snapshots with per-event key revalidation.
+  const institutionalNsp = io.of('/institutional');
+  institutionalNsp.on('connection', (socket) => {
+    socket.emit('ready', {
+      channel: 'institutional',
+      authType: socket.authType,
+      permissions: socket.apiKey?.permissions || []
+    });
+
+    socket.on('subscribe-orders', async () => {
+      try {
+        const verified = await authenticateApiKeyCredentials({
+          pool,
+          ...socket.apiKeyCredentials,
+          ipAddress: socket.handshake.address
+        });
+        if (!hasApiPermission(verified.permissions, 'orders:read')) {
+          socket.emit('institutional-error', { code: 'INSUFFICIENT_SCOPE', message: 'orders:read permission is required' });
+          return;
+        }
+        const { rows } = await query(
+          `SELECT id, symbol, side, order_type, price, original_quantity, filled_quantity,
+                  average_price, status, created_at, updated_at
+           FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+          [verified.userId]
+        );
+        socket.emit('orders-snapshot', { orders: rows, generated_at: new Date().toISOString() });
+      } catch (err) {
+        socket.emit('institutional-error', { code: err.statusCode === 429 ? 'RATE_LIMITED' : 'AUTH_FAILED', message: err.message });
+        if (err.statusCode === 401 || err.statusCode === 403) socket.disconnect(true);
+      }
+    });
+
+    socket.on('disconnect', () => {
+      socket.apiKeyCredentials = null;
+    });
   });
 
   // Order book namespace — clients subscribe to a trading pair
