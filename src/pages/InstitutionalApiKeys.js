@@ -181,7 +181,7 @@ export default function InstitutionalApiKeys() {
                       </TableCell>
                       <TableCell>
                         <Box sx={{ display: 'flex', gap: 0.5 }}>
-                          <Button size="small" onClick={() => rotateKey(item.id)} disabled={loading || !item.is_active}>Rotate</Button>
+                          <Button size="small" onClick={() => rotateKey(item.id)} disabled={loading || (!item.is_active && !item.requires_rotation)}>Rotate</Button>
                           <Button size="small" color="error" onClick={() => revokeKey(item.id)} disabled={loading || !item.is_active}>Revoke</Button>
                         </Box>
                       </TableCell>
