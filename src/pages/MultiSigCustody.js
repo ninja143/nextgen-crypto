@@ -198,7 +198,8 @@ export default function MultiSigCustody() {
 
   const proposalRow = (p, keyPrefix = '') => {
     const sigs = p.signatures || [];
-    const pending = p.status === 'pending';
+    const canApprove = p.status === 'pending';
+    const canReject = ['pending', 'ready'].includes(p.status);
     return (
       <TableRow key={`${keyPrefix}${p.id}`}>
         <TableCell>#{p.id}</TableCell>
@@ -214,20 +215,24 @@ export default function MultiSigCustody() {
         </TableCell>
         <TableCell>{p.executed_at ? new Date(p.executed_at).toLocaleString() : '—'}</TableCell>
         <TableCell>
-          {pending && (
+          {(canApprove || canReject) && (
             <Box sx={{ display: 'flex', gap: 1 }}>
-              <Button
-                size="small"
-                variant="outlined"
-                color="warning"
-                disabled={loading}
-                onClick={() => signProposal(p.id)}
-              >
-                Sign
-              </Button>
-              <Button size="small" variant="text" color="error" disabled={loading} onClick={() => rejectProposal(p.id)}>
-                Reject
-              </Button>
+              {canApprove && (
+                <Button
+                  size="small"
+                  variant="outlined"
+                  color="warning"
+                  disabled={loading}
+                  onClick={() => signProposal(p.id)}
+                >
+                  Approve
+                </Button>
+              )}
+              {canReject && (
+                <Button size="small" variant="text" color="error" disabled={loading} onClick={() => rejectProposal(p.id)}>
+                  Reject
+                </Button>
+              )}
             </Box>
           )}
         </TableCell>
