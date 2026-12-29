@@ -160,7 +160,7 @@ export const up = async (poolArg) => {
     // Validate account/asset ownership and prevent entries being added after posting.
     await client.query(`
       CREATE OR REPLACE FUNCTION validate_ledger_entry_insert()
-      RETURNS TRIGGER AS $
+      RETURNS TRIGGER AS $$
       DECLARE
         account_asset VARCHAR(20);
         transaction_status VARCHAR(20);
@@ -184,7 +184,7 @@ export const up = async (poolArg) => {
 
         RETURN NEW;
       END;
-      $ LANGUAGE plpgsql
+      $$ LANGUAGE plpgsql
     `);
 
     await client.query(`
@@ -199,7 +199,7 @@ export const up = async (poolArg) => {
     // The database independently enforces balance when a transaction is posted.
     await client.query(`
       CREATE OR REPLACE FUNCTION assert_posted_ledger_transaction_balanced()
-      RETURNS TRIGGER AS $
+      RETURNS TRIGGER AS $$
       DECLARE
         entry_count BIGINT;
       BEGIN
@@ -227,7 +227,7 @@ export const up = async (poolArg) => {
 
         RETURN NEW;
       END;
-      $ LANGUAGE plpgsql
+      $$ LANGUAGE plpgsql
     `);
 
     await client.query(`
