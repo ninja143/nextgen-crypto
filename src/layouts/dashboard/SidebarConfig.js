@@ -18,7 +18,10 @@ const ICONS = {
   friendlyTransfer: <Icon icon="fa6-solid:money-bill-transfer" style={{ fontSize: '25px' }} />,
   memberTier: <Icon icon="carbon:skill-level-intermediate" style={{ fontSize: '25px' }} />,
   faq: <Icon icon="wpf:faq" style={{ fontSize: '25px' }} />,
-  contactUS: <Icon icon="healthicons:contact-support" style={{ fontSize: '25px' }} />
+  contactUS: <Icon icon="healthicons:contact-support" style={{ fontSize: '25px' }} />,
+  apiKeys: <Icon icon="carbon:api" style={{ fontSize: '25px' }} />,
+  compliance: <Icon icon="carbon:security" style={{ fontSize: '25px' }} />,
+  complianceAdmin: <Icon icon="carbon:rule" style={{ fontSize: '25px' }} />
 };
 
 const sidebarConfig = [
@@ -32,6 +35,15 @@ const sidebarConfig = [
       { title: 'Withdraw', path: PATH_DASHBOARD.general.withdraw, icon: ICONS.withdraw },
       { title: 'Friendly Transfer', path: PATH_DASHBOARD.general.friendlyTransfer, icon: ICONS.friendlyTransfer },
       { title: 'Member Tier', path: PATH_DASHBOARD.general.memberTier, icon: ICONS.memberTier }
+    ]
+  },
+
+  {
+    subheader: 'Institutional & Compliance',
+    items: [
+      { title: 'Institutional API Keys', path: PATH_DASHBOARD.general.institutionalApiKeys, icon: ICONS.apiKeys },
+      { title: 'KYC & AML', path: PATH_DASHBOARD.general.kycCompliance, icon: ICONS.compliance },
+      { title: 'Compliance Administration', path: PATH_DASHBOARD.general.complianceAdmin, icon: ICONS.complianceAdmin }
     ]
   },
 
