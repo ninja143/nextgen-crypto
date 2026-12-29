@@ -4901,10 +4901,10 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     const amount = String(req.body?.amount ?? '').trim();
     const address = typeof req.body?.address === 'string' ? req.body.address.trim() : '';
 
-    if (!/^[A-Z0-9]{2,10}$/.test(coin) || !/^(0|[1-9]\\d{0,21})(\\.\\d{1,8})?$/.test(amount) || Number(amount) <= 0) {
+    if (!/^[A-Z0-9]{2,10}$/.test(coin) || !/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(amount) || Number(amount) <= 0) {
       return res.status(400).json({ status: 'error', message: { error: 'A valid asset and positive amount with up to 8 decimals are required' } });
     }
-    if (!address || address.length > 255 || /\\s/.test(address)) {
+    if (!address || address.length > 255 || /\s/.test(address)) {
       return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal address is required' } });
     }
 
