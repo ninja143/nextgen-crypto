@@ -88,7 +88,7 @@ export default function StrategyAllocations() {
         {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
         {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
         <Alert severity="warning" sx={{ mb: 3 }}>
-          Allocation controls are recorded and enforced as policy metadata. Verified strategy performance is not yet linked to the legacy fill records, and no funds are automatically allocated by this screen.
+          Allocation controls are validated and recorded for a future allocator. They are not yet enforced by a live strategy execution engine. Verified strategy performance is not linked to legacy fill records, and no funds are automatically allocated by this screen.
         </Alert>
 
         <Card sx={{ mb: 3 }}>
