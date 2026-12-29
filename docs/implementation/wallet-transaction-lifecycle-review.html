@@ -100,5 +100,14 @@ ul,ol{padding-left:22px}li{margin:6px 0}.badge{font-size:11px;font-weight:800;le
 <li>Migrations 014 and 015 are included in the server startup migration sequence.</li>
 </ul>
 <p>These changes are committed on <code>feature/phase-0-foundation</code>. PostgreSQL migration execution, API integration tests, concurrency tests and end-to-end review are still required before production rollout.</p>
+<h2>8. Internal transfer hardening</h2>
+<ul>
+<li>Both sender and recipient wallet rows are locked in ascending user-id order, removing the previous caller-dependent lock ordering.</li>
+<li>Debit and credit updates use PostgreSQL numeric arithmetic and check available balance in the debit statement.</li>
+<li>Each transfer writes paired transaction records with a shared immutable transfer reference and counterparty metadata.</li>
+<li>An optional scoped idempotency key returns the original result for a retry and rejects a different request payload using the same key.</li>
+<li>The transfer and its audit event are committed atomically.</li>
+</ul>
+<p>Automated PostgreSQL concurrency and API integration tests are still required to validate opposite-direction transfers and retry behaviour against a real database.</p>
 <footer>NextGen Crypto · Wallet lifecycle review · Phase 0 · Static source analysis</footer>
 </main></body></html>
