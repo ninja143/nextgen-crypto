@@ -157,6 +157,88 @@ export const up = async (poolArg) => {
       FOR EACH ROW EXECUTE FUNCTION prevent_ledger_entry_mutation()
     `);
 
+    // Validate account/asset ownership and prevent entries being added after posting.
+    await client.query(`
+      CREATE OR REPLACE FUNCTION validate_ledger_entry_insert()
+      RETURNS TRIGGER AS $
+      DECLARE
+        account_asset VARCHAR(20);
+        transaction_status VARCHAR(20);
+      BEGIN
+        SELECT asset_code INTO account_asset
+        FROM ledger_accounts
+        WHERE id = NEW.ledger_account_id AND is_active = TRUE;
+
+        IF account_asset IS NULL OR account_asset <> NEW.asset_code THEN
+          RAISE EXCEPTION 'ledger entry account is missing, inactive or uses a different asset';
+        END IF;
+
+        SELECT status INTO transaction_status
+        FROM ledger_transactions
+        WHERE id = NEW.ledger_transaction_id
+        FOR SHARE;
+
+        IF transaction_status IS DISTINCT FROM 'DRAFT' THEN
+          RAISE EXCEPTION 'ledger entries can only be added to draft transactions';
+        END IF;
+
+        RETURN NEW;
+      END;
+      $ LANGUAGE plpgsql
+    `);
+
+    await client.query(`
+      DROP TRIGGER IF EXISTS trg_validate_ledger_entry_insert ON ledger_entries
+    `);
+    await client.query(`
+      CREATE TRIGGER trg_validate_ledger_entry_insert
+      BEFORE INSERT ON ledger_entries
+      FOR EACH ROW EXECUTE FUNCTION validate_ledger_entry_insert()
+    `);
+
+    // The database independently enforces balance when a transaction is posted.
+    await client.query(`
+      CREATE OR REPLACE FUNCTION assert_posted_ledger_transaction_balanced()
+      RETURNS TRIGGER AS $
+      DECLARE
+        entry_count BIGINT;
+      BEGIN
+        IF NEW.status = 'POSTED' THEN
+          SELECT COUNT(*) INTO entry_count
+          FROM ledger_entries
+          WHERE ledger_transaction_id = NEW.id;
+
+          IF entry_count < 2 THEN
+            RAISE EXCEPTION 'a posted ledger transaction requires at least two entries';
+          END IF;
+
+          IF EXISTS (
+            SELECT asset_code
+            FROM ledger_entries
+            WHERE ledger_transaction_id = NEW.id
+            GROUP BY asset_code
+            HAVING SUM(
+              CASE WHEN entry_side = 'DEBIT' THEN amount ELSE -amount END
+            ) <> 0
+          ) THEN
+            RAISE EXCEPTION 'posted ledger transaction is not balanced for every asset';
+          END IF;
+        END IF;
+
+        RETURN NEW;
+      END;
+      $ LANGUAGE plpgsql
+    `);
+
+    await client.query(`
+      DROP TRIGGER IF EXISTS trg_assert_ledger_transaction_balanced ON ledger_transactions
+    `);
+    await client.query(`
+      CREATE TRIGGER trg_assert_ledger_transaction_balanced
+      AFTER INSERT OR UPDATE OF status ON ledger_transactions
+      FOR EACH ROW EXECUTE FUNCTION assert_posted_ledger_transaction_balanced()
+    `);
+
     await client.query('COMMIT');
     console.log('Ledger foundation tables initialized');
   } catch (err) {
