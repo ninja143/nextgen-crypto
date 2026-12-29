@@ -67,6 +67,17 @@ ul{padding-left:21px;margin-bottom:0}.footer{font-size:12px;color:var(--muted);m
 <p>No private keys are collected or stored by the platform. No AI agent executes trades autonomously. Smart-wallet deployment, social recovery and hardware signer interactions remain user-controlled. Any external AI provider must be separately approved with a documented data-sharing policy.</p>
 </aside>
 <section>
+<h2>Implemented Phase 3 foundations</h2>
+<p>Migration <code>105_custody_and_agent_guardrails.js</code> adds custody profiles/events, isolated agent policy containers, agent intent history, kill-switch state and strategy allocation policies. It also adds withdrawal availability and policy snapshot fields to transaction records.</p>
+<table><thead><tr><th>Capability</th><th>Current implementation</th><th>Boundary</th></tr></thead><tbody>
+<tr><td>Custody profile</td><td>Recovery contact configuration, smart wallet address, withdrawal allowlist, timelock and audit history.</td><td>Passkey attestation and hardware signer verification are not configured; stage transitions remain blocked.</td></tr>
+<tr><td>Withdrawal policy</td><td>Configured allowlist is checked at request time; timelock is stored and checked before admin completion; policy version is snapshotted.</td><td>Withdrawal request does not reserve funds in this branch. Ledger-safe reservation remains dependent on the Phase 0 wallet lifecycle work.</td></tr>
+<tr><td>AI agent</td><td>Deterministic instruction parser, isolated policy subaccounts, required stop-loss, per-order/daily notional, action-count and loss-budget limits, idempotent previews, explicit approval, rejection and kill switch.</td><td>Approval only records intent authorization. No exchange order or autonomous execution occurs; no external LLM is connected.</td></tr>
+<tr><td>Strategy allocations</td><td>User-scoped allocation records with exposure, drawdown and correlation limits; pause and irreversible revoke controls.</td><td>Legacy fills are not linked to strategy identifiers, so verified performance attribution and live allocation execution are not enabled.</td></tr>
+</tbody></table>
+<p>Dashboard routes: <code>/en-US/progressive-custody</code>, <code>/en-US/ai-execution-agent</code> and <code>/en-US/strategy-allocations</code>. Server-side policy checks remain authoritative; UI state cannot set passkey or hardware-signer verification flags.</p>
+</section>
+<section>
 <h2>Acceptance criteria</h2>
 <ul>
 <li>Custody stage transitions are server-authorized, auditable and cannot skip required readiness checks.</li>
