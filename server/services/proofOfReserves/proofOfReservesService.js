@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import defaultPool from '../../database/connections/database.js';
-import { buildMerkleTree, canonicalDecimal, hashLeaf, verifyMerkleProof } from './merkle.js';
+import { buildMerkleTree, canonicalDecimal, hashLeaf, hashSnapshotArtifact, verifyMerkleProof } from './merkle.js';
 
 const DECIMAL_SCALE = 18n;
 const DECIMAL_UNIT = 10n ** DECIMAL_SCALE;
@@ -112,17 +112,18 @@ export const buildAndPersistPorSnapshot = async (poolArg = defaultPool, createdB
 
     const createdAt = new Date().toISOString();
     const checksumPayload = {
-      version: 1,
-      merkleRoot: tree.root,
-      liabilityTotals,
-      reserveTotals,
-      reserveSources,
-      reserveStatus,
-      solvencyStatus,
-      userCount: leaves.length,
-      createdAt
+      schema_version: 1,
+      merkle_root: tree.root,
+      liability_totals: liabilityTotals,
+      reserve_totals: reserveTotals,
+      reserve_sources: reserveSources,
+      reserve_status: reserveStatus,
+      solvency_status: solvencyStatus,
+      user_count: leaves.length,
+      asset_count: Object.keys(liabilityTotals).length,
+      generated_at: createdAt
     };
-    const checksum = crypto.createHash('sha256').update(JSON.stringify(checksumPayload)).digest('hex');
+    const checksum = hashSnapshotArtifact(checksumPayload);
 
     const { rows: [snapshot] } = await client.query(
       `INSERT INTO por_snapshots
@@ -209,6 +210,10 @@ export const getUserPorProof = async (userId, poolArg = defaultPool, snapshotId 
     solvency_status: snapshot.solvency_status,
     liability_totals: snapshot.liability_totals,
     reserve_totals: snapshot.reserve_totals,
+    reserve_sources: snapshot.reserve_sources,
+    user_count: snapshot.user_count,
+    asset_count: snapshot.asset_count,
+    generated_at: snapshot.created_at,
     created_at: snapshot.created_at
   };
 };
