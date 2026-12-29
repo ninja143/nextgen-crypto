@@ -98,7 +98,7 @@ export default function ExecutionTransparency() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
     fetchExecutions(1);
-  }, []);
+  }, [fetchExecutions]);
 
   useEffect(() => {
     fetchMargin();
