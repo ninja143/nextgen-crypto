@@ -3277,6 +3277,22 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
         await client.query('ROLLBACK');
         return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
       }
+      const existingBalances = typeof wallet.balances === 'object' && wallet.balances
+        ? wallet.balances
+        : JSON.parse(wallet.balances || '{}');
+      const userLedgerAccount = await ensureUserLedgerAccount(client, {
+        userId: deposit.user_id,
+        assetCode: deposit.coin,
+        openingBalance: String(existingBalances[deposit.coin] ?? '0'),
+        createdBy: req.user.id
+      });
+      const platformAssetAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:asset',
+        assetCode: deposit.coin,
+        accountType: 'PLATFORM_ASSET',
+        metadata: { accountPurpose: 'platform-asset-balance' }
+      });
+
       await client.query(
         `UPDATE wallets
          SET balances = jsonb_set(
@@ -3290,6 +3306,20 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
          WHERE user_id = $3`,
         [deposit.coin, String(deposit.amount), deposit.user_id]
       );
+
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `deposit:${depositId}`,
+        transactionType: 'DEPOSIT_CREDIT',
+        scope: 'ledger:deposit',
+        idempotencyKey: `deposit:${depositId}`,
+        description: 'Admin-approved external deposit',
+        createdBy: req.user.id,
+        metadata: { depositId, userId: deposit.user_id, assetCode: deposit.coin },
+        entries: [
+          { accountId: platformAssetAccount.id, side: 'DEBIT', assetCode: deposit.coin, amount: String(deposit.amount) },
+          { accountId: userLedgerAccount.id, side: 'CREDIT', assetCode: deposit.coin, amount: String(deposit.amount) }
+        ]
+      });
     }
 
     await client.query(
