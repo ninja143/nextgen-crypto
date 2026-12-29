@@ -33,6 +33,7 @@ export const PATH_DASHBOARD = {
     faq: path(ROOTS_DASHBOARD, '/faq'),
     aiCopilot: path(ROOTS_DASHBOARD, '/ai-copilot'),
     proofOfReserves: path(ROOTS_DASHBOARD, '/proof-of-reserves'),
+    executionTransparency: path(ROOTS_DASHBOARD, '/execution-transparency'),
     portfolioMargin: path(ROOTS_DASHBOARD, '/portfolio-margin'),
     multiSigCustody: path(ROOTS_DASHBOARD, '/multi-sig-custody'),
     kycCompliance: path(ROOTS_DASHBOARD, '/kyc-compliance'),
