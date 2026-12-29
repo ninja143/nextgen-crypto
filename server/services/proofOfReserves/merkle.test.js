@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMerkleTree, canonicalizeBalanceVector, hashLeaf, verifyMerkleProof } from './merkle.js';
+import { buildMerkleTree, canonicalizeBalanceVector, hashLeaf, hashSnapshotArtifact, verifyMerkleProof } from './merkle.js';
 
 const leaves = ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64), 'd'.repeat(64)];
 
@@ -40,4 +40,34 @@ test('canonicalizes asset order and decimal representation', () => {
     hashLeaf(7, { USDT: '10.0', BTC: '0.01' }, 'salt'),
     hashLeaf(7, { BTC: '0.010000', USDT: '10.000' }, 'salt')
   );
+});
+
+test('snapshot checksum is stable across object key order and detects tampering', () => {
+  const artifact = {
+    schema_version: 1,
+    merkle_root: 'a'.repeat(64),
+    liability_totals: { BTC: '1', USDT: '20' },
+    reserve_totals: {},
+    reserve_sources: [],
+    reserve_status: 'UNVERIFIED',
+    solvency_status: 'INCOMPLETE',
+    user_count: 2,
+    asset_count: 2,
+    generated_at: '2026-12-30T00:00:00.000Z'
+  };
+  const checksum = hashSnapshotArtifact(artifact);
+  const reordered = {
+    generated_at: artifact.generated_at,
+    asset_count: 2,
+    user_count: 2,
+    solvency_status: 'INCOMPLETE',
+    reserve_status: 'UNVERIFIED',
+    reserve_sources: [],
+    reserve_totals: {},
+    liability_totals: { USDT: '20', BTC: '1' },
+    merkle_root: artifact.merkle_root,
+    schema_version: 1
+  };
+  assert.equal(hashSnapshotArtifact(reordered), checksum);
+  assert.notEqual(hashSnapshotArtifact({ ...artifact, liability_totals: { BTC: '2', USDT: '20' } }), checksum);
 });
