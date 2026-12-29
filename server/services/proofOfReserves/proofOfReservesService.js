@@ -49,18 +49,27 @@ export const buildAndPersistPorSnapshot = async (poolArg = defaultPool, createdB
                 (s.amount::numeric + COALESCE(s.accumulated_reward, 0)::numeric) AS balance
          FROM user_stakes s
          WHERE s.status = 'active'
+         UNION ALL
+         SELECT t.user_id,
+                UPPER(t.coin) AS asset_code,
+                t.amount::numeric AS balance
+         FROM transactions t
+         WHERE t.type = 'WITHDRAWAL'
+           AND t.status = 'PENDING'
+           AND t.metadata->>'funds_reserved' = 'true'
        ) AS obligations
        GROUP BY user_id, asset_code
        ORDER BY user_id, asset_code`
     );
 
     const { rows: reserveRows } = await client.query(
-      `SELECT asset_code, chain_id, wallet_address, balance::numeric(38,18)::text AS balance,
+      `SELECT DISTINCT ON (asset_code, chain_id, wallet_address)
+              asset_code, chain_id, wallet_address, balance::numeric(38,18)::text AS balance,
               block_number, observed_at, source, evidence_uri
        FROM por_reserve_observations
        WHERE verification_status = 'CONFIRMED'
          AND observed_at >= NOW() - INTERVAL '24 hours'
-       ORDER BY asset_code, observed_at DESC, id DESC`
+       ORDER BY asset_code, chain_id, wallet_address, observed_at DESC, id DESC`
     );
 
     const balancesByUser = new Map(users.map(({ id }) => [Number(id), {}]));
@@ -86,20 +95,10 @@ export const buildAndPersistPorSnapshot = async (poolArg = defaultPool, createdB
     const reserveTotals = mapTotals(reserveRows);
     const liabilityAssets = Object.keys(liabilityTotals).sort();
     const hasReserveEvidence = reserveRows.length > 0;
-    const allLiabilityAssetsObserved = liabilityAssets.length > 0
-      && liabilityAssets.every((asset) => Object.prototype.hasOwnProperty.call(reserveTotals, asset));
-
-    const reserveStatus = !hasReserveEvidence
-      ? 'UNVERIFIED'
-      : allLiabilityAssetsObserved
-        ? 'VERIFIED'
-        : 'PARTIALLY_VERIFIED';
-
-    const solvencyStatus = !allLiabilityAssetsObserved
-      ? 'INCOMPLETE'
-      : liabilityAssets.every((asset) => toUnits(reserveTotals[asset]) >= toUnits(liabilityTotals[asset]))
-        ? 'SOLVENT'
-        : 'UNDERCOLLATERALIZED';
+    // Observations alone do not prove complete control of all reserve addresses.
+    // Keep the public solvency state incomplete until a full source-coverage attestation exists.
+    const reserveStatus = !hasReserveEvidence ? 'UNVERIFIED' : 'PARTIALLY_VERIFIED';
+    const solvencyStatus = 'INCOMPLETE';
 
     const reserveSources = reserveRows.map((row) => ({
       asset_code: String(row.asset_code).toUpperCase(),
