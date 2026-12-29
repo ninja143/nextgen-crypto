@@ -45,3 +45,44 @@ test('rejects invalid symbols, sides and quantities', async () => {
   await assert.rejects(() => router.preview({ symbol: 'BTC', side: 'HOLD', quantity: '1' }), /Side must/);
   await assert.rejects(() => router.preview({ symbol: 'BTC', side: 'BUY', quantity: '0' }), /Quantity must/);
 });
+
+test('uses settlement cost when comparing otherwise similar sell venues', async () => {
+  const router = new SmartOrderRouter({
+    adapters: [
+      new StaticMockVenueAdapter({ name: 'Higher Settlement', bidOffsetBps: 2, feeRate: 0.001, settlementCostUsd: 15 }),
+      new StaticMockVenueAdapter({ name: 'Lower Settlement', bidOffsetBps: 2, feeRate: 0.001, settlementCostUsd: 1 })
+    ]
+  });
+  const result = await router.preview({ symbol: 'BTC', side: 'SELL', quantity: '0.1' });
+  assert.equal(result.selectedVenue, 'Lower Settlement');
+});
+
+test('excludes stale quotes from route selection', async () => {
+  const staleAdapter = {
+    name: 'Stale Venue',
+    mode: 'MOCK',
+    isHealthy: true,
+    async healthCheck() {
+      return { venue: this.name, mode: this.mode, healthy: true };
+    },
+    async getQuote() {
+      return {
+        venue: this.name,
+        mode: this.mode,
+        symbol: 'BTC',
+        side: 'BUY',
+        price: 97000,
+        quantity: 0.1,
+        fee: 1,
+        depthUsd: 1000000,
+        maxOrderUsd: 1000000,
+        timestamp: Date.now() - 10000
+      };
+    }
+  };
+  const router = new SmartOrderRouter({ adapters: [staleAdapter], maxQuoteAgeMs: 100 });
+  await assert.rejects(
+    () => router.preview({ symbol: 'BTC', side: 'BUY', quantity: '0.1' }),
+    /No healthy venue/
+  );
+});
