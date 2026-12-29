@@ -74,7 +74,7 @@ ul,ol{padding-left:22px}li{margin:6px 0}.badge{font-size:11px;font-weight:800;le
 <tr><td>3</td><td>Fix request inserts and validation</td><td>Deposit and withdrawal inserts explicitly set type and valid status; numeric validation and currency precision are enforced.</td></tr>
 <tr><td>4</td><td>Implement withdrawal reservation/release</td><td>Wallet lock, available-funds check, reservation, rejection release, and completion semantics are atomic and tested.</td></tr>
 <tr><td>5</td><td>Harden internal transfer</td><td>Deterministic row locking, idempotency key, shared transfer reference, and concurrency tests.</td></tr>
-<tr><td>6</td><td>Introduce ledger-backed accounting plan</td><td>Double-entry posting rules, reconciliation, audit model, and migration/backfill strategy are reviewed before rollout.</td></tr>
+<tr><td>6</td><td>Introduce ledger-backed accounting</td><td>Core deposits, withdrawals and transfers post balanced entries atomically; legacy opening balances use unverified suspense pending reconciliation.</td></tr>
 </tbody></table>
 <h2>6. Required test coverage</h2>
 <ul>
@@ -99,7 +99,7 @@ ul,ol{padding-left:22px}li{margin:6px 0}.badge{font-size:11px;font-weight:800;le
 <li>Deposit credits and withdrawal reservation/refund arithmetic use PostgreSQL numeric operations instead of JavaScript floating-point balance calculations.</li>
 <li>Migrations 014 and 015 are included in the server startup migration sequence.</li>
 </ul>
-<p>These changes are committed on <code>feature/phase-0-foundation</code>. PostgreSQL migration execution, API integration tests, concurrency tests and end-to-end review are still required before production rollout.</p>
+<p>These changes are committed on <code>feature/phase-0-foundation</code>. The core deposit, withdrawal and transfer flows now post ledger entries in the same transaction as wallet changes. PostgreSQL migration execution, API integration tests, concurrency tests and end-to-end review are still required before production rollout.</p>
 <h2>8. Internal transfer hardening</h2>
 <ul>
 <li>Both sender and recipient wallet rows are locked in ascending user-id order, removing the previous caller-dependent lock ordering.</li>
@@ -109,5 +109,15 @@ ul,ol{padding-left:22px}li{margin:6px 0}.badge{font-size:11px;font-weight:800;le
 <li>The transfer and its audit event are committed atomically.</li>
 </ul>
 <p>Automated PostgreSQL concurrency and API integration tests are still required to validate opposite-direction transfers and retry behaviour against a real database.</p>
+<h2>9. Ledger posting integration</h2>
+<ul>
+<li>Internal transfer: debit sender liability and credit recipient liability after seeding any existing wallet balance into an unreconciled suspense offset.</li>
+<li>Approved deposit: debit platform asset and credit user liability in the same transaction as the wallet credit.</li>
+<li>Withdrawal request: debit user liability and credit withdrawal clearing in the same transaction as the wallet reservation.</li>
+<li>Withdrawal rejection: debit clearing and credit user liability while restoring the wallet amount.</li>
+<li>Withdrawal completion: debit clearing and credit platform asset only when the specific reservation exists, the platform asset ledger balance is sufficient, and an external transaction id is provided.</li>
+<li>Ledger posting uses exact decimal strings, per-asset balancing, scoped idempotency, append-only entries and audit events.</li>
+</ul>
+<p>Opening balances are offset to an UNVERIFIED suspense account. This is an accounting migration aid, not proof that platform reserves exist. Staking, margin, OTC, DEX, gamification and other wallet-mutating features remain outside this initial ledger integration and must be connected before the ledger is the complete product-wide balance source.</p>
 <footer>NextGen Crypto · Wallet lifecycle review · Phase 0 · Static source analysis</footer>
 </main></body></html>
