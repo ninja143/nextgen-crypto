@@ -79,7 +79,7 @@ const isPositiveDecimalAmount = (value) => {
 
 const isPositiveWalletAmount = (value) => {
   const raw = String(value ?? '').trim();
-  return /^(0|[1-9]\\d{0,19})(\\.\\d{1,8})?$/.test(raw) && isPositiveDecimalAmount(raw);
+  return /^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(raw) && isPositiveDecimalAmount(raw);
 };
 
 // CORS — allow the CRA dev origin (and any FRONTEND_URL) to call the API
