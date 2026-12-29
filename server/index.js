@@ -6343,6 +6343,7 @@ async function start() {
   liquidityRouter.onPriceUpdate = (symbol, priceData) => {
     const pair = normalizeMarketPair(symbol, SUPPORTED_PAIRS);
     if (!pair) return;
+    smartOrderRouter.setReferencePrice(pair.split('/')[0], priceData.midPrice ?? priceData.price);
     broadcastPriceUpdate(io, pair, priceData);
     publishMarketData({ pair, quote: priceData });
   };
@@ -6435,6 +6436,9 @@ async function start() {
     'ETH/USDT': 3450.25,
     'BNB/USDT': 595.30,
   };
+  Object.entries(PRICE_FEED).forEach(([pair, price]) => {
+    smartOrderRouter.setReferencePrice(pair.split('/')[0], price);
+  });
 
   app.get('/api/v1/markets/quotes', (_req, res) => {
     res.status(200).json({
@@ -6525,6 +6529,7 @@ async function start() {
     for (const pair of Object.keys(PRICE_FEED)) {
       const drift = (Math.random() - 0.5) * 0.004; // ±0.2%
       PRICE_FEED[pair] = Number((PRICE_FEED[pair] * (1 + drift)).toFixed(2));
+      smartOrderRouter.setReferencePrice(pair.split('/')[0], PRICE_FEED[pair]);
     }
     priceNsp.to('ticker').emit('tick', Object.entries(PRICE_FEED).map(([pair, price]) => ({ pair, price })));
 
