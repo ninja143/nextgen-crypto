@@ -21,7 +21,7 @@ export default function ProgressiveCustody() {
   const [form, setForm] = useState({
     smartWalletAddress: '',
     recoveryContacts: '',
-    recoveryThreshold: 2,
+    recoveryThreshold: 0,
     withdrawalAllowlist: '',
     timelockSeconds: 3600
   });
@@ -40,7 +40,7 @@ export default function ProgressiveCustody() {
       setForm({
         smartWalletAddress: current.smart_wallet_address || '',
         recoveryContacts: (current.recovery_contacts || []).join(', '),
-        recoveryThreshold: current.recovery_threshold || 2,
+        recoveryThreshold: current.recovery_threshold ?? 0,
         withdrawalAllowlist: (current.withdrawal_allowlist || []).join('\n'),
         timelockSeconds: current.timelock_seconds ?? 3600
       });
