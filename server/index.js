@@ -5531,8 +5531,12 @@ app.get('/api/v1/multisig/vaults/:id', auth, async (req, res) => {
     const vaultId = Number(req.params.id);
 
     const { rows: [vault] } = await query(
-      `SELECT * FROM multi_sig_vaults WHERE id = $1`,
-      [vaultId]
+      `SELECT v.* FROM multi_sig_vaults v
+       WHERE v.id = $1
+         AND (v.owner_id = $2 OR EXISTS (
+           SELECT 1 FROM multi_sig_signers s WHERE s.vault_id = v.id AND s.user_id = $2
+         ))`,
+      [vaultId, userId]
     );
     if (!vault) {
       return res.status(404).json({ status: 'error', message: { error: 'Vault not found' } });
@@ -5571,7 +5575,7 @@ app.get('/api/v1/multisig/proposals', auth, async (req, res) => {
             WHERE s = $1::text
           )
        ORDER BY p.created_at DESC LIMIT 50`,
-      [userId, userId]
+      [String(userId)]
     );
     res.status(200).json({ status: 'success', data: rows });
   } catch (err) {
@@ -5774,31 +5778,56 @@ app.post('/api/v1/multisig/proposals/:id/sign', auth, async (req, res) => {
   }
 });
 
-// POST /api/v1/multisig/proposals/:id/reject — owner or initiator cancels
+// POST /api/v1/multisig/proposals/:id/reject — cancel a proposal before external execution
 app.post('/api/v1/multisig/proposals/:id/reject', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const proposalId = Number(req.params.id);
+  const userId = Number(req.user.id);
+  const proposalId = Number(req.params.id);
+  const client = await pool.connect();
 
-    const { rows: [proposal] } = await query(
-      `SELECT p.*, v.owner_id FROM multi_sig_proposals p JOIN multi_sig_vaults v ON v.id = p.vault_id WHERE p.id = $1`,
+  try {
+    if (!Number.isSafeInteger(proposalId) || proposalId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid proposal id' } });
+    }
+
+    await client.query('BEGIN');
+    const { rows: [proposal] } = await client.query(
+      `SELECT p.*, v.owner_id
+       FROM multi_sig_proposals p
+       JOIN multi_sig_vaults v ON v.id = p.vault_id
+       WHERE p.id = $1
+       FOR UPDATE OF p`,
       [proposalId]
     );
     if (!proposal) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ status: 'error', message: { error: 'Proposal not found' } });
     }
     if (userId !== Number(proposal.initiator_id) && userId !== Number(proposal.owner_id)) {
+      await client.query('ROLLBACK');
       return res.status(403).json({ status: 'error', message: { error: 'Only the initiator or vault owner may reject' } });
     }
-    if (proposal.status !== 'pending') {
+    if (!['pending', 'ready'].includes(proposal.status)) {
+      await client.query('ROLLBACK');
       return res.status(400).json({ status: 'error', message: { error: `Proposal is ${proposal.status}, cannot reject` } });
     }
 
-    await query(`UPDATE multi_sig_proposals SET status = 'rejected', updated_at = NOW() WHERE id = $1`, [proposalId]);
-    res.status(200).json({ status: 'success', data: { proposalId, status: 'rejected' } });
+    await client.query(
+      `UPDATE multi_sig_proposals SET status = 'rejected', updated_at = NOW() WHERE id = $1`,
+      [proposalId]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'MULTISIG_PROPOSAL_REJECTED', $2, $3)`,
+      [userId, JSON.stringify({ proposal_id: proposalId, payload_hash: proposal.payload_hash }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', data: { proposalId, status: 'rejected', executed: false } });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('Reject multisig proposal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to reject proposal' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to reject proposal' } });
+  } finally {
+    client.release();
   }
 });
 
