@@ -3,7 +3,7 @@ import defaultPool from '../../database/connections/database.js';
 
 const SCALE = 18n;
 const UNIT = 10n ** SCALE;
-const DECIMAL_PATTERN = /^(0|[1-9]\\d*)(?:\\.(\\d{1,18}))?$/;
+const DECIMAL_PATTERN = /^(0|[1-9]\d*)(?:\.(\d{1,18}))?$/;
 
 export class LedgerValidationError extends Error {
   constructor(message) {
@@ -14,8 +14,8 @@ export class LedgerValidationError extends Error {
 }
 
 const toAtomicUnits = (value) => {
-  if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'bigint') {
-    throw new LedgerValidationError('Ledger amounts must be decimal strings or numbers');
+  if (typeof value !== 'string') {
+    throw new LedgerValidationError('Ledger amounts must be supplied as decimal strings');
   }
 
   const raw = String(value);
