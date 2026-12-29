@@ -19,6 +19,12 @@ import {
 import axios from '../utils/axios';
 import Page from '../components/Page';
 
+const allocationStatusColor = (status) => {
+  if (status === 'ACTIVE') return 'success';
+  if (status === 'REVOKED') return 'error';
+  return 'default';
+};
+
 const initialForm = {
   strategyId: '',
   allocationAmount: '1000',
@@ -129,7 +135,7 @@ export default function StrategyAllocations() {
                       <TableCell>{item.max_exposure}</TableCell>
                       <TableCell>{item.max_drawdown_pct}%</TableCell>
                       <TableCell>{item.max_correlation}</TableCell>
-                      <TableCell><Chip size="small" label={item.status} color={item.status === 'ACTIVE' ? 'success' : item.status === 'REVOKED' ? 'error' : 'default'} /></TableCell>
+                      <TableCell><Chip size="small" label={item.status} color={allocationStatusColor(item.status)} /></TableCell>
                       <TableCell>
                         {item.status !== 'REVOKED' && (
                           <Box sx={{ display: 'flex', gap: 0.5 }}>
