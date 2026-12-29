@@ -18,23 +18,26 @@ import * as serviceWorkerRegistration from './serviceWorkerRegistration';
 import reportWebVitals from './reportWebVitals';
 import store from './redux/store';
 import { AuthProvider } from './contexts/JWTContext';
+import telemetry from './telemetry';
 
 // ----------------------------------------------------------------------
 
 ReactDOM.render(
   <StrictMode>
     <HelmetProvider>
-      <ReduxProvider store={store}>
-        <SettingsProvider>
-          <CollapseDrawerProvider>
-            <BrowserRouter>
-              <AuthProvider>
-                <App />
-              </AuthProvider>
-            </BrowserRouter>
-          </CollapseDrawerProvider>
-        </SettingsProvider>
-      </ReduxProvider>
+      <telemetry.ErrorBoundary>
+        <ReduxProvider store={store}>
+          <SettingsProvider>
+            <CollapseDrawerProvider>
+              <BrowserRouter>
+                <AuthProvider>
+                  <App />
+                </AuthProvider>
+              </BrowserRouter>
+            </CollapseDrawerProvider>
+          </SettingsProvider>
+        </ReduxProvider>
+      </telemetry.ErrorBoundary>
     </HelmetProvider>
   </StrictMode>,
   document.getElementById('root')
