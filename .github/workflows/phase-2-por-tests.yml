@@ -68,11 +68,11 @@ jobs:
         with:
           name: formatted-ui-${{ github.run_id }}
           path: |
-      src/layouts/dashboard/SidebarConfig.js
-      src/pages/ExecutionTransparency.js
-      src/pages/ZKPProofOfReserves.js
-      src/routes/index.js
-      src/routes/paths.js
+            src/layouts/dashboard/SidebarConfig.js
+            src/pages/ExecutionTransparency.js
+            src/pages/ZKPProofOfReserves.js
+            src/routes/index.js
+            src/routes/paths.js
 
       - name: Build frontend
         run: npm run build
