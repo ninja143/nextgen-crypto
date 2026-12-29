@@ -19,7 +19,8 @@
     "lint": "eslint --ext .js,.jsx ./src",
     "lint:fix": "eslint --fix --ext .js,.jsx ./src",
     "test:por": "node --test server/services/proofOfReserves/merkle.test.js",
-    "verify:por": "node scripts/verify-por-proof.js"
+    "verify:por": "node scripts/verify-por-proof.js",
+    "test:transparency": "node --test server/services/transparency/liquidationSimulator.test.js"
   },
   "config-overrides-path": "./config-overrides.cjs",
   "dependencies": {
