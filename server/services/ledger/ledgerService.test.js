@@ -115,3 +115,28 @@ test('rejects invalid account ids and entry sides', () => {
     /not balanced/
   );
 });
+
+test('hashes object metadata independently of key insertion order', () => {
+  const first = validateLedgerTransaction({
+    ...balancedInput,
+    metadata: { source: 'api', details: { request: 'web', version: 1 } }
+  });
+  const second = validateLedgerTransaction({
+    ...balancedInput,
+    metadata: { details: { version: 1, request: 'web' }, source: 'api' }
+  });
+  assert.equal(first.requestHash, second.requestHash);
+});
+
+test('rejects amounts larger than the database numeric precision', () => {
+  assert.throws(
+    () => validateLedgerTransaction({
+      ...balancedInput,
+      entries: [
+        { accountId: 10, side: 'DEBIT', assetCode: 'USDT', amount: '123456789012345678901' },
+        { accountId: 20, side: 'CREDIT', assetCode: 'USDT', amount: '123456789012345678901' }
+      ]
+    }),
+    /20 whole-number digits/
+  );
+});
