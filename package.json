@@ -18,7 +18,7 @@
     "test": "react-app-rewired test",
     "lint": "eslint --ext .js,.jsx ./src",
     "lint:fix": "eslint --fix --ext .js,.jsx ./src",
-    "test:compliance": "node --test server/middleware/apiKeyAuth.test.js server/services/compliance/transactionMonitoring.test.js"
+    "test:compliance": "node --test server/middleware/apiKeyAuth.test.js server/services/compliance/transactionMonitoring.test.js server/services/compliance/kycProvider.test.js"
   },
   "config-overrides-path": "./config-overrides.cjs",
   "dependencies": {
