@@ -51,6 +51,19 @@ code{font-family:ui-monospace,monospace;background:#eef2f7;padding:2px 5px;borde
 </tbody></table>
 </section>
 <section>
+<h2>Implemented execution transparency dashboard</h2>
+<table><thead><tr><th>Endpoint</th><th>Purpose</th><th>Limit</th></tr></thead><tbody>
+<tr><td><code>GET /api/v1/transparency/executions</code></td><td>Authenticated order history with filters, fills and any recorded routing evidence.</td><td>25 default / 100 max per page</td></tr>
+<tr><td><code>GET /api/v1/transparency/executions/export</code></td><td>CSV export using the same user-scoped filters.</td><td>5,000 rows per export</td></tr>
+<tr><td><code>GET /api/v1/transparency/margin-health</code></td><td>Read stored collateral and position data.</td><td>Explicitly unvalued without live mark prices</td></tr>
+<tr><td><code>POST /api/v1/transparency/margin-health/snapshots</code></td><td>Persist a point-in-time margin account/position snapshot.</td><td>Stored values only; not a solvency assertion</td></tr>
+<tr><td><code>GET /api/v1/transparency/margin-health/history</code></td><td>Read the user's saved margin history.</td><td>Latest 50 snapshots</td></tr>
+<tr><td><code>POST /api/v1/transparency/liquidation-simulator</code></td><td>Calculate a simplified long/short liquidation scenario.</td><td>Scenario only; no live position is read or changed</td></tr>
+</tbody></table>
+<p>The new dashboard is available at <code>/en-US/execution-transparency</code>. It provides execution filters, pagination, CSV export, stored margin snapshots and a liquidation scenario calculator. Legacy orders without an explicit route audit record are labelled as such rather than being assigned a fabricated venue decision.</p>
+<p>Margin snapshots are marked <code>UNVALUED</code> because there is no verified mark-price and collateral valuation feed in this phase. The liquidation simulator excludes funding, fee schedules, tiered maintenance brackets and cross-collateral offsets; its output is labelled as a simplified estimate.</p>
+</section>
+<section>
 <h2>Implemented persisted proof workflow</h2>
 <table><thead><tr><th>Endpoint / tool</th><th>Purpose</th><th>Access</th></tr></thead><tbody>
 <tr><td><code>POST /api/v1/admin/por/snapshots</code></td><td>Build and persist a new liability snapshot and Merkle root.</td><td>Admin only</td></tr>
