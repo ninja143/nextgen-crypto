@@ -17,7 +17,8 @@
     "build": "react-app-rewired build",
     "test": "react-app-rewired test",
     "lint": "eslint --ext .js,.jsx ./src",
-    "lint:fix": "eslint --fix --ext .js,.jsx ./src"
+    "lint:fix": "eslint --fix --ext .js,.jsx ./src",
+    "test:agent": "node --test server/services/agents/intentPolicy.test.js"
   },
   "config-overrides-path": "./config-overrides.cjs",
   "dependencies": {
