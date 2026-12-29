@@ -6,6 +6,7 @@ import express from 'express';
 import http from 'http';
 import cors from 'cors';
 import { Server as SocketIOServer } from 'socket.io';
+import { createSubscriptionPolicy, extractSocketToken, normalizeMarketPair } from './realtime/socketSecurity.js';
 import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
@@ -64,6 +65,7 @@ redis.on('error', (err) => {
 
 // ── PostgreSQL init ────────────────────────────────────────────────
 const app = express();
+let executionNamespace = null;
 
 // CORS — allow the CRA dev origin (and any FRONTEND_URL) to call the API
 app.use(
@@ -3342,6 +3344,19 @@ app.post('/api/v1/orders', auth, async (req, res) => {
 
     const order = await createOrder(userId, { pair, side, type, price, amount });
 
+    if (executionNamespace) {
+      executionNamespace.to(`user:${userId}`).volatile.emit('execution:report', {
+        order_id: order.id,
+        pair: order.pair,
+        side: order.side,
+        type: order.type,
+        status: order.status,
+        price: order.price,
+        amount: order.amount,
+        created_at: order.created_at || new Date().toISOString()
+      });
+    }
+
     if (order.status === 'FILLED') {
       notifyMobileUser(userId, 'order_filled', 'Order filled', `${String(order.side).toUpperCase()} ${order.amount} ${order.pair} @ ${order.price}`);
     } else {
@@ -6023,7 +6038,7 @@ async function start() {
   const port = Number(process.env.PORT) || 5001;
   const server = http.createServer(app);
 
-  // ── WebSocket (Socket.io) ─────────────────────────────────────────
+  // ── WebSocket transport and authenticated channels ─────────────────
   const io = new SocketIOServer(server, {
     cors: {
       origin: process.env.FRONTEND_URL || 'http://localhost:3000',
@@ -6031,73 +6046,132 @@ async function start() {
       credentials: true,
     },
     path: '/socket.io',
+    pingInterval: 25000,
+    pingTimeout: 20000,
+    connectTimeout: 10000,
+    maxHttpBufferSize: 1e6,
+    perMessageDeflate: false,
+    connectionStateRecovery: {
+      maxDisconnectionDuration: 120000,
+      skipMiddlewares: false
+    }
   });
 
-  // ── Liquidity Router price streaming ──────────────────────────────
-  liquidityRouter.onPriceUpdate = (symbol, priceData) => {
-    broadcastPriceUpdate(io, symbol, priceData);
+  const authenticateSocket = (socket, next) => {
+    try {
+      const token = extractSocketToken(socket.handshake);
+      if (!token) return next(new Error('Authentication required'));
+      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      const userId = Number(decoded.id);
+      if (!Number.isSafeInteger(userId) || userId <= 0) return next(new Error('Invalid socket identity'));
+      socket.userId = userId;
+      socket.role = decoded.role;
+      return next();
+    } catch {
+      return next(new Error('Invalid or expired token'));
+    }
   };
 
-  // Helper to broadcast price updates to all subscribers
+  io.use(authenticateSocket);
+
+  const subscriptionPolicy = createSubscriptionPolicy({ maxSubscriptions: 10, minIntervalMs: 100 });
+
+  // ── Liquidity Router price streaming ──────────────────────────────
+  let marketDataPublisher = null;
+  let marketDataSubscriber = null;
+  let marketDataNamespace = null;
+
   const broadcastPriceUpdate = (ioInstance, symbol, priceData) => {
-    ioInstance.to(`price-${symbol}`).emit('price-update', {
+    ioInstance.to(`price-${symbol}`).volatile.emit('price-update', {
       symbol,
       ...priceData,
       timestamp: Date.now(),
     });
   };
 
-  // ── WebSocket event handlers ─────────────────────────────────────
-  io.on('connection', (socket) => {
-    console.log('WebSocket client connected:', socket.id);
+  const publishMarketData = (update) => {
+    const pair = normalizeMarketPair(update?.pair, SUPPORTED_PAIRS);
+    if (!pair || !marketDataNamespace) return;
 
-    socket.on('join-price-room', (symbol) => {
-      socket.join(`price-${symbol}`);
-      console.log(`Client joined price room for ${symbol}`);
-    });
-
-    socket.on('leave-price-room', (symbol) => {
-      socket.leave(`price-${symbol}`);
-      console.log(`Client left price room for ${symbol}`);
-    });
-
-    socket.on('disconnect', () => {
-      console.log('WebSocket client disconnected:', socket.id);
-    });
-  });
-
-  // Authenticate socket connections via JWT query param ?token=...
-  io.use((socket, next) => {
-    try {
-      const token = socket.handshake.query.token || socket.handshake.auth?.token;
-      if (!token) return next(new Error('Authentication required'));
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      socket.userId = decoded.id;
-      socket.role = decoded.role;
-      next();
-    } catch {
-      next(new Error('Invalid or expired token'));
+    const payload = { ...update, pair, timestamp: Date.now() };
+    if (marketDataPublisher && marketDataSubscriber) {
+      marketDataPublisher.publish('nextgen:market-data', JSON.stringify(payload)).catch((err) => {
+        console.warn('Market data publish failed; using local delivery:', err.message);
+        marketDataNamespace.to(`market:${pair}`).volatile.emit('market:update', payload);
+      });
+      return;
     }
+    marketDataNamespace.to(`market:${pair}`).volatile.emit('market:update', payload);
+  };
+
+  liquidityRouter.onPriceUpdate = (symbol, priceData) => {
+    const pair = normalizeMarketPair(symbol, SUPPORTED_PAIRS);
+    if (!pair) return;
+    broadcastPriceUpdate(io, pair, priceData);
+    publishMarketData({ pair, quote: priceData });
+  };
+
+  // ── Default namespace compatibility channel ───────────────────────
+  io.on('connection', (socket) => {
+    socket.on('join-price-room', (value) => {
+      const pair = normalizeMarketPair(value, SUPPORTED_PAIRS);
+      if (!pair) {
+        socket.emit('subscription:error', { code: 'INVALID_PAIR', message: 'Unsupported market pair' });
+        return;
+      }
+      const decision = subscriptionPolicy(socket, pair);
+      if (!decision.allowed) {
+        socket.emit('subscription:error', { code: decision.reason, message: 'Subscription limit reached; slow down or unsubscribe' });
+        return;
+      }
+      socket.join(`price-${pair}`);
+    });
+
+    socket.on('leave-price-room', (value) => {
+      const pair = normalizeMarketPair(value, SUPPORTED_PAIRS);
+      if (!pair) return;
+      socket.leave(`price-${pair}`);
+      socket.data.marketSubscriptions?.delete(pair);
+    });
   });
 
-  // Order book namespace — clients subscribe to a trading pair
+  // ── Order book namespace ──────────────────────────────────────────
   const nsp = io.of('/orderbook');
+  nsp.use(authenticateSocket);
 
   nsp.on('connection', (socket) => {
     let currentPair = null;
 
-    socket.on('subscribe', (pair) => {
-      if (currentPair) socket.leave(currentPair);
+    socket.on('subscribe', (value, acknowledge) => {
+      const pair = normalizeMarketPair(typeof value === 'string' ? value : value?.pair, SUPPORTED_PAIRS);
+      if (!pair) {
+        socket.emit('subscription:error', { code: 'INVALID_PAIR', message: 'Unsupported market pair' });
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: 'INVALID_PAIR' });
+        return;
+      }
+
+      const decision = subscriptionPolicy(socket, pair);
+      if (!decision.allowed) {
+        socket.emit('subscription:error', { code: decision.reason, message: 'Subscription limit reached; slow down or unsubscribe' });
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: decision.reason });
+        return;
+      }
+
+      if (currentPair && currentPair !== pair) {
+        socket.leave(currentPair);
+        socket.data.marketSubscriptions?.delete(currentPair);
+      }
       currentPair = pair;
       socket.join(pair);
-      // Send latest snapshot immediately
       const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
-      socket.emit('snapshot', { pair, bids: book.bids, asks: book.asks });
+      socket.emit('snapshot', { pair, bids: book.bids, asks: book.asks, timestamp: Date.now() });
+      if (typeof acknowledge === 'function') acknowledge({ ok: true, pair });
     });
 
     socket.on('unsubscribe', () => {
       if (currentPair) {
         socket.leave(currentPair);
+        socket.data.marketSubscriptions?.delete(currentPair);
         currentPair = null;
       }
     });
@@ -6107,10 +6181,9 @@ async function start() {
     });
   });
 
-  // Broadcast order book update to all subscribers of a pair
   const broadcastOrderBook = (pair) => {
     const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
-    nsp.to(pair).emit('update', {
+    nsp.to(pair).volatile.emit('update', {
       pair,
       bids: book.bids.slice().sort((a, b) => b[0] - a[0]).slice(0, 10).map(([p, a]) => [Number(p).toFixed(8), Number(a).toFixed(4)]),
       asks: book.asks.slice().sort((a, b) => a[0] - b[0]).slice(0, 10).map(([p, a]) => [Number(p).toFixed(8), Number(a).toFixed(4)]),
@@ -6118,15 +6191,15 @@ async function start() {
     });
   };
 
-  // Price feed namespace — simulated ticker updates
+  // ── Price feed namespace ──────────────────────────────────────────
   const priceNsp = io.of('/prices');
+  priceNsp.use(authenticateSocket);
   const PRICE_FEED = {
     'BTC/USDT': 97250.50,
     'ETH/USDT': 3450.25,
     'BNB/USDT': 595.30,
   };
 
-  // Public REST quotes — mirrors the live PRICE_FEED for clients without sockets (e.g. mobile)
   app.get('/api/v1/markets/quotes', (_req, res) => {
     res.status(200).json({
       status: 'success',
@@ -6140,6 +6213,77 @@ async function start() {
     socket.join('ticker');
   });
 
+  // ── Canonical market-data namespace ───────────────────────────────
+  marketDataNamespace = io.of('/market-data');
+  marketDataNamespace.use(authenticateSocket);
+
+  marketDataNamespace.on('connection', (socket) => {
+    socket.on('market:subscribe', (value, acknowledge) => {
+      const pair = normalizeMarketPair(typeof value === 'string' ? value : value?.pair, SUPPORTED_PAIRS);
+      if (!pair) {
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: 'INVALID_PAIR' });
+        socket.emit('market:error', { code: 'INVALID_PAIR', message: 'Unsupported market pair' });
+        return;
+      }
+
+      const decision = subscriptionPolicy(socket, pair);
+      if (!decision.allowed) {
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: decision.reason });
+        socket.emit('market:error', { code: decision.reason, message: 'Subscription limit reached; slow down or unsubscribe' });
+        return;
+      }
+
+      socket.join(`market:${pair}`);
+      const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
+      socket.emit('market:snapshot', {
+        pair,
+        quote: { price: PRICE_FEED[pair] ?? null },
+        orderbook: { bids: book.bids, asks: book.asks },
+        timestamp: Date.now()
+      });
+      if (typeof acknowledge === 'function') acknowledge({ ok: true, pair });
+    });
+
+    socket.on('market:unsubscribe', (value) => {
+      const pair = normalizeMarketPair(typeof value === 'string' ? value : value?.pair, SUPPORTED_PAIRS);
+      if (!pair) return;
+      socket.leave(`market:${pair}`);
+      socket.data.marketSubscriptions?.delete(pair);
+    });
+  });
+
+  // Private execution reports are always scoped to the authenticated user.
+  executionNamespace = io.of('/execution');
+  executionNamespace.use(authenticateSocket);
+  executionNamespace.on('connection', (socket) => {
+    socket.join(`user:${socket.userId}`);
+    socket.emit('execution:ready', { user_id: socket.userId, timestamp: Date.now() });
+  });
+
+  // Redis Pub/Sub fans market events out to sockets connected to every app instance.
+  try {
+    marketDataPublisher = redis.duplicate();
+    marketDataSubscriber = redis.duplicate();
+    await Promise.all([marketDataPublisher.connect(), marketDataSubscriber.connect()]);
+    await marketDataSubscriber.subscribe('nextgen:market-data');
+    marketDataSubscriber.on('message', (channel, rawMessage) => {
+      if (channel !== 'nextgen:market-data') return;
+      try {
+        const update = JSON.parse(rawMessage);
+        const pair = normalizeMarketPair(update?.pair, SUPPORTED_PAIRS);
+        if (pair) marketDataNamespace.to(`market:${pair}`).volatile.emit('market:update', update);
+      } catch {
+        console.warn('Ignoring malformed market data pub/sub message');
+      }
+    });
+  } catch (err) {
+    if (marketDataPublisher) marketDataPublisher.disconnect();
+    if (marketDataSubscriber) marketDataSubscriber.disconnect();
+    marketDataPublisher = null;
+    marketDataSubscriber = null;
+    console.warn('Market data Redis Pub/Sub unavailable; using local socket delivery:', err.message);
+  }
+
   // Simulate price ticks every 2 seconds
   setInterval(async () => {
     for (const pair of Object.keys(PRICE_FEED)) {
@@ -6147,6 +6291,15 @@ async function start() {
       PRICE_FEED[pair] = Number((PRICE_FEED[pair] * (1 + drift)).toFixed(2));
     }
     priceNsp.to('ticker').emit('tick', Object.entries(PRICE_FEED).map(([pair, price]) => ({ pair, price })));
+
+    for (const pair of Object.keys(PRICE_FEED)) {
+      const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
+      publishMarketData({
+        pair,
+        quote: { price: PRICE_FEED[pair] },
+        orderbook: { bids: book.bids, asks: book.asks }
+      });
+    }
 
     // Evaluate stop / trailing-stop triggers against latest mark prices
     for (const pair of Object.keys(PRICE_FEED)) {
