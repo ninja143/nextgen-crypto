@@ -3646,7 +3646,7 @@ app.post('/api/v1/kyc/documents', auth, async (req, res) => {
       requestedTier,
       documentTypes: [docType],
       filePath: typeof filePath === 'string' && filePath.length <= 255 ? filePath : null,
-      metadata: { ip: req.ip, document_metadata: metadata }
+      metadata: { ip: req.ip }
     });
     return res.status(202).json({
       status: 'success',
