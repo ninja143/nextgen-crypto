@@ -4,7 +4,7 @@ export const extractSocketToken = (handshake = {}) => {
 
   const authorization = handshake.headers?.authorization;
   if (typeof authorization === 'string') {
-    const match = authorization.match(/^Bearer\\s+(.+)$/i);
+    const match = authorization.match(/^Bearer\s+(.+)$/i);
     if (match) return match[1].trim();
   }
 
