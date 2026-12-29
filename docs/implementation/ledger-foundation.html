@@ -43,7 +43,7 @@
       <li>Posted entries are immutable. Corrections use compensating transactions, never edits.</li>
       <li>Posting, idempotency completion and the business-state transition must commit atomically.</li>
       <li>Reusing an idempotency key with a different request hash must be rejected.</li>
-      <li>Wallet JSON balances are not yet derived from this ledger and remain the existing application balance store.</li>
+      <li>Wallet JSON balances remain the application balance store; the ledger is an atomic accounting record for the integrated core wallet flows, not yet the sole balance source of truth.</li>
     </ul>
   </section>
   <section>
@@ -68,17 +68,27 @@
       <tr><td><code>audit_events</code></td><td>Operational audit trail</td><td>Actor/resource indexes and append-oriented event model</td></tr>
     </tbody></table>
   </section>
+  <section>
+    <h2>Core wallet integration</h2>
+    <ul>
+      <li>Internal transfers debit the sender liability and credit the recipient liability in the same database transaction as both wallet balance updates.</li>
+      <li>Admin-approved deposits debit the platform asset account and credit the user's liability account atomically with the wallet credit.</li>
+      <li>Withdrawal requests reserve funds by debiting user liability and crediting withdrawal clearing; rejection reverses the reservation, while completion debits clearing and credits platform assets.</li>
+      <li>Withdrawal settlement requires a transaction-specific posted reservation, sufficient platform asset ledger balance and an external transaction id. The application does not broadcast blockchain transactions.</li>
+      <li>Existing wallet balances are seeded once as debit to an opening-balance suspense account and credit to the user liability. These opening balances are explicitly marked UNVERIFIED until reconciled against independently confirmed platform assets.</li>
+    </ul>
+  </section>
   <aside class="callout">
-    <h2>Not yet enabled for funds movement</h2>
-    <p>This migration does not create opening balances, post ledger entries, reconcile legacy wallet balances, or change deposit, withdrawal, transfer or staking endpoints. No customer funds are moved by applying this schema. Those integrations require transaction-level tests, reconciliation, concurrency tests and an explicit rollout decision.</p>
+    <h2>Integration boundary</h2>
+    <p>The wallet JSONB balances remain the current application balance store. This ledger is an atomic accounting record for deposits, withdrawals and internal transfers; it is not yet the sole balance source of truth. Staking, margin, OTC, DEX, gamification, subaccount and other legacy wallet-mutating paths still require ledger integration before the ledger can be treated as complete across the product. No database was modified while preparing these changes.</p>
   </aside>
   <aside class="callout safe">
     <h2>Verification still required</h2>
     <ul>
-      <li>Apply migration 014 against a disposable PostgreSQL database and verify idempotent re-run behaviour.</li>
+      <li>Apply migrations 014 and 015 against a disposable PostgreSQL database and verify idempotent re-run behaviour.</li>
       <li>Verify append-only trigger behaviour for both UPDATE and DELETE.</li>
-      <li>Test balanced and unbalanced posting attempts in the forthcoming ledger service.</li>
-      <li>Test duplicate and conflicting idempotency keys under concurrent requests.</li>
+      <li>Test balanced and unbalanced posting attempts in the implemented ledger posting service.</li>
+      <li>Test duplicate and conflicting idempotency keys under concurrent requests, including concurrent wallet transfers.</li>
       <li>Review migration ordering against every supported deployment path.</li>
     </ul>
   </aside>
