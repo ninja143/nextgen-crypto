@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { LedgerValidationError, ledgerInternals, validateLedgerTransaction } from './ledgerService.js';
+import { LedgerValidationError, ledgerInternals, validateLedgerTransaction } from './ledgerValidation.js';
 
 const balancedInput = {
   transactionRef: 'ledger-test-001',
