@@ -3754,13 +3754,12 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
   const client = await pool.connect();
   try {
     const withdrawalId = Number(req.params.id);
-    const { status: newStatus } = req.body;
-    if (!newStatus || !['COMPLETED', 'REJECTED'].includes(newStatus)) {
-      return res.status(400).json({ status: 'error', message: { error: "status must be 'COMPLETED' or 'REJECTED'" } });
+    const { status: newStatus, txid } = req.body || {};
+    if (!Number.isSafeInteger(withdrawalId) || withdrawalId <= 0 || !['COMPLETED', 'REJECTED'].includes(newStatus)) {
+      return res.status(400).json({ status: 'error', message: { error: "A valid withdrawal id and status 'COMPLETED' or 'REJECTED' are required" } });
     }
 
     await client.query('BEGIN');
-
     const { rows: [withdrawal] } = await client.query(
       `SELECT * FROM transactions WHERE id = $1 AND type = 'WITHDRAWAL' FOR UPDATE`,
       [withdrawalId]
@@ -3773,33 +3772,60 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(400).json({ status: 'error', message: { error: 'Withdrawal already processed' } });
     }
+    if (withdrawal.available_at && new Date(withdrawal.available_at) > new Date()) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        status: 'error',
+        message: { error: 'Withdrawal timelock has not elapsed', available_at: withdrawal.available_at }
+      });
+    }
+    if (newStatus === 'COMPLETED' && withdrawal.withdrawal_policy_snapshot
+      && (!txid || typeof txid !== 'string' || txid.trim().length < 10 || txid.trim().length > 255)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'A valid external transaction id is required to complete this withdrawal' } });
+    }
 
     await client.query(
-      `UPDATE transactions SET status = $1, updated_at = NOW() WHERE id = $2`,
-      [newStatus, withdrawalId]
+      `UPDATE transactions
+       SET status = $1, txid = CASE WHEN $2 IS NULL THEN txid ELSE $2 END, updated_at = NOW()
+       WHERE id = $3`,
+      [newStatus, typeof txid === 'string' ? txid.trim() : null, withdrawalId]
     );
 
-    if (newStatus === 'REJECTED') {
+    const metadata = typeof withdrawal.metadata === 'object' && withdrawal.metadata ? withdrawal.metadata : {};
+    if (newStatus === 'REJECTED' && metadata.funds_reserved === true) {
       const { rows: [wallet] } = await client.query(
         `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
         [withdrawal.user_id]
       );
-      if (wallet) {
-        const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-        await client.query(
-          `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-          [JSON.stringify({ ...balances, [withdrawal.coin]: Number((Number(balances[withdrawal.coin] || 0) + Number(withdrawal.amount)).toFixed(8)) }), withdrawal.user_id]
-        );
+      if (!wallet) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Reserved funds cannot be refunded because the wallet is missing' } });
       }
+      const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+      await client.query(
+        `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
+        [JSON.stringify({
+          ...balances,
+          [withdrawal.coin]: Number((Number(balances[withdrawal.coin] || 0) + Number(withdrawal.amount)).toFixed(8))
+        }), withdrawal.user_id]
+      );
     }
 
     await client.query(
-      `INSERT INTO audit_logs (user_id, action, details, created_at) VALUES ($1, 'WITHDRAWAL_REVIEWED', $2, NOW())`,
-      [withdrawal.user_id, JSON.stringify({ withdrawal_id: withdrawalId, decision: newStatus, reviewed_by: req.user.id })]
+      `INSERT INTO audit_logs (user_id, action, details, created_at)
+       VALUES ($1, 'WITHDRAWAL_REVIEWED', $2, NOW())`,
+      [withdrawal.user_id, JSON.stringify({
+        withdrawal_id: withdrawalId,
+        decision: newStatus,
+        reviewed_by: req.user.id,
+        txid: typeof txid === 'string' ? txid.trim() : null,
+        funds_refunded: newStatus === 'REJECTED' && metadata.funds_reserved === true
+      })]
     );
 
     await client.query('COMMIT');
-    return res.status(200).json({ status: 'success', message: { message: `Withdrawal ${newStatus.toLowerCase()}` } });
+    return res.status(200).json({ status: 'success', data: { id: withdrawalId, status: newStatus } });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('admin withdrawal review error:', err.message);
@@ -5250,7 +5276,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     const destination = typeof address === 'string' ? address.trim() : '';
 
     if (!/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
-      || !/^(0|[1-9]\\d{0,21})(\\.\\d{1,8})?$/.test(amountValue)
+      || !/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(amountValue)
       || Number(amountValue) <= 0) {
       return res.status(400).json({ status: 'error', message: { error: 'A valid asset and positive amount with up to 8 decimals are required' } });
     }
