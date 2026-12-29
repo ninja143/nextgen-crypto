@@ -31,7 +31,7 @@ export const ensureLedgerAccount = async (client, {
   );
   const { rows: [account] } = await client.query(
     `SELECT id, account_code, asset_code, account_type, user_id, is_active
-     FROM ledger_accounts WHERE account_code = $1 AND asset_code = $2 FOR SHARE`,
+     FROM ledger_accounts WHERE account_code = $1 AND asset_code = $2`,
     [code, asset]
   );
   if (!account || !account.is_active || account.account_type !== type
