@@ -44,6 +44,7 @@ export const PATH_DASHBOARD = {
     dexAggregator: path(ROOTS_DASHBOARD, '/dex-aggregator'),
     gamification: path(ROOTS_DASHBOARD, '/gamification'),
     insuranceFund: path(ROOTS_DASHBOARD, '/insurance-fund'),
+    institutional: path(ROOTS_DASHBOARD, '/institutional'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {

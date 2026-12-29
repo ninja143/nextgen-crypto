@@ -24,6 +24,7 @@ import { up as initializeOtcDesk } from './database/migrations/007_otc_desk.js';
 import { up as initializeDexAggregator } from './database/migrations/008_dex_aggregator.js';
 import { up as initializeGamification } from './database/migrations/009_gamification.js';
 import { up as initializeInsuranceFund } from './database/migrations/010_insurance_fund.js';
+import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -2496,6 +2497,418 @@ app.post('/api/v1/insurance-fund/withdraw', auth, isAdmin, async (req, res) => {
     await client.query('ROLLBACK');
     console.error('insurance fund withdrawal error:', err.message);
     res.status(500).json({ status: 'error', message: { error: 'Withdrawal failed' } });
+  } finally {
+    client.release();
+  }
+});
+
+// ── Institutional Sub-Accounts (Roadmap #25) ──────────────────────
+// Parent desk owned by a user + segregated child sub-accounts with RBAC roles.
+// ADMIN / TREASURY roles may move funds between sub-accounts; TRADER / VIEWER may not.
+// The desk owner's main wallet acts as PARENT for deposits and withdrawals.
+const INST_ROLES = ['ADMIN', 'TREASURY', 'TRADER', 'VIEWER'];
+const INST_MOVE_ROLES = ['ADMIN', 'TREASURY'];
+const INST_MAX_SUB_ACCOUNTS = 50;
+
+const parseJsonBalances = (raw) => {
+  if (raw == null) return {};
+  return typeof raw === 'object' ? raw : JSON.parse(raw || '{}');
+};
+
+const getOrCreateInstitutionalDesk = async (userId) => {
+  let { rows } = await query('SELECT * FROM institutional_desks WHERE user_id = $1', [userId]);
+  if (rows.length === 0) {
+    const { rows: userRows } = await query('SELECT name FROM users WHERE id = $1', [userId]);
+    const base = (userRows[0]?.name || 'INSTITUTIONAL').replace(/[^a-z0-9]/gi, '').slice(0, 10).toUpperCase() || 'INST';
+    await query(
+      'INSERT INTO institutional_desks (user_id, name, updated_at) VALUES ($1, $2, NOW())',
+      [userId, `${base} DESK`]
+    );
+    ({ rows } = await query('SELECT * FROM institutional_desks WHERE user_id = $1', [userId]));
+  }
+  return rows[0];
+};
+
+const generateSubAccountCode = async () => {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (let i = 0; i < 10; i++) {
+    let suffix = '';
+    for (let j = 0; j < 6; j++) suffix += chars[Math.floor(Math.random() * chars.length)];
+    const code = `SA-${suffix}`;
+    const { rows } = await query('SELECT 1 FROM institutional_sub_accounts WHERE code = $1', [code]);
+    if (rows.length === 0) return code;
+  }
+  throw new Error('Failed to generate a unique sub-account code');
+};
+
+// GET /api/v1/institutional — desk snapshot: sub-accounts, recent transfers, parent balances
+app.get('/api/v1/institutional', auth, async (req, res) => {
+  try {
+    const desk = await getOrCreateInstitutionalDesk(req.user.id);
+    const { rows: subs } = await query(
+      `SELECT s.*,
+              (SELECT COUNT(*) FROM institutional_transfers t
+               WHERE t.from_account_id = s.id OR t.to_account_id = s.id) AS transfer_count
+       FROM institutional_sub_accounts s
+       WHERE s.desk_id = $1
+       ORDER BY s.created_at DESC, s.id DESC`,
+      [desk.id]
+    );
+    const { rows: transfers } = await query(
+      'SELECT * FROM institutional_transfers WHERE desk_id = $1 ORDER BY created_at DESC LIMIT 50',
+      [desk.id]
+    );
+    const { rows: walletRows } = await query('SELECT balances FROM wallets WHERE user_id = $1', [req.user.id]);
+    const parentBalances = walletRows.length ? parseJsonBalances(walletRows[0].balances) : {};
+    res.json({
+      status: 'success',
+      data: {
+        desk: {
+          id: desk.id,
+          name: desk.name,
+          status: desk.status,
+          totalSubAccounts: Number(desk.total_sub_accounts),
+          createdAt: desk.created_at,
+          updatedAt: desk.updated_at
+        },
+        subAccounts: subs.map((s) => ({
+          id: s.id,
+          code: s.code,
+          label: s.label,
+          role: s.role,
+          balances: parseJsonBalances(s.balances),
+          status: s.status,
+          totalDeposited: s.total_deposited,
+          totalWithdrawn: s.total_withdrawn,
+          transferCount: s.transfer_count,
+          createdAt: s.created_at
+        })),
+        transfers: transfers.map((t) => ({
+          id: t.id,
+          action: t.from_code === 'PARENT' ? 'DEPOSIT' : t.to_code === 'PARENT' ? 'WITHDRAWAL' : 'BETWEEN',
+          fromCode: t.from_code,
+          toCode: t.to_code,
+          coin: t.coin,
+          amount: t.amount,
+          note: t.note,
+          actingAs: t.acting_as_code,
+          status: t.status,
+          createdAt: t.created_at
+        })),
+        parentBalances
+      }
+    });
+  } catch (err) {
+    console.error('institutional snapshot error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to load institutional desk' } });
+  }
+});
+
+// POST /api/v1/institutional/sub-accounts — create a segregated child account
+app.post('/api/v1/institutional/sub-accounts', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { label, role } = req.body;
+    if (!INST_ROLES.includes(role)) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: `role must be one of ${INST_ROLES.join(', ')}` }
+      });
+    }
+    const desk = await getOrCreateInstitutionalDesk(req.user.id);
+    await client.query('BEGIN');
+    const { rows: deskRows } = await client.query(
+      'SELECT * FROM institutional_desks WHERE id = $1 FOR UPDATE',
+      [desk.id]
+    );
+    const deskRow = deskRows[0];
+    if (!deskRow) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Institutional desk not found' } });
+    }
+    if (deskRow.status === 'SUSPENDED') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Desk is suspended' } });
+    }
+    const { rows: countRows } = await client.query(
+      'SELECT COUNT(*) AS n FROM institutional_sub_accounts WHERE desk_id = $1',
+      [desk.id]
+    );
+    if (Number(countRows[0].n) >= INST_MAX_SUB_ACCOUNTS) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        status: 'error',
+        message: { error: `Desk limit reached (${INST_MAX_SUB_ACCOUNTS} sub-accounts)` }
+      });
+    }
+    const code = await generateSubAccountCode();
+    const cleanLabel = String(label || '').trim().slice(0, 120) || code;
+    const { rows: [created] } = await client.query(
+      `INSERT INTO institutional_sub_accounts (desk_id, code, label, role, updated_at)
+       VALUES ($1, $2, $3, $4, NOW())
+       RETURNING *`,
+      [desk.id, code, cleanLabel, role]
+    );
+    await client.query(
+      'UPDATE institutional_desks SET total_sub_accounts = $1, updated_at = NOW() WHERE id = $2',
+      [Number(deskRow.total_sub_accounts) + 1, desk.id]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'INSTITUTIONAL_SUB_ACCOUNT_CREATE', JSON.stringify({ subAccountId: created.id, code, role }), req.ip]
+    );
+    await client.query('COMMIT');
+    res.status(201).json({
+      status: 'success',
+      data: { subAccount: { id: created.id, code: created.code, label: created.label, role: created.role, status: created.status } }
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('institutional sub-account create error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to create sub-account' } });
+  } finally {
+    client.release();
+  }
+});
+
+// POST /api/v1/institutional/sub-accounts/:id/status — desk owner freezes / unfreezes
+app.post('/api/v1/institutional/sub-accounts/:id/status', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { status: newStatus } = req.body;
+    if (!['ACTIVE', 'FROZEN'].includes(newStatus)) {
+      return res.status(400).json({ status: 'error', message: { error: "status must be 'ACTIVE' or 'FROZEN'" } });
+    }
+    const desk = await getOrCreateInstitutionalDesk(req.user.id);
+    await client.query('BEGIN');
+    const { rows: [sub] } = await client.query(
+      `SELECT * FROM institutional_sub_accounts
+       WHERE id = $1 AND desk_id = $2 FOR UPDATE`,
+      [req.params.id, desk.id]
+    );
+    if (!sub) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Sub-account not found' } });
+    }
+    await client.query(
+      'UPDATE institutional_sub_accounts SET status = $1, updated_at = NOW() WHERE id = $2',
+      [newStatus, sub.id]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'INSTITUTIONAL_SUB_ACCOUNT_STATUS', JSON.stringify({ subAccountId: sub.id, code: sub.code, status: newStatus }), req.ip]
+    );
+    await client.query('COMMIT');
+    res.json({ status: 'success', data: { subAccount: { id: sub.id, code: sub.code, status: newStatus } } });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('institutional sub-account status error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to update sub-account status' } });
+  } finally {
+    client.release();
+  }
+});
+
+// POST /api/v1/institutional/transfer — move funds PARENT <-> sub-account or between sub-accounts
+app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { action, coin, amount, fromId, toId, note } = req.body;
+    if (!['DEPOSIT', 'WITHDRAWAL', 'BETWEEN'].includes(action)) {
+      return res.status(400).json({
+        status: 'error',
+        message: { error: "action must be 'DEPOSIT', 'WITHDRAWAL' or 'BETWEEN'" }
+      });
+    }
+    const normalizedCoin = String(coin || '').toUpperCase();
+    if (!normalizedCoin || !amount || Number(amount) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'coin and a positive amount are required' } });
+    }
+    const amt = Number(amount).toFixed(8);
+    const desk = await getOrCreateInstitutionalDesk(req.user.id);
+    await client.query('BEGIN');
+    const { rows: deskRows } = await client.query(
+      'SELECT * FROM institutional_desks WHERE id = $1 FOR UPDATE',
+      [desk.id]
+    );
+    const deskRow = deskRows[0];
+    if (!deskRow || deskRow.status === 'SUSPENDED') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Institutional desk is suspended' } });
+    }
+
+    const lockSub = async (id) => {
+      const { rows: [row] } = await client.query(
+        `SELECT * FROM institutional_sub_accounts WHERE id = $1 AND desk_id = $2 FOR UPDATE`,
+        [id, desk.id]
+      );
+      return row;
+    };
+    const lockParentWallet = async () => {
+      let { rows: [wallet] } = await client.query(
+        'SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE',
+        [req.user.id]
+      );
+      if (!wallet) {
+        await client.query(
+          "INSERT INTO wallets (user_id, balances, updated_at) VALUES ($1, '{}'::jsonb, NOW()) ON CONFLICT (user_id) DO NOTHING",
+          [req.user.id]
+        );
+        ({ rows: [wallet] } = await client.query(
+          'SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE',
+          [req.user.id]
+        ));
+      }
+      return wallet;
+    };
+
+    let fromCode = null;
+    let toCode = null;
+    let actingAs = null;
+
+    if (action === 'DEPOSIT') {
+      const sub = await lockSub(toId);
+      if (!sub) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', message: { error: 'Target sub-account not found' } });
+      }
+      if (sub.status === 'FROZEN') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', message: { error: 'Cannot deposit into a frozen sub-account' } });
+      }
+      const wallet = await lockParentWallet();
+      const walletBalances = parseJsonBalances(wallet.balances);
+      const parentHave = Number(walletBalances[normalizedCoin] || 0);
+      if (parentHave < Number(amt)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', message: { error: 'Insufficient parent wallet balance' } });
+      }
+      const subBalances = parseJsonBalances(sub.balances);
+      await client.query('UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2', [
+        JSON.stringify({ ...walletBalances, [normalizedCoin]: Number((parentHave - Number(amt)).toFixed(8)) }),
+        req.user.id
+      ]);
+      await client.query(
+        `UPDATE institutional_sub_accounts
+         SET balances = $1, total_deposited = total_deposited + $2, updated_at = NOW()
+         WHERE id = $3`,
+        [JSON.stringify({ ...subBalances, [normalizedCoin]: Number((Number(subBalances[normalizedCoin] || 0) + Number(amt)).toFixed(8)) }), amt, sub.id]
+      );
+      fromCode = 'PARENT';
+      toCode = sub.code;
+    } else if (action === 'WITHDRAWAL') {
+      const sub = await lockSub(fromId);
+      if (!sub) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', message: { error: 'Source sub-account not found' } });
+      }
+      if (sub.status === 'FROZEN') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', message: { error: 'Cannot withdraw from a frozen sub-account' } });
+      }
+      const subBalances = parseJsonBalances(sub.balances);
+      const subHas = Number(subBalances[normalizedCoin] || 0);
+      if (subHas < Number(amt)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', message: { error: 'Insufficient sub-account balance' } });
+      }
+      const wallet = await lockParentWallet();
+      const walletBalances = parseJsonBalances(wallet.balances);
+      await client.query('UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2', [
+        JSON.stringify({ ...walletBalances, [normalizedCoin]: Number((Number(walletBalances[normalizedCoin] || 0) + Number(amt)).toFixed(8)) }),
+        req.user.id
+      ]);
+      await client.query(
+        `UPDATE institutional_sub_accounts
+         SET balances = $1, total_withdrawn = total_withdrawn + $2, updated_at = NOW()
+         WHERE id = $3`,
+        [JSON.stringify({ ...subBalances, [normalizedCoin]: Number((subHas - Number(amt)).toFixed(8)) }), amt, sub.id]
+      );
+      fromCode = sub.code;
+      toCode = 'PARENT';
+    } else {
+      // BETWEEN sub-accounts
+      if (!fromId || !toId || Number(fromId) === Number(toId)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', message: { error: 'BETWEEN transfers need two different sub-accounts' } });
+      }
+      const [src, dst] = await Promise.all([lockSub(fromId), lockSub(toId)]);
+      if (!src || !dst) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ status: 'error', message: { error: 'Sub-account not found' } });
+      }
+      if (!INST_MOVE_ROLES.includes(src.role)) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({
+          status: 'error',
+          message: { error: `Sub-account role ${src.role} cannot move funds (requires ADMIN or TREASURY)` }
+        });
+      }
+      if (src.status === 'FROZEN') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', message: { error: 'Source sub-account is frozen' } });
+      }
+      if (dst.status === 'FROZEN') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', message: { error: 'Target sub-account is frozen' } });
+      }
+      const srcBalances = parseJsonBalances(src.balances);
+      const srcHas = Number(srcBalances[normalizedCoin] || 0);
+      if (srcHas < Number(amt)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ status: 'error', message: { error: 'Insufficient sub-account balance' } });
+      }
+      const dstBalances = parseJsonBalances(dst.balances);
+      await client.query(
+        'UPDATE institutional_sub_accounts SET balances = $1, updated_at = NOW() WHERE id = $2',
+        [JSON.stringify({ ...srcBalances, [normalizedCoin]: Number((srcHas - Number(amt)).toFixed(8)) }), src.id]
+      );
+      await client.query(
+        'UPDATE institutional_sub_accounts SET balances = $1, updated_at = NOW() WHERE id = $2',
+        [JSON.stringify({ ...dstBalances, [normalizedCoin]: Number((Number(dstBalances[normalizedCoin] || 0) + Number(amt)).toFixed(8)) }), dst.id]
+      );
+      fromCode = src.code;
+      toCode = dst.code;
+      actingAs = src.code;
+    }
+
+    const { rows: [xfer] } = await client.query(
+      `INSERT INTO institutional_transfers
+       (desk_id, from_account_id, from_code, to_account_id, to_code, desk_owner_id, acting_as_code, coin, amount, note, status, created_at)
+       VALUES
+       ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'COMPLETED', NOW())
+       RETURNING id`,
+      [
+        desk.id,
+        action === 'DEPOSIT' ? null : fromId,
+        fromCode,
+        action === 'WITHDRAWAL' ? null : toId,
+        toCode,
+        req.user.id,
+        actingAs,
+        normalizedCoin,
+        amt,
+        String(note || '').trim().slice(0, 300) || null
+      ]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [
+        req.user.id,
+        'INSTITUTIONAL_TRANSFER',
+        JSON.stringify({ action, coin: normalizedCoin, amount: amt, fromCode, toCode, transferId: xfer.id }),
+        req.ip
+      ]
+    );
+    await client.query('COMMIT');
+    res.json({
+      status: 'success',
+      data: { transferId: xfer.id, action, coin: normalizedCoin, amount: amt, fromCode, toCode }
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('institutional transfer error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Transfer failed' } });
   } finally {
     client.release();
   }
@@ -5238,6 +5651,7 @@ async function start() {
     await initializeDexAggregator();
     await initializeGamification();
     await initializeInsuranceFund();
+    await initializeInstitutional();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
