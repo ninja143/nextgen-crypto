@@ -7,6 +7,8 @@ on:
     paths:
       - 'server/services/ledger/**'
       - 'server/database/migrations/014_ledger_foundation.js'
+      - 'server/database/migrations/015_transaction_lifecycle_hardening.js'
+      - 'server/index.js'
       - 'package.json'
       - '.github/workflows/phase-0-ledger-tests.yml'
   push:
