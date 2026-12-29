@@ -157,6 +157,72 @@ export const up = async (poolArg) => {
       FOR EACH ROW EXECUTE FUNCTION prevent_ledger_entry_mutation()
     `);
 
+    await client.query(`
+      CREATE OR REPLACE FUNCTION prevent_posted_ledger_transaction_mutation()
+      RETURNS TRIGGER AS $
+      BEGIN
+        IF OLD.status = 'POSTED' THEN
+          RAISE EXCEPTION 'posted ledger transaction headers are immutable; use a compensating transaction';
+        END IF;
+        IF TG_OP = 'DELETE' THEN
+          RETURN OLD;
+        END IF;
+        RETURN NEW;
+      END;
+      $ LANGUAGE plpgsql
+    `);
+    await client.query(`
+      DROP TRIGGER IF EXISTS trg_posted_ledger_transaction_immutable ON ledger_transactions
+    `);
+    await client.query(`
+      CREATE TRIGGER trg_posted_ledger_transaction_immutable
+      BEFORE UPDATE OR DELETE ON ledger_transactions
+      FOR EACH ROW EXECUTE FUNCTION prevent_posted_ledger_transaction_mutation()
+    `);
+
+    await client.query(`
+      CREATE OR REPLACE FUNCTION prevent_audit_event_mutation()
+      RETURNS TRIGGER AS $
+      BEGIN
+        RAISE EXCEPTION 'audit events are immutable';
+      END;
+      $ LANGUAGE plpgsql
+    `);
+    await client.query(`
+      DROP TRIGGER IF EXISTS trg_audit_events_immutable ON audit_events
+    `);
+    await client.query(`
+      CREATE TRIGGER trg_audit_events_immutable
+      BEFORE UPDATE OR DELETE ON audit_events
+      FOR EACH ROW EXECUTE FUNCTION prevent_audit_event_mutation()
+    `);
+
+    await client.query(`
+      CREATE OR REPLACE FUNCTION prevent_ledger_account_identity_mutation()
+      RETURNS TRIGGER AS $
+      BEGIN
+        IF TG_OP = 'DELETE' THEN
+          RAISE EXCEPTION 'ledger accounts cannot be deleted';
+        END IF;
+        IF NEW.account_code IS DISTINCT FROM OLD.account_code
+          OR NEW.asset_code IS DISTINCT FROM OLD.asset_code
+          OR NEW.account_type IS DISTINCT FROM OLD.account_type
+          OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
+          RAISE EXCEPTION 'ledger account identity is immutable';
+        END IF;
+        RETURN NEW;
+      END;
+      $ LANGUAGE plpgsql
+    `);
+    await client.query(`
+      DROP TRIGGER IF EXISTS trg_ledger_account_identity_immutable ON ledger_accounts
+    `);
+    await client.query(`
+      CREATE TRIGGER trg_ledger_account_identity_immutable
+      BEFORE UPDATE OR DELETE ON ledger_accounts
+      FOR EACH ROW EXECUTE FUNCTION prevent_ledger_account_identity_mutation()
+    `);
+
     // Validate account/asset ownership and prevent entries being added after posting.
     await client.query(`
       CREATE OR REPLACE FUNCTION validate_ledger_entry_insert()
