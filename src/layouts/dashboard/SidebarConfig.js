@@ -18,7 +18,10 @@ const ICONS = {
   friendlyTransfer: <Icon icon="fa6-solid:money-bill-transfer" style={{ fontSize: '25px' }} />,
   memberTier: <Icon icon="carbon:skill-level-intermediate" style={{ fontSize: '25px' }} />,
   faq: <Icon icon="wpf:faq" style={{ fontSize: '25px' }} />,
-  contactUS: <Icon icon="healthicons:contact-support" style={{ fontSize: '25px' }} />
+  contactUS: <Icon icon="healthicons:contact-support" style={{ fontSize: '25px' }} />,
+  custody: <Icon icon="carbon:wallet" style={{ fontSize: '25px' }} />,
+  agent: <Icon icon="carbon:bot" style={{ fontSize: '25px' }} />,
+  strategies: <Icon icon="carbon:chart-multitype" style={{ fontSize: '25px' }} />
 };
 
 const sidebarConfig = [
@@ -37,6 +40,15 @@ const sidebarConfig = [
 
   // MANAGEMENT
   // ----------------------------------------------------------------------
+  {
+    subheader: 'Custody & Automation',
+    items: [
+      { title: 'Progressive Custody', path: PATH_DASHBOARD.general.progressiveCustody, icon: ICONS.custody },
+      { title: 'AI Execution Agent', path: PATH_DASHBOARD.general.aiExecutionAgent, icon: ICONS.agent },
+      { title: 'Strategy Allocations', path: PATH_DASHBOARD.general.strategyAllocations, icon: ICONS.strategies }
+    ]
+  },
+
   {
     subheader: 'Support',
     items: [
