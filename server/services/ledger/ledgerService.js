@@ -191,6 +191,7 @@ export const ensureUserLedgerAccount = async (client, {
       idempotencyKey: `opening:${normalizedUserId}:${asset}`,
       description: 'Legacy wallet opening balance; offset remains unreconciled suspense',
       createdBy,
+      actorType: 'SERVICE',
       metadata: {
         source: 'LEGACY_WALLET',
         reconciliationStatus: 'UNVERIFIED',
