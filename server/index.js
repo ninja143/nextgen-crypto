@@ -3779,7 +3779,7 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
         message: { error: 'Withdrawal timelock has not elapsed', available_at: withdrawal.available_at }
       });
     }
-    if (newStatus === 'COMPLETED' && withdrawal.withdrawal_policy_snapshot
+    if (newStatus === 'COMPLETED' && withdrawal.withdrawal_policy_snapshot?.policy_version
       && (!txid || typeof txid !== 'string' || txid.trim().length < 10 || txid.trim().length > 255)) {
       await client.query('ROLLBACK');
       return res.status(400).json({ status: 'error', message: { error: 'A valid external transaction id is required to complete this withdrawal' } });
