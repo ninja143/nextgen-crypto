@@ -8,6 +8,12 @@ export const up = async (poolArg) => {
     await client.query('BEGIN');
 
     await client.query(`
+      ALTER TABLE transactions
+      ADD COLUMN IF NOT EXISTS available_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS withdrawal_policy_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb
+    `);
+
+    await client.query(`
       CREATE TABLE IF NOT EXISTS custody_profiles (
         id BIGSERIAL PRIMARY KEY,
         user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
