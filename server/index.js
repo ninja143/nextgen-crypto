@@ -16,6 +16,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import pool, { query } from './database/connections/database.js';
 import { SmartOrderRouter } from './services/execution/smartOrderRouter.js';
+import { recordSignerApproval } from './services/custody/multisigPolicy.js';
 import { initializeDatabase } from './database/migrations/001_init.js';
 import { up as initializeMultiSigCustody } from './database/migrations/002_multi_sig_custody.js';
 import { up as initializeKycCompliance } from './database/migrations/003_kyc_compliance.js';
@@ -5727,16 +5728,16 @@ app.post('/api/v1/multisig/proposals/:id/sign', auth, async (req, res) => {
       return res.status(403).json({ status: 'error', message: { error: 'You are not a signer of this vault' } });
     }
 
-    const approvals = Array.isArray(proposal.signatures) ? proposal.signatures : [];
-    if (approvals.includes(String(userId))) {
-      await client.query('ROLLBACK');
-      return res.status(409).json({ status: 'error', message: { error: 'You have already approved this proposal' } });
-    }
-
-    const nextApprovals = [...approvals, String(userId)];
-    const signedCount = nextApprovals.length;
-    const ready = signedCount >= Number(vault.threshold);
-    const nextStatus = ready ? 'ready' : 'pending';
+    const approval = recordSignerApproval({
+      approvals: proposal.signatures,
+      signerId: userId,
+      threshold: vault.threshold,
+      authorized: true
+    });
+    const nextApprovals = approval.approvals;
+    const signedCount = approval.approvalCount;
+    const ready = approval.ready;
+    const nextStatus = approval.status;
 
     await client.query(
       `UPDATE multi_sig_proposals
@@ -5771,8 +5772,9 @@ app.post('/api/v1/multisig/proposals/:id/sign', auth, async (req, res) => {
     });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    console.error('Multisig approval error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to record approval' } });
+    const status = err.statusCode || 500;
+    if (status === 500) console.error('Multisig approval error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to record approval' : err.message } });
   } finally {
     client.release();
   }
