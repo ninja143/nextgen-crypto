@@ -1,0 +1,38 @@
+name: Phase 0 Ledger Validation
+
+on:
+  pull_request:
+    branches:
+      - release/dev
+    paths:
+      - 'server/services/ledger/**'
+      - 'server/database/migrations/014_ledger_foundation.js'
+      - 'package.json'
+      - '.github/workflows/phase-0-ledger-tests.yml'
+  push:
+    branches:
+      - feature/phase-0-foundation
+    paths:
+      - 'server/services/ledger/**'
+      - 'server/database/migrations/014_ledger_foundation.js'
+      - 'package.json'
+      - '.github/workflows/phase-0-ledger-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  ledger-validation:
+    name: Ledger validation unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run ledger validation tests
+        run: npm run test:ledger
