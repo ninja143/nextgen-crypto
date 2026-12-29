@@ -58,6 +58,21 @@ ul{padding-left:21px;margin-bottom:0}.footer{font-size:12px;color:var(--muted);m
 <p>A mock KYC provider is not a KYC result. A local AML rule is not a sanctions clearance. No API key can bypass user authorization, KYC tier controls, order risk checks or kill switches. A FIX conformance profile is not a production FIX engine. Live external vendor connections and order execution require separate approval.</p>
 </aside>
 <section>
+<h2>Implemented Phase 4 foundations</h2>
+<p>Migration <code>106_compliance_and_api_keys.js</code> adds hashed API key fields, shared per-minute usage windows, KYC submissions, AML cases, Travel Rule records, user compliance tiers and configurable tier policies. All tier policies are seeded disabled and fail closed until an administrator configures asset-specific limits.</p>
+<table><thead><tr><th>Capability</th><th>Endpoints</th><th>Current boundary</th></tr></thead><tbody>
+<tr><td>API key lifecycle</td><td><code>POST/GET /api/v1/api-keys</code>, <code>POST /api/v1/api-keys/:id/rotate</code>, <code>DELETE /api/v1/api-keys/:id</code></td><td>Raw secret is returned once; SHA-256 hash only is stored for new keys. Legacy plaintext keys require rotation before they can authenticate.</td></tr>
+<tr><td>Institutional REST</td><td><code>GET /api/v1/institutional/api/account</code>, <code>GET /api/v1/institutional/api/orders</code>, <code>POST /api/v1/institutional/api/orders/preview</code></td><td>Scopes, IP allowlists and shared DB rate limits are checked. Order endpoint is preview-only; no live order submission is exposed.</td></tr>
+<tr><td>KYC</td><td><code>POST/GET /api/v1/kyc</code>, <code>POST/GET /api/v1/kyc/documents</code>, admin submission review endpoints</td><td>Mock provider records pending submissions. A human reviewer and enabled tier policy are required before a user tier changes.</td></tr>
+<tr><td>Internal AML</td><td><code>POST /api/v1/kyc/aml-check</code>, user/admin AML case endpoints</td><td>Rules flag repeated withdrawals per asset in a 24-hour window. No sanctions screening, external blockchain analytics or automatic account freeze is performed.</td></tr>
+<tr><td>Tier policy</td><td><code>GET/PATCH /api/v1/admin/compliance/tier-policies</code></td><td>Daily withdrawal limits and asset caps are configured per asset; max leverage is centrally configured. All tiers default disabled.</td></tr>
+<tr><td>Travel Rule</td><td><code>POST/GET /api/v1/admin/compliance/travel-rule</code></td><td>Originator/beneficiary information is stored as a local READY record. No third-party transmission is enabled.</td></tr>
+<tr><td>FIX</td><td><code>GET /api/v1/institutional/fix/conformance</code> and <code>docs/implementation/fix44-conformance-profile.html</code></td><td>Profile only; no production FIX acceptor, sequence store or resend engine.</td></tr>
+</tbody></table>
+<p>Dashboard routes: <code>/en-US/institutional-api</code>, <code>/en-US/kyc-compliance</code> and <code>/en-US/compliance-admin</code>. New API key secrets are stored as hashes and rate-limit counters are shared through PostgreSQL usage windows.</p>
+<p>Withdrawal requests require an enabled compliance tier and asset-specific daily limit. They are recorded with <code>funds_reserved: false</code>; admin settlement is blocked until the Phase 0 ledger reservation workflow is implemented. This branch does not move funds.</p>
+</section>
+<section>
 <h2>Acceptance criteria</h2>
 <ul>
 <li>New API secrets are never stored in plaintext and can be rotated/revoked immediately.</li>
