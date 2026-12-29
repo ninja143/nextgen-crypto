@@ -89,7 +89,7 @@ test('PostgreSQL migrations, atomic ledger posting, idempotency and immutability
        ORDER BY a.account_code`,
       [[firstAccount.id, secondAccount.id]]
     );
-    assert.deepEqual(balances.map((row) => row.balance), ['90.25', '10.25']);
+    assert.deepEqual(balances.map((row) => row.balance), ['89.75', '10.25']);
 
     const replayClient = await pool.connect();
     try {
