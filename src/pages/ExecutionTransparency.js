@@ -68,7 +68,7 @@ export default function ExecutionTransparency() {
     } finally {
       setLoading(false);
     }
-  }, [filters, page]);
+  }, [filters]);
 
   const fetchMargin = useCallback(async () => {
     try {
