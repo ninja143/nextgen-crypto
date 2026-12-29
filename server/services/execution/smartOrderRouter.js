@@ -38,8 +38,8 @@ export class StaticMockVenueAdapter {
     this.mode = 'MOCK';
   }
 
-  async getQuote({ symbol, side, quantity }) {
-    const reference = REFERENCE_PRICES[symbol];
+  async getQuote({ symbol, side, quantity, referencePrice }) {
+    const reference = Number(referencePrice) || REFERENCE_PRICES[symbol];
     if (!reference) throw new RouterValidationError('Unsupported routing symbol');
 
     const bid = reference * (1 + this.bidOffsetBps / 10000);
@@ -134,9 +134,18 @@ export const createDefaultVenueAdapters = () => [
 ];
 
 export class SmartOrderRouter {
-  constructor({ adapters = createDefaultVenueAdapters(), maxQuoteAgeMs = 3000 } = {}) {
+  constructor({ adapters = createDefaultVenueAdapters(), maxQuoteAgeMs = 3000, referencePrices = REFERENCE_PRICES } = {}) {
     this.adapters = adapters;
     this.maxQuoteAgeMs = maxQuoteAgeMs;
+    this.referencePrices = { ...referencePrices };
+  }
+
+  setReferencePrice(symbol, price) {
+    const normalizedSymbol = String(symbol || '').trim().toUpperCase();
+    const parsedPrice = Number(price);
+    if (Object.prototype.hasOwnProperty.call(REFERENCE_PRICES, normalizedSymbol) && Number.isFinite(parsedPrice) && parsedPrice > 0) {
+      this.referencePrices[normalizedSymbol] = parsedPrice;
+    }
   }
 
   async getVenueHealth() {
@@ -159,13 +168,15 @@ export class SmartOrderRouter {
       throw new RouterValidationError('Quantity must be positive and no greater than 1,000,000');
     }
 
-    const requestedNotional = REFERENCE_PRICES[normalizedSymbol] * parsedQuantity;
+    const referencePrice = this.referencePrices[normalizedSymbol];
+    const requestedNotional = referencePrice * parsedQuantity;
     const quoteResults = await Promise.all(this.adapters.map(async (adapter) => {
       try {
         const quote = await adapter.getQuote({
           symbol: normalizedSymbol,
           side: normalizedSide,
-          quantity: parsedQuantity
+          quantity: parsedQuantity,
+          referencePrice
         });
         const quoteAgeMs = Math.max(0, Date.now() - quote.timestamp);
         const eligible = adapter.isHealthy
@@ -239,7 +250,7 @@ export class SmartOrderRouter {
       symbol: normalizedSymbol,
       side: normalizedSide,
       quantity: parsedQuantity,
-      referencePrice: REFERENCE_PRICES[normalizedSymbol],
+      referencePrice,
       requestedNotional,
       selectedVenue: best.venue,
       selectedQuote: rankedQuotes[0],
