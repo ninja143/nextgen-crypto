@@ -69,6 +69,36 @@ export const buildMerkleTree = (leafHashes) => {
   return { root: level[0], proofs };
 };
 
+const normalizeForHash = (value) => {
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) return value.map(normalizeForHash);
+  if (value && typeof value === 'object') {
+    return Object.keys(value).sort().reduce((result, key) => {
+      result[key] = normalizeForHash(value[key]);
+      return result;
+    }, {});
+  }
+  return value;
+};
+
+export const stableStringify = (value) => JSON.stringify(normalizeForHash(value));
+
+export const hashSnapshotArtifact = (artifact) => {
+  const payload = {
+    version: Number(artifact.schema_version || artifact.version || 1),
+    merkle_root: artifact.merkle_root || null,
+    liability_totals: artifact.liability_totals || {},
+    reserve_totals: artifact.reserve_totals || {},
+    reserve_sources: artifact.reserve_sources || [],
+    reserve_status: artifact.reserve_status || 'UNVERIFIED',
+    solvency_status: artifact.solvency_status || 'INCOMPLETE',
+    user_count: Number(artifact.user_count || 0),
+    asset_count: Number(artifact.asset_count || 0),
+    generated_at: new Date(artifact.generated_at || artifact.created_at).toISOString()
+  };
+  return crypto.createHash('sha256').update(stableStringify(payload)).digest('hex');
+};
+
 export const verifyMerkleProof = (leafHash, proof, expectedRoot) => {
   if (!/^[a-f0-9]{64}$/i.test(String(leafHash)) || !/^[a-f0-9]{64}$/i.test(String(expectedRoot))) {
     return false;
