@@ -1,4 +1,3 @@
-import defaultPool from '../../database/connections/database.js';
 import { LedgerValidationError, validateLedgerTransaction } from './ledgerValidation.js';
 
 /** Create or retrieve a chart-of-accounts entry with immutable identity. */
@@ -216,8 +215,9 @@ export const ensureUserLedgerAccount = async (client, {
 };
 
 /** Standalone posting helper for callers without an existing transaction. */
-export const postLedgerTransaction = async (input, poolArg = defaultPool) => {
-  const client = await poolArg.connect();
+export const postLedgerTransaction = async (input, poolArg = null) => {
+  const resolvedPool = poolArg || (await import('../../database/connections/database.js')).default;
+  const client = await resolvedPool.connect();
   try {
     await client.query('BEGIN');
     const result = await postLedgerTransactionInTransaction(client, input);
