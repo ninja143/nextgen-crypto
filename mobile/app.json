@@ -1,0 +1,26 @@
+{
+  "expo": {
+    "name": "NextGen Crypto",
+    "slug": "nextgen-crypto-mobile",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#0B0F1A",
+    "assetBundlePatterns": ["**/*"],
+    "splash": {
+      "backgroundColor": "#0B0F1A"
+    },
+    "ios": {
+      "bundleIdentifier": "com.nextgen.crypto.mobile",
+      "supportsTablet": false
+    },
+    "android": {
+      "package": "com.nextgen.crypto.mobile",
+      "permissions": [
+        "USE_FINGERPRINT",
+        "USE_BIOMETRIC"
+      ]
+    },
+    "plugins": ["expo-secure-store", "expo-local-authentication"]
+  }
+}

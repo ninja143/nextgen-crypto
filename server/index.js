@@ -26,6 +26,7 @@ import { up as initializeGamification } from './database/migrations/009_gamifica
 import { up as initializeInsuranceFund } from './database/migrations/010_insurance_fund.js';
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
+import { up as initializeMobile } from './database/migrations/013_mobile.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -3341,6 +3342,12 @@ app.post('/api/v1/orders', auth, async (req, res) => {
 
     const order = await createOrder(userId, { pair, side, type, price, amount });
 
+    if (order.status === 'FILLED') {
+      notifyMobileUser(userId, 'order_filled', 'Order filled', `${String(order.side).toUpperCase()} ${order.amount} ${order.pair} @ ${order.price}`);
+    } else {
+      notifyMobileUser(userId, 'order_placed', 'Order placed', `${String(order.side).toUpperCase()} ${order.amount} ${order.pair} (${order.status.toLowerCase()})`);
+    }
+
     res.status(200).json({
       status: 'success',
       data: {
@@ -5848,6 +5855,132 @@ app.get('/api/v1/algo/slices', auth, async (req, res) => {
   }
 });
 
+// ── Mobile device registration & notification inbox ─────────────────
+
+// POST /api/v1/mobile/devices — register (or re-register) this device
+app.post('/api/v1/mobile/devices', auth, async (req, res) => {
+  try {
+    const { deviceToken, platform, deviceModel, appVersion, biometricEnabled } = req.body || {};
+    const token = String(deviceToken || '').trim();
+    if (!token) {
+      return res.status(400).json({ status: 'error', message: { error: 'deviceToken is required' } });
+    }
+    const p = String(platform || '').toLowerCase();
+    if (!['android', 'ios'].includes(p)) {
+      return res.status(400).json({ status: 'error', message: { error: "platform must be 'android' or 'ios'" } });
+    }
+    const bio = Boolean(biometricEnabled);
+    const { rows: [existing] } = await query(
+      `SELECT id FROM mobile_devices WHERE user_id = $1 AND device_token = $2`,
+      [req.user.id, token]
+    );
+    let device;
+    if (existing) {
+      const { rows: [updated] } = await query(
+        `UPDATE mobile_devices
+         SET device_model = $3, app_version = $4, biometric_enabled = $5, last_seen_at = NOW(), updated_at = NOW()
+         WHERE id = $1 RETURNING *`,
+        [existing.id, p, deviceModel || null, appVersion || null, bio]
+      );
+      device = updated;
+    } else {
+      const { rows: [created] } = await query(
+        `INSERT INTO mobile_devices (user_id, platform, device_token, device_model, app_version, biometric_enabled, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW()) RETURNING *`,
+        [req.user.id, p, token, deviceModel || null, appVersion || null, bio]
+      );
+      device = created;
+      await query(
+        `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+        [req.user.id, 'MOBILE_DEVICE_REGISTERED', JSON.stringify({ deviceId: device.id, platform: p, biometricEnabled: bio }), req.ip]
+      );
+    }
+    res.status(201).json({ status: 'success', data: { device } });
+  } catch (err) {
+    console.error('mobile device register error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to register mobile device' } });
+  }
+});
+
+// GET /api/v1/mobile/devices — user's registered devices
+app.get('/api/v1/mobile/devices', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, platform, device_model, app_version, biometric_enabled, push_subscribed, last_seen_at, created_at
+       FROM mobile_devices WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
+    );
+    res.status(200).json({ status: 'success', data: { devices: rows } });
+  } catch (err) {
+    console.error('mobile devices error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch mobile devices' } });
+  }
+});
+
+// DELETE /api/v1/mobile/devices/:id — remove a registered device
+app.delete('/api/v1/mobile/devices/:id', auth, async (req, res) => {
+  try {
+    const { rows: [device] } = await query(
+      `DELETE FROM mobile_devices WHERE id = $1 AND user_id = $2 RETURNING *`,
+      [req.params.id, req.user.id]
+    );
+    if (!device) {
+      return res.status(404).json({ status: 'error', message: { error: 'Device not found' } });
+    }
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'MOBILE_DEVICE_REMOVED', JSON.stringify({ deviceId: device.id, platform: device.platform }), req.ip]
+    );
+    res.status(200).json({ status: 'success', data: { device } });
+  } catch (err) {
+    console.error('mobile device remove error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to remove mobile device' } });
+  }
+});
+
+// GET /api/v1/mobile/notifications — user's notification inbox
+app.get('/api/v1/mobile/notifications', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT * FROM mobile_notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
+    );
+    res.status(200).json({ status: 'success', data: { notifications: rows } });
+  } catch (err) {
+    console.error('mobile notifications error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch notifications' } });
+  }
+});
+
+// PATCH /api/v1/mobile/notifications/:id — mark a notification read
+app.patch('/api/v1/mobile/notifications/:id', auth, async (req, res) => {
+  try {
+    const { rows: [note] } = await query(
+      `UPDATE mobile_notifications SET read = TRUE WHERE id = $1 AND user_id = $2 RETURNING *`,
+      [req.params.id, req.user.id]
+    );
+    if (!note) {
+      return res.status(404).json({ status: 'error', message: { error: 'Notification not found' } });
+    }
+    res.status(200).json({ status: 'success', data: { notification: note } });
+  } catch (err) {
+    console.error('mobile notification read error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to mark notification read' } });
+  }
+});
+
+// Seed a notification inbox entry for a user (called from event handlers)
+async function notifyMobileUser(userId, ntype, title, body) {
+  try {
+    await query(
+      `INSERT INTO mobile_notifications (user_id, ntype, title, body) VALUES ($1, $2, $3, $4)`,
+      [userId, ntype, title, body]
+    );
+  } catch (err) {
+    console.error('mobile notification error:', err.message);
+  }
+}
+
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', uptime: process.uptime() });
 });
@@ -5875,6 +6008,7 @@ async function start() {
     await initializeInsuranceFund();
     await initializeInstitutional();
     await initializeAlgo();
+    await initializeMobile();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
@@ -5991,6 +6125,16 @@ async function start() {
     'ETH/USDT': 3450.25,
     'BNB/USDT': 595.30,
   };
+
+  // Public REST quotes — mirrors the live PRICE_FEED for clients without sockets (e.g. mobile)
+  app.get('/api/v1/markets/quotes', (_req, res) => {
+    res.status(200).json({
+      status: 'success',
+      data: {
+        quotes: Object.entries(PRICE_FEED).map(([pair, price]) => ({ pair, price: Number(price), ts: Date.now() })),
+      },
+    });
+  });
 
   priceNsp.on('connection', (socket) => {
     socket.join('ticker');
