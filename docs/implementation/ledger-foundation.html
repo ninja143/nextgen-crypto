@@ -74,13 +74,15 @@
       <li>Internal transfers debit the sender liability and credit the recipient liability in the same database transaction as both wallet balance updates.</li>
       <li>Admin-approved deposits debit the platform asset account and credit the user's liability account atomically with the wallet credit.</li>
       <li>Withdrawal requests reserve funds by debiting user liability and crediting withdrawal clearing; rejection reverses the reservation, while completion debits clearing and credits platform assets.</li>
+      <li>New staking positions debit user liability and credit staking clearing; unstaking releases principal and records rewards against an unverified suspense account and early-exit penalties as fee revenue.</li>
+      <li>Legacy active stakes are seeded into staking clearing with an unverified suspense offset before they can be released.</li>
       <li>Withdrawal settlement requires a transaction-specific posted reservation, sufficient platform asset ledger balance and an external transaction id. The application does not broadcast blockchain transactions.</li>
       <li>Existing wallet balances are seeded once as debit to an opening-balance suspense account and credit to the user liability. These opening balances are explicitly marked UNVERIFIED until reconciled against independently confirmed platform assets.</li>
     </ul>
   </section>
   <aside class="callout">
     <h2>Integration boundary</h2>
-    <p>The wallet JSONB balances remain the current application balance store. This ledger is an atomic accounting record for deposits, withdrawals and internal transfers; it is not yet the sole balance source of truth. Staking, margin, OTC, DEX, gamification, subaccount and other legacy wallet-mutating paths still require ledger integration before the ledger can be treated as complete across the product. No database was modified while preparing these changes.</p>
+    <p>The wallet JSONB balances remain the current application balance store. This ledger is an atomic accounting record for deposits, withdrawals and internal transfers; it is not yet the sole balance source of truth. Margin, OTC, DEX, gamification, subaccount and other legacy wallet-mutating paths still require ledger integration before the ledger can be treated as complete across the product. No database was modified while preparing these changes.</p>
   </aside>
   <aside class="callout safe">
     <h2>Verification still required</h2>
