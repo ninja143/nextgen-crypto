@@ -78,6 +78,16 @@ test('rejects reuse of a ledger idempotency key with a different request hash', 
   );
 });
 
+test('validates audit actor types and defaults user/system actors', () => {
+  assert.equal(validateLedgerTransaction(input).actorType, 'USER');
+  assert.equal(validateLedgerTransaction({ ...input, createdBy: null }).actorType, 'SYSTEM');
+  assert.equal(validateLedgerTransaction({ ...input, actorType: 'ADMIN' }).actorType, 'ADMIN');
+  assert.throws(
+    () => validateLedgerTransaction({ ...input, actorType: 'ROOT' }),
+    LedgerValidationError
+  );
+});
+
 test('creates a user liability account and marks a zero legacy balance as seeded', async () => {
   const statements = [];
   const client = {
