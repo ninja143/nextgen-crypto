@@ -93,7 +93,6 @@ export const buildAndPersistPorSnapshot = async (poolArg = defaultPool, createdB
     const tree = buildMerkleTree(leaves.map((leaf) => leaf.commitment));
     const liabilityTotals = mapTotals(liabilityRows);
     const reserveTotals = mapTotals(reserveRows);
-    const liabilityAssets = Object.keys(liabilityTotals).sort();
     const hasReserveEvidence = reserveRows.length > 0;
     // Observations alone do not prove complete control of all reserve addresses.
     // Keep the public solvency state incomplete until a full source-coverage attestation exists.
@@ -240,7 +239,8 @@ export const getPorPublicArtifact = (snapshot) => ({
   solvency_status: snapshot.solvency_status,
   user_count: snapshot.user_count,
   asset_count: snapshot.asset_count,
-  generated_at: snapshot.created_at
+  generated_at: snapshot.created_at,
+  coverage_note: 'Reserve observations are partial evidence only. Full reserve source coverage and independent attestation are not configured; solvency is therefore INCOMPLETE.'
 });
 
 export const porInternals = { toUnits, fromUnits, addAmount, mapTotals };
