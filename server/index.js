@@ -4278,7 +4278,7 @@ app.post('/api/v1/liquidity/orders', auth, async (req, res) => {
     return res.status(insertedRows.length ? 201 : 200).json({ status: 'success', data: serializeRouterOrder(order) });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    const status = err.statusCode || 500;
+    const status = err.statusCode || (String(err.message || '').startsWith('No healthy venue') ? 503 : 500);
     if (status === 500) console.error('create router preview error:', err.message);
     return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to create router preview' : err.message } });
   } finally {
