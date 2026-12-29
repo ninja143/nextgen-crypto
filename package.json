@@ -111,7 +111,8 @@
     "workbox-precaching": "^6.6.0",
     "workbox-routing": "^6.6.0",
     "workbox-strategies": "^6.6.0",
-    "yup": "^0.32.11"
+    "yup": "^0.32.11",
+    "@sentry/react": "^11.29.0"
   },
   "devDependencies": {
     "@babel/core": "^7.15.5",
