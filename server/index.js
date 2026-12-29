@@ -1578,6 +1578,89 @@ app.get('/api/v1/agent/intents', auth, async (req, res) => {
   }
 });
 
+// ── Institutional strategy allocation controls ────────────────────
+app.get('/api/v1/institutional/allocations', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, strategy_id, allocation_amount, max_exposure, max_drawdown_pct,
+              max_correlation, status, created_at, updated_at
+       FROM strategy_allocations WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { allocations: rows } });
+  } catch (err) {
+    console.error('strategy allocation fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch strategy allocations' } });
+  }
+});
+
+app.post('/api/v1/institutional/allocations', auth, async (req, res) => {
+  try {
+    const strategyId = String(req.body?.strategyId || '').trim();
+    const allocationAmount = Number(req.body?.allocationAmount);
+    const maxExposure = Number(req.body?.maxExposure);
+    const maxDrawdownPct = Number(req.body?.maxDrawdownPct);
+    const maxCorrelation = Number(req.body?.maxCorrelation);
+
+    if (!strategyId || strategyId.length > 100
+      || !Number.isFinite(allocationAmount) || allocationAmount <= 0
+      || !Number.isFinite(maxExposure) || maxExposure <= 0 || allocationAmount > maxExposure
+      || !Number.isFinite(maxDrawdownPct) || maxDrawdownPct < 0 || maxDrawdownPct > 100
+      || !Number.isFinite(maxCorrelation) || maxCorrelation < -1 || maxCorrelation > 1) {
+      return res.status(400).json({ status: 'error', message: { error: 'Strategy id, allocation, exposure and risk limits are invalid' } });
+    }
+
+    const { rows: [allocation] } = await query(
+      `INSERT INTO strategy_allocations
+         (user_id, strategy_id, allocation_amount, max_exposure, max_drawdown_pct, max_correlation)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (user_id, strategy_id) DO NOTHING
+       RETURNING *`,
+      [req.user.id, strategyId, allocationAmount, maxExposure, maxDrawdownPct, maxCorrelation]
+    );
+    if (!allocation) {
+      return res.status(409).json({ status: 'error', message: { error: 'An allocation for this strategy already exists' } });
+    }
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'STRATEGY_ALLOCATION_CREATED', $2, $3)`,
+      [req.user.id, JSON.stringify({ allocation_id: allocation.id, strategy_id: strategyId, allocation_amount: allocationAmount, max_exposure: maxExposure }), req.ip]
+    );
+    return res.status(201).json({ status: 'success', data: allocation });
+  } catch (err) {
+    console.error('strategy allocation create error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create strategy allocation' } });
+  }
+});
+
+app.patch('/api/v1/institutional/allocations/:id/status', auth, async (req, res) => {
+  try {
+    const allocationId = Number(req.params.id);
+    const status = String(req.body?.status || '').trim().toUpperCase();
+    if (!Number.isSafeInteger(allocationId) || allocationId <= 0 || !['ACTIVE', 'PAUSED', 'REVOKED'].includes(status)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid allocation id and status are required' } });
+    }
+
+    const { rows: [allocation] } = await query(
+      `UPDATE strategy_allocations
+       SET status = $1, updated_at = NOW()
+       WHERE id = $2 AND user_id = $3 AND status <> 'REVOKED'
+       RETURNING *`,
+      [status, allocationId, req.user.id]
+    );
+    if (!allocation) return res.status(404).json({ status: 'error', message: { error: 'Active allocation not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'STRATEGY_ALLOCATION_STATUS_CHANGED', $2, $3)`,
+      [req.user.id, JSON.stringify({ allocation_id: allocationId, status }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: allocation });
+  } catch (err) {
+    console.error('strategy allocation update error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update strategy allocation' } });
+  }
+});
+
 // ── Staking endpoints (#13) ───────────────────────────────────────
 // GET /api/v1/staking/plans — list available staking plans
 app.get('/api/v1/staking/plans', auth, async (_req, res) => {
