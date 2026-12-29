@@ -77,6 +77,11 @@ const isPositiveDecimalAmount = (value) => {
   }
 };
 
+const isPositiveWalletAmount = (value) => {
+  const raw = String(value ?? '').trim();
+  return /^(0|[1-9]\\d{0,19})(\\.\\d{1,8})?$/.test(raw) && isPositiveDecimalAmount(raw);
+};
+
 // CORS — allow the CRA dev origin (and any FRONTEND_URL) to call the API
 app.use(
   cors({
@@ -1174,103 +1179,108 @@ app.get('/api/v1/staking/plans', auth, async (_req, res) => {
 app.post('/api/v1/staking/stake', auth, async (req, res) => {
   const client = await pool.connect();
   try {
-    const userId = req.user.id;
-    const { coin, amount, plan_id } = req.body;
+    const userId = Number(req.user.id);
+    const { coin, amount, plan_id: planId } = req.body || {};
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
 
-    if (!coin || !amount || amount <= 0 || !plan_id) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'coin, positive amount and plan_id are required' },
-      });
+    if (!/^[A-Z0-9]{2,10}$/.test(normalizedCoin) || !isPositiveWalletAmount(amountValue) || !planId) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid coin, positive amount and plan_id are required' } });
     }
 
-    const normalizedCoin = coin.toUpperCase();
-
-    // Fetch the staking plan
     const { rows: [plan] } = await query(
       `SELECT id, coin, type, apy, min_amount, lock_period_days, early_withdrawal_penalty_pct
        FROM staking_plans WHERE id = $1 AND is_active = TRUE`,
-      [plan_id]
+      [planId]
     );
-    if (!plan) {
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Staking plan not found or inactive' },
-      });
-    }
-
+    if (!plan) return res.status(404).json({ status: 'error', message: { error: 'Staking plan not found or inactive' } });
     if (plan.coin !== normalizedCoin) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: `Coin mismatch: plan is for ${plan.coin}` },
-      });
+      return res.status(400).json({ status: 'error', message: { error: `Coin mismatch: plan is for ${plan.coin}` } });
     }
-
-    if (Number(amount) < Number(plan.min_amount)) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: `Minimum stake amount is ${plan.min_amount} ${normalizedCoin}` },
-      });
+    if (ledgerInternals.toAtomicUnits(amountValue) < ledgerInternals.toAtomicUnits(String(plan.min_amount))) {
+      return res.status(400).json({ status: 'error', message: { error: `Minimum stake amount is ${plan.min_amount} ${normalizedCoin}` } });
     }
 
     await client.query('BEGIN');
-
-    // Lock sender wallet row
     const { rows: [wallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [userId]
+      `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance
+       FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [userId, normalizedCoin]
     );
     if (!wallet) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Wallet not found' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
     }
-
-    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-    const currentBalance = Number(balances[normalizedCoin] || 0);
-    const stakeAmount = Number(amount).toFixed(8);
-
-    if (currentBalance < Number(stakeAmount)) {
+    if (ledgerInternals.toAtomicUnits(String(wallet.asset_balance || '0')) < ledgerInternals.toAtomicUnits(amountValue)) {
       await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Insufficient balance' },
-      });
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient balance' } });
     }
 
-    // Compute reward rate per hour from APY
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId,
+      assetCode: normalizedCoin,
+      openingBalance: String(wallet.asset_balance || '0'),
+      createdBy: userId
+    });
+    const stakingClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:staking-clearing',
+      assetCode: normalizedCoin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'active-staking-principal' }
+    });
+
     const rewardRatePerHour = Number((Number(plan.apy) / 100 / 365 / 24).toFixed(10));
     const lockedUntil = plan.type === 'locked'
       ? new Date(Date.now() + Number(plan.lock_period_days) * 24 * 60 * 60 * 1000)
       : null;
 
-    // Debit wallet
-    await client.query(
+    const { rows: [updatedWallet] } = await client.query(
       `UPDATE wallets
-       SET balances = $1, updated_at = $2
-       WHERE user_id = $3`,
-      [JSON.stringify({ ...balances, [normalizedCoin]: Number((currentBalance - Number(stakeAmount)).toFixed(8)) }), new Date(), userId]
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE((balances->>$1)::numeric, 0) - $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $3 AND COALESCE((balances->>$1)::numeric, 0) >= $2::numeric
+       RETURNING id`,
+      [normalizedCoin, amountValue, userId]
     );
+    if (!updatedWallet) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient balance' } });
+    }
 
-    // Create user stake
     const { rows: [stake] } = await client.query(
-      `INSERT INTO user_stakes (user_id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active',NOW(),NOW())
+      `INSERT INTO user_stakes
+         (user_id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,0,'active',NOW(),NOW())
        RETURNING id, user_id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at`,
-      [userId, normalizedCoin, plan.type, stakeAmount, plan.apy, lockedUntil, rewardRatePerHour, 0]
+      [userId, normalizedCoin, plan.type, amountValue, plan.apy, lockedUntil, rewardRatePerHour]
     );
 
-    // Log the stake as a transaction
     await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
        VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, NOW(), NOW())`,
-      [userId, normalizedCoin, stakeAmount, JSON.stringify({ direction: 'staked', plan_id: plan.id, plan_type: plan.type, apy: plan.apy })]
+      [userId, normalizedCoin, amountValue, JSON.stringify({ direction: 'staked', stake_id: stake.id, plan_id: plan.id, plan_type: plan.type, apy: plan.apy })]
     );
 
-    await client.query('COMMIT');
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `stake-reserve:${stake.id}`,
+      transactionType: 'STAKE_RESERVE',
+      scope: 'ledger:stake-reserve',
+      idempotencyKey: `stake-reserve:${stake.id}`,
+      description: 'Move wallet liability into staking principal clearing',
+      createdBy: userId,
+      metadata: { stakeId: stake.id, userId, assetCode: normalizedCoin },
+      entries: [
+        { accountId: userLedgerAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amountValue },
+        { accountId: stakingClearingAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amountValue }
+      ]
+    });
 
+    await client.query('COMMIT');
     return res.status(200).json({
       status: 'success',
       data: {
@@ -1281,13 +1291,16 @@ app.post('/api/v1/staking/stake', auth, async (req, res) => {
         apy: stake.apy,
         locked_until: stake.locked_until,
         status: stake.status,
-        created_at: stake.created_at,
-      },
+        created_at: stake.created_at
+      }
     });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('stake error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to stake funds' } });
+    return res.status(err.statusCode || 500).json({
+      status: 'error',
+      message: { error: err.statusCode ? err.message : 'Failed to stake funds' }
+    });
   } finally {
     client.release();
   }
@@ -1315,113 +1328,191 @@ app.get('/api/v1/staking/positions', auth, async (req, res) => {
 app.post('/api/v1/staking/unstake', auth, async (req, res) => {
   const client = await pool.connect();
   try {
-    const userId = req.user.id;
-    const { stake_id } = req.body;
-
-    if (!stake_id) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'stake_id is required' },
-      });
+    const userId = Number(req.user.id);
+    const stakeId = Number(req.body?.stake_id);
+    if (!Number.isSafeInteger(stakeId) || stakeId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid stake_id is required' } });
     }
 
     await client.query('BEGIN');
-
-    // Lock the stake row
     const { rows: [stake] } = await client.query(
       `SELECT * FROM user_stakes WHERE id = $1 AND user_id = $2 FOR UPDATE`,
-      [stake_id, userId]
+      [stakeId, userId]
     );
-    if (!stake) {
+    if (!stake || stake.status !== 'active') {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Stake not found' },
-      });
-    }
-
-    if (stake.status !== 'active') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Stake is not active' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Active stake not found' } });
     }
 
     const normalizedCoin = stake.coin;
-    const stakeAmount = Number(stake.amount);
-    const accumulatedReward = Number(stake.accumulated_reward || 0);
-
-    // Compute early withdrawal penalty for locked stakes unlocked before lock period ends
-    let penaltyPct = 0;
-    let payoutAmount = stakeAmount + accumulatedReward;
+    const stakeAmount = String(stake.amount);
+    const rewardAmount = String(stake.accumulated_reward || '0');
+    const stakeUnits = ledgerInternals.toAtomicUnits(stakeAmount);
+    const rewardUnits = ledgerInternals.toAtomicUnits(rewardAmount);
+    let penaltyPct = '0';
+    let penaltyUnits = 0n;
 
     if (stake.type === 'locked' && stake.locked_until && new Date() < new Date(stake.locked_until)) {
-      const { rows: [plan] } = await query(
-        `SELECT early_withdrawal_penalty_pct FROM staking_plans WHERE coin = $1 AND type = 'locked' LIMIT 1`,
+      const { rows: [plan] } = await client.query(
+        `SELECT early_withdrawal_penalty_pct FROM staking_plans
+         WHERE coin = $1 AND type = 'locked' LIMIT 1`,
         [normalizedCoin]
       );
       if (plan) {
-        penaltyPct = Number(plan.early_withdrawal_penalty_pct || 0);
-        const penalty = Number((stakeAmount * (penaltyPct / 100)).toFixed(8));
-        payoutAmount = Number((stakeAmount + accumulatedReward - penalty).toFixed(8));
+        penaltyPct = String(plan.early_withdrawal_penalty_pct || '0');
+        const penaltyPercentUnits = ledgerInternals.toAtomicUnits(penaltyPct);
+        const rawPenaltyUnits = (stakeUnits * penaltyPercentUnits) / (100n * (10n ** 18n));
+        const eightDecimalScale = 10n ** 10n;
+        penaltyUnits = (rawPenaltyUnits / eightDecimalScale) * eightDecimalScale;
       }
     }
 
-    // Lock user's wallet
+    const payoutUnits = stakeUnits + rewardUnits - penaltyUnits;
+    if (payoutUnits <= 0n) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Calculated payout is not positive' } });
+    }
+    const payoutAmount = ledgerInternals.fromAtomicUnits(payoutUnits);
+    const penaltyAmount = ledgerInternals.fromAtomicUnits(penaltyUnits);
+
     const { rows: [wallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [userId]
+      `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance
+       FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [userId, normalizedCoin]
     );
     if (!wallet) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Wallet not found' },
+      return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+    }
+
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId,
+      assetCode: normalizedCoin,
+      openingBalance: String(wallet.asset_balance || '0'),
+      createdBy: userId
+    });
+    const stakingClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:staking-clearing',
+      assetCode: normalizedCoin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'active-staking-principal' }
+    });
+
+    const { rows: [existingStakeLedger] } = await client.query(
+      `SELECT id FROM ledger_transactions
+       WHERE transaction_type = 'STAKE_RESERVE'
+         AND status = 'POSTED'
+         AND metadata->>'stakeId' = $1
+       LIMIT 1`,
+      [String(stakeId)]
+    );
+    if (!existingStakeLedger) {
+      const stakingOpeningSuspense = await ensureLedgerAccount(client, {
+        accountCode: 'platform:staking-opening-suspense',
+        assetCode: normalizedCoin,
+        accountType: 'SUSPENSE',
+        metadata: { accountPurpose: 'unverified-legacy-active-stakes' }
+      });
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `stake-opening:${stakeId}`,
+        transactionType: 'STAKE_OPENING_BALANCE',
+        scope: 'ledger:stake-opening',
+        idempotencyKey: `stake-opening:${stakeId}`,
+        description: 'Seed a legacy active stake into staking clearing pending reconciliation',
+        createdBy: userId,
+        metadata: { stakeId, userId, assetCode: normalizedCoin, reconciliationStatus: 'UNVERIFIED' },
+        entries: [
+          { accountId: stakingOpeningSuspense.id, side: 'DEBIT', assetCode: normalizedCoin, amount: stakeAmount },
+          { accountId: stakingClearingAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: stakeAmount }
+        ]
       });
     }
 
-    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+    const ledgerEntries = [
+      { accountId: stakingClearingAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: stakeAmount },
+      { accountId: userLedgerAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: payoutAmount }
+    ];
 
-    // Credit wallet back (principal + reward - penalty)
+    if (rewardUnits > 0n) {
+      const rewardSuspenseAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:staking-reward-suspense',
+        assetCode: normalizedCoin,
+        accountType: 'SUSPENSE',
+        metadata: { accountPurpose: 'unverified-staking-reward-funding' }
+      });
+      ledgerEntries.push({ accountId: rewardSuspenseAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: rewardAmount });
+    }
+    if (penaltyUnits > 0n) {
+      const penaltyRevenueAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:staking-penalty-revenue',
+        assetCode: normalizedCoin,
+        accountType: 'FEE_REVENUE',
+        metadata: { accountPurpose: 'early-staking-withdrawal-penalty' }
+      });
+      ledgerEntries.push({ accountId: penaltyRevenueAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: penaltyAmount });
+    }
+
     await client.query(
       `UPDATE wallets
-       SET balances = $1, updated_at = $2
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE((balances->>$1)::numeric, 0) + $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
        WHERE user_id = $3`,
-      [JSON.stringify({ ...balances, [normalizedCoin]: Number((Number(balances[normalizedCoin] || 0) + payoutAmount).toFixed(8)) }), new Date(), userId]
+      [normalizedCoin, payoutAmount, userId]
     );
-
-    // Mark stake as unstaked
     await client.query(
       `UPDATE user_stakes SET status = 'unstaked', updated_at = NOW() WHERE id = $1`,
-      [stake_id]
+      [stakeId]
     );
-
-    // Log the unstake transaction
     await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
        VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, NOW(), NOW())`,
-      [userId, normalizedCoin, Number(payoutAmount).toFixed(8), JSON.stringify({ direction: 'unstaked', stake_id, principal: stakeAmount, reward: accumulatedReward, penalty_pct: penaltyPct })]
+      [userId, normalizedCoin, payoutAmount, JSON.stringify({
+        direction: 'unstaked',
+        stake_id: stakeId,
+        principal: stakeAmount,
+        reward: rewardAmount,
+        penalty_pct: penaltyPct,
+        penalty_amount: penaltyAmount
+      })]
     );
 
-    await client.query('COMMIT');
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `stake-release:${stakeId}`,
+      transactionType: 'STAKE_RELEASE',
+      scope: 'ledger:stake-release',
+      idempotencyKey: `stake-release:${stakeId}`,
+      description: 'Release staking principal and settle reward/penalty amounts',
+      createdBy: userId,
+      metadata: { stakeId, userId, assetCode: normalizedCoin, penaltyPct },
+      entries: ledgerEntries
+    });
 
+    await client.query('COMMIT');
     return res.status(200).json({
       status: 'success',
       data: {
-        id: stake_id,
+        id: stakeId,
         coin: normalizedCoin,
-        amount: Number(stakeAmount).toFixed(8),
-        reward: Number(accumulatedReward).toFixed(8),
-        penalty_pct: penaltyPct,
-        payout: Number(payoutAmount).toFixed(8),
-        status: 'unstaked',
-      },
+        amount: stakeAmount,
+        reward: rewardAmount,
+        penalty_pct: Number(penaltyPct),
+        penalty_amount: penaltyAmount,
+        payout: payoutAmount,
+        status: 'unstaked'
+      }
     });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('unstake error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to unstake funds' } });
+    return res.status(err.statusCode || 500).json({
+      status: 'error',
+      message: { error: err.statusCode ? err.message : 'Failed to unstake funds' }
+    });
   } finally {
     client.release();
   }
