@@ -110,6 +110,15 @@ test('PostgreSQL migrations, atomic ledger posting, idempotency and immutability
     );
 
     await assert.rejects(
+      () => pool.query(
+        `INSERT INTO ledger_entries (ledger_transaction_id, ledger_account_id, entry_side, amount, asset_code)
+         VALUES ($1, $2, 'DEBIT', 1, 'USDT')`,
+        [posted.id, firstAccount.id]
+      ),
+      /only be added to draft transactions/
+    );
+
+    await assert.rejects(
       () => pool.query('UPDATE ledger_transactions SET description = $1 WHERE id = $2', ['tampered', posted.id]),
       /posted ledger transaction headers are immutable/
     );
