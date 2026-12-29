@@ -171,7 +171,11 @@ export default function MultiSigCustody() {
     setLoading(true);
     try {
       const res = await axios.post(`/api/v1/multisig/proposals/${id}/sign`);
-      flash(res.data.data.ready ? 'Threshold met — proposal is ready for Safe-compatible execution. No funds moved.' : 'Approval recorded');
+      flash(
+        res.data.data.ready
+          ? 'Threshold met — proposal is ready for Safe-compatible execution. No funds moved.'
+          : 'Approval recorded'
+      );
       await refresh();
     } catch (err) {
       setError(err.response?.data?.message?.error || 'Failed to sign proposal');
@@ -193,7 +197,14 @@ export default function MultiSigCustody() {
     }
   };
 
-  const chipColor = { executed: 'success', ready: 'info', pending: 'warning', rejected: 'error', canceled: 'default', expired: 'default' };
+  const chipColor = {
+    executed: 'success',
+    ready: 'info',
+    pending: 'warning',
+    rejected: 'error',
+    canceled: 'default',
+    expired: 'default'
+  };
   const statusChip = (s) => <Chip size="small" label={s} color={chipColor[s] || 'default'} />;
 
   const proposalRow = (p, keyPrefix = '') => {
@@ -229,7 +240,13 @@ export default function MultiSigCustody() {
                 </Button>
               )}
               {canReject && (
-                <Button size="small" variant="text" color="error" disabled={loading} onClick={() => rejectProposal(p.id)}>
+                <Button
+                  size="small"
+                  variant="text"
+                  color="error"
+                  disabled={loading}
+                  onClick={() => rejectProposal(p.id)}
+                >
                   Reject
                 </Button>
               )}
@@ -241,7 +258,10 @@ export default function MultiSigCustody() {
   };
 
   return (
-    <Page title="Multi-Sig Custody" subtitle="Signer approvals prepare immutable proposals for Safe-compatible execution">
+    <Page
+      title="Multi-Sig Custody"
+      subtitle="Signer approvals prepare immutable proposals for Safe-compatible execution"
+    >
       <Box sx={{ mt: 4, mx: 'auto' }}>
         {error && (
           <Alert severity="error" sx={{ mb: 2 }}>
@@ -249,7 +269,8 @@ export default function MultiSigCustody() {
           </Alert>
         )}
         <Alert severity="info" sx={{ mb: 2 }}>
-          Reaching the signer threshold marks a proposal as READY. This phase does not broadcast a blockchain transaction or move wallet funds.
+          Reaching the signer threshold marks a proposal as READY. This phase does not broadcast a blockchain
+          transaction or move wallet funds.
         </Alert>
         {success && (
           <Alert severity="success" sx={{ mb: 2 }}>
