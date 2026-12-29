@@ -1,4 +1,4 @@
-import defaultPool from '../database/connections/database.js';
+import defaultPool from '../connections/database.js';
 
 export const up = async (poolArg) => {
   const dbPool = poolArg || defaultPool;
