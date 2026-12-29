@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Release Dev Baseline Inventory</title>
+<style>
+:root{color-scheme:light;--ink:#182235;--muted:#657086;--line:#e2e7ef;--bg:#f5f7fb;--blue:#3158c8;--soft:#edf2ff;--amber:#8a5b12;--amber-bg:#fff7e8}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1040px;margin:auto;padding:42px 22px 64px}.hero,.panel{background:#fff;border:1px solid var(--line);border-radius:16px}.hero{padding:32px;background:linear-gradient(135deg,#fff,#f0f4ff)}
+.kicker{font-size:12px;font-weight:750;letter-spacing:.12em;text-transform:uppercase;color:var(--blue)}
+h1{font-size:clamp(29px,5vw,43px);line-height:1.15;letter-spacing:-.035em;margin:8px 0}
+h2{font-size:21px;margin:30px 0 10px;letter-spacing:-.02em}h3{font-size:16px;margin:0 0 5px}
+p{margin:7px 0}.lead{font-size:17px;color:var(--muted);max-width:780px}.tags{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}.tag{font-size:12px;font-weight:650;padding:5px 10px;border:1px solid #d8e0f2;border-radius:99px;background:#fff}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:18px}.stat{padding:16px;background:#fff;border:1px solid var(--line);border-radius:12px}.stat strong{display:block;font-size:25px;letter-spacing:-.04em}.stat span{font-size:12px;color:var(--muted)}
+.panel{padding:20px;margin:12px 0}.muted{color:var(--muted)}code{background:#eef1f6;border-radius:5px;padding:2px 5px;font-size:.92em}
+table{width:100%;border-collapse:collapse;background:#fff;border:1px solid var(--line);border-radius:12px;overflow:hidden}th,td{padding:11px 13px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{font-size:12px;text-transform:uppercase;letter-spacing:.04em;background:#f8f9fc}tr:last-child td{border:0}
+.note{padding:14px 16px;border-left:4px solid #d69a34;background:var(--amber-bg);border-radius:8px;color:#624612;margin:15px 0}
+ul{padding-left:21px}li{margin:5px 0}footer{margin-top:34px;border-top:1px solid var(--line);padding-top:16px;color:var(--muted);font-size:12px}
+@media(max-width:700px){main{padding:20px 13px 44px}.hero{padding:23px}.stats{grid-template-columns:repeat(2,1fr)}th,td{padding:9px;font-size:13px}}
+</style>
+</head>
+<body><main>
+<header class="hero">
+<div class="kicker">Engineering record · Phase 0 · Task 1</div>
+<h1>Release Dev Baseline Inventory</h1>
+<p class="lead">A factual starting-point inventory of the repository structure and application surface on the <code>release/dev</code> branch. This document separates confirmed repository facts from items that still need runtime or deeper source verification.</p>
+<div class="tags"><span class="tag">Branch: release/dev</span><span class="tag">Commit: cc677638</span><span class="tag">Review snapshot: 30 Dec 2026</span></div>
+</header>
+<section class="stats">
+<div class="stat"><strong>587</strong><span>Tracked files in tree response</span></div>
+<div class="stat"><strong>6,297</strong><span>Lines in server/index.js</span></div>
+<div class="stat"><strong>13</strong><span>Numbered database migrations</span></div>
+<div class="stat"><strong>0</strong><span>Test or workflow paths found by filename scan</span></div>
+</section>
+<h2>1. Repository baseline</h2>
+<div class="panel">
+<table><tbody>
+<tr><th>Repository</th><td>ninja143/nextgen-crypto</td></tr>
+<tr><th>Baseline branch</th><td><code>release/dev</code></td></tr>
+<tr><th>Baseline commit</th><td><code>cc677638d4b74e2a2647044a821ddbdd121fb755</code></td></tr>
+<tr><th>Latest commit subject</th><td>Add client-side Sentry crash reporting and web-vitals telemetry</td></tr>
+<tr><th>Application entry points</th><td><code>server/index.js</code> and React application under <code>src/</code>; mobile application under <code>mobile/</code></td></tr>
+<tr><th>Database</th><td>PostgreSQL client through <code>pg</code>; Redis client through <code>ioredis</code></td></tr>
+<tr><th>Backend style</th><td>Node.js ES modules and Express</td></tr>
+<tr><th>Frontend</th><td>React application using react-app-rewired and Material UI dependencies</td></tr>
+</tbody></table>
+</div>
+<h2>2. Current backend shape</h2>
+<p>The API is currently concentrated in <code>server/index.js</code>. The file contains 6,297 lines and declares routes across authentication, wallet, trading, liquidity, compliance, custody, reporting, and administration.</p>
+<table><thead><tr><th>Area</th><th>Observed API examples</th><th>Initial review focus</th></tr></thead><tbody>
+<tr><td>Authentication</td><td><code>/api/v1/users/login</code>, <code>/register</code>, <code>/logout</code></td><td>Token lifecycle, validation, registration contract and session invalidation.</td></tr>
+<tr><td>Wallet and transfers</td><td><code>/wallets/getBalance</code>, <code>/wallets/transfer</code>, <code>/deposits</code>, <code>/withdrawals</code></td><td>Balance integrity, transaction state transitions, idempotency and audit trail.</td></tr>
+<tr><td>Orders and liquidity</td><td><code>/orders</code>, <code>/orderbook/:pair</code>, <code>/liquidity/route</code></td><td>Order lifecycle, execution source, persistence and account ownership.</td></tr>
+<tr><td>Margin and derivatives</td><td><code>/margin/*</code>, <code>/derivatives/*</code></td><td>Collateral reservation, valuation source, PnL settlement and liquidation controls.</td></tr>
+<tr><td>Custody</td><td><code>/multisig/*</code></td><td>Signer authorization, threshold enforcement, proposal state and execution evidence.</td></tr>
+<tr><td>Compliance and admin</td><td><code>/kyc/*</code>, <code>/admin/*</code></td><td>Role checks, sensitive document access, approval history and audit completeness.</td></tr>
+<tr><td>Institutional and automation</td><td><code>/institutional/*</code>, <code>/algo/*</code>, <code>/api-keys</code></td><td>Sub-account isolation, scoped credentials, rate limits and permission enforcement.</td></tr>
+</tbody></table>
+<h2>3. Database migration inventory</h2>
+<p>The backend imports thirteen numbered migration modules from <code>server/database/migrations/</code>.</p>
+<div class="panel"><ul>
+<li><code>001_init.js</code> — initial application schema</li>
+<li><code>002_multi_sig_custody.js</code> — multisignature custody</li>
+<li><code>003_kyc_compliance.js</code> — KYC and compliance</li>
+<li><code>004_derivatives_desk.js</code> — derivatives</li>
+<li><code>005_copy_trading.js</code> — copy trading</li>
+<li><code>006_referral_affiliate.js</code> — referrals and affiliates</li>
+<li><code>007_otc_desk.js</code> — OTC desk</li>
+<li><code>008_dex_aggregator.js</code> — DEX aggregation</li>
+<li><code>009_gamification.js</code> — gamification</li>
+<li><code>010_insurance_fund.js</code> — insurance fund</li>
+<li><code>011_institutional.js</code> — institutional features</li>
+<li><code>012_algo.js</code> — algorithmic trading</li>
+<li><code>013_mobile.js</code> — mobile-related schema</li>
+</ul></div>
+<h2>4. Frontend and client inventory</h2>
+<ul>
+<li><code>src/routes/index.js</code> defines public, authentication, dashboard, admin, and feature routes.</li>
+<li><code>src/contexts/JWTContext.js</code> manages login, registration, logout, and token-related client state.</li>
+<li><code>mobile/</code> contains a separate React Native application with API client, authentication context, and screens for authentication, markets, security, trading, and wallet.</li>
+<li>The root package scripts include server/client start, build, test, lint, database migration, and seed commands.</li>
+</ul>
+<h2>5. Tooling snapshot</h2>
+<table><thead><tr><th>Item</th><th>Repository declaration</th><th>Follow-up</th></tr></thead><tbody>
+<tr><td>Node.js</td><td><code>engines.node &gt;=22</code>; <code>.nvmrc</code> is present</td><td>Confirm the exact .nvmrc version and supported deployment runtime.</td></tr>
+<tr><td>React</td><td>Root package declares React 17.0.2</td><td>Align README claims and actual installed dependency versions.</td></tr>
+<tr><td>Database</td><td><code>pg</code> and PostgreSQL connection module</td><td>Review migration ordering, rollback strategy and constraints.</td></tr>
+<tr><td>Realtime</td><td><code>socket.io</code> and <code>socket.io-client</code> dependencies</td><td>Map current event names, authentication and authorization before adding channels.</td></tr>
+<tr><td>Error telemetry</td><td>Sentry packages and initialization in server entry point</td><td>Review environment configuration, sampling and sensitive-data scrubbing.</td></tr>
+<tr><td>Tests and CI</td><td>Test and lint scripts exist; setupTests.js is present</td><td>Filename scan found no test/spec files and no <code>.github/workflows/</code> files. Confirm with a complete test inventory and repository settings.</td></tr>
+</tbody></table>
+<div class="note"><strong>Important:</strong> This is a static repository inventory. It does not claim that the application was installed, started, tested against a database, or verified in a deployed environment. A filename scan is not proof that no tests exist in every possible form.</div>
+<h2>6. Priority checks before code changes</h2>
+<ol>
+<li>Trace wallet balance writes and all deposit, withdrawal, transfer, and admin decision paths.</li>
+<li>Document transaction states and confirm whether each state transition is atomic and idempotent.</li>
+<li>Compare frontend request payloads with backend route validation and response shapes.</li>
+<li>Map authentication middleware, role checks, API-key permissions, and resource ownership checks.</li>
+<li>Inspect all migration files for schema constraints, ordering, reversibility, and existing-data compatibility.</li>
+<li>Establish a repeatable local test baseline and identify why the repository test script currently has no matching test/spec files in the tree scan.</li>
+</ol>
+<h2>7. Completion status</h2>
+<p><strong>Completed:</strong> branch-level source inventory, backend route examples, migration list, frontend entry points, package declarations, and static test/CI filename scan.</p>
+<p><strong>Not yet completed:</strong> runtime validation, full route-to-client contract mapping, end-to-end wallet lifecycle review, migration rollback review, and security findings with exact source locations.</p>
+<footer>NextGen Crypto · Engineering baseline record · Prepared for incremental Phase 0 delivery</footer>
+</main></body></html>
