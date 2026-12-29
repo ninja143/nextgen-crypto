@@ -38,6 +38,7 @@ jobs:
         run: |
           node --check server/index.js
           node --check server/database/migrations/101_smart_order_router.js
+          node --check server/database/migrations/102_multisig_execution_boundary.js
           node --check server/realtime/socketSecurity.js
           node --check server/realtime/socketSecurity.test.js
           node --check server/services/execution/smartOrderRouter.js
