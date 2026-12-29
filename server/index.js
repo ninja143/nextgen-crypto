@@ -4124,91 +4124,260 @@ app.get('/api/v1/derivatives/options', auth, async (req, res) => {
   });
 });
 
-// ── Liquidity Router (Roadmap #3) ─────────────────────────────────
+// ── Smart Order Router v1 ─────────────────────────────────────────
 const liquidityRouter = new LiquidityRouter();
-const smartOrderRouter = new SmartOrderRouter();
 const LQ_SYMBOLS = ['BTC', 'ETH', 'BNB'];
-const LIQUIDITY_PROVIDERS = [
-  { name: 'Binance Spot', type: 'cex', baseFeeRate: 0.001, liquidityDepth: 2500000, maxOrderSize: 5000000, speedScore: 0.95, riskScore: 0.12, makerRebate: 0 },
-  { name: 'Kraken Pro', type: 'cex', baseFeeRate: 0.0012, liquidityDepth: 900000, maxOrderSize: 2000000, speedScore: 0.85, riskScore: 0.18, makerRebate: 0 },
-  { name: 'Coinbase Advanced', type: 'cex', baseFeeRate: 0.004, liquidityDepth: 1200000, maxOrderSize: 3000000, speedScore: 0.9, riskScore: 0.1, makerRebate: 0 },
-  { name: 'Uniswap V3', type: 'dex', baseFeeRate: 0.003, liquidityDepth: 1800000, maxOrderSize: 4000000, speedScore: 0.65, riskScore: 0.35, makerRebate: 0 },
-  { name: 'dYdX', type: 'dex', baseFeeRate: 0.002, liquidityDepth: 700000, maxOrderSize: 1500000, speedScore: 0.75, riskScore: 0.3, makerRebate: 0.0002 },
-  { name: 'Osmosis', type: 'dex', baseFeeRate: 0.0025, liquidityDepth: 400000, maxOrderSize: 1000000, speedScore: 0.6, riskScore: 0.4, makerRebate: 0 },
-];
-for (const p of LIQUIDITY_PROVIDERS) liquidityRouter.registerProvider(p.name, p);
 
-// GET /api/v1/liquidity/providers — registered liquidity providers
+const serializeRouterOrder = (order) => ({
+  id: String(order.id),
+  client_order_id: order.client_order_id,
+  symbol: order.symbol,
+  side: order.side,
+  quantity: order.quantity,
+  status: order.status,
+  selected_venue: order.selected_venue,
+  quote_snapshot: order.quote_snapshot,
+  decision: order.decision,
+  created_at: order.created_at,
+  updated_at: order.updated_at
+});
+
+const csvValue = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+
+// GET /api/v1/liquidity/providers — venue adapter catalogue and health
 app.get('/api/v1/liquidity/providers', auth, async (_req, res) => {
   try {
-    const providers = Array.from(liquidityRouter.providers.values()).map((p) => ({
-      name: p.name,
-      type: p.type,
-      isActive: p.isActive,
-      baseFeeRate: p.baseFeeRate,
-      liquidityDepth: p.liquidityDepth,
-      maxOrderSize: p.maxOrderSize,
-      speedScore: p.speedScore,
-      riskScore: p.riskScore,
-      makerRebate: p.makerRebate,
-      lastHealthCheck: p.lastHealthCheck,
-    }));
-    res.status(200).json({ status: 'success', data: { providers } });
+    const health = await smartOrderRouter.getVenueHealth();
+    const providers = smartOrderRouter.adapters.map((adapter) => {
+      const healthInfo = health.find((item) => item.venue === adapter.name) || {};
+      return {
+        name: adapter.name,
+        type: adapter.mode,
+        isActive: Boolean(healthInfo.healthy),
+        health: healthInfo,
+        feeRate: adapter.feeRate ?? null,
+        liquidityDepth: adapter.depthUsd ?? null,
+        maxOrderSize: adapter.maxOrderUsd ?? null,
+        latencyMs: adapter.latencyMs ?? null
+      };
+    });
+    return res.status(200).json({ status: 'success', data: { providers } });
   } catch (err) {
     console.error('list liquidity providers error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to list liquidity providers' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to list liquidity providers' } });
   }
 });
 
-// POST /api/v1/liquidity/route — smart-route an order across providers
+// POST /api/v1/liquidity/route — calculate a transparent route preview only
 app.post('/api/v1/liquidity/route', auth, async (req, res) => {
   try {
-    const { symbol, side, quantity, useCase } = req.body || {};
-    const s = String(symbol || '').toUpperCase();
-    if (!LQ_SYMBOLS.includes(s)) {
-      return res.status(400).json({ status: 'error', message: { error: `Unsupported symbol. Supported: ${LQ_SYMBOLS.join(', ')}` } });
+    const { symbol, side, quantity } = req.body || {};
+    const quantityValue = String(quantity ?? '').trim();
+    if (!/^(0|[1-9]\\d{0,21})(\\.\\d{1,8})?$/.test(quantityValue) || Number(quantityValue) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be positive with up to 8 decimal places' } });
     }
-    const sSide = String(side || 'BUY').toUpperCase();
-    if (!['BUY', 'SELL'].includes(sSide)) {
-      return res.status(400).json({ status: 'error', message: { error: "Side must be 'BUY' or 'SELL'" } });
-    }
-    const q = Number(quantity);
-    if (!Number.isFinite(q) || q <= 0) {
-      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be a positive number' } });
-    }
-    const result = await liquidityRouter.findOptimalRoute(s, sSide, q, useCase || 'institutional');
-    res.status(200).json({ status: 'success', data: result });
+    const decision = await smartOrderRouter.preview({ symbol, side, quantity: quantityValue });
+    await query(
+      'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
+      [req.user.id, 'LIQUIDITY_ROUTE_PREVIEW', JSON.stringify(decision), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: decision });
   } catch (err) {
-    if (String(err.message || '').startsWith('No liquidity')) {
-      return res.status(400).json({ status: 'error', message: { error: err.message } });
-    }
-    console.error('liquidity route error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to route order' } });
+    const status = err.statusCode || (String(err.message || '').startsWith('No healthy venue') ? 400 : 500);
+    if (status === 500) console.error('liquidity route preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to preview route' : err.message } });
   }
 });
 
-// POST /api/v1/liquidity/batch — batch-execute multiple orders
+// POST /api/v1/liquidity/orders — persist an idempotent route preview (does not submit a live order)
+app.post('/api/v1/liquidity/orders', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { symbol, side, quantity } = req.body || {};
+    const normalizedSymbol = String(symbol || '').trim().toUpperCase();
+    const normalizedSide = String(side || '').trim().toUpperCase();
+    const quantityValue = String(quantity ?? '').trim();
+    const clientOrderId = String(req.get('Idempotency-Key') || req.body?.clientOrderId || '').trim();
+
+    if (!clientOrderId || clientOrderId.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key or clientOrderId (max 128 characters) is required' } });
+    }
+    if (!/^(0|[1-9]\\d{0,21})(\\.\\d{1,8})?$/.test(quantityValue) || Number(quantityValue) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be positive with up to 8 decimal places' } });
+    }
+
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ symbol: normalizedSymbol, side: normalizedSide, quantity: quantityValue }))
+      .digest('hex');
+
+    await client.query('BEGIN');
+    const { rows: [existing] } = await client.query(
+      `SELECT * FROM router_orders
+       WHERE user_id = $1 AND client_order_id = $2
+       FOR UPDATE`,
+      [req.user.id, clientOrderId]
+    );
+
+    if (existing) {
+      if (existing.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency key was already used for a different router request' } });
+      }
+      await client.query('COMMIT');
+      return res.status(200).json({ status: 'success', data: serializeRouterOrder(existing) });
+    }
+
+    const decision = await smartOrderRouter.preview({
+      symbol: normalizedSymbol,
+      side: normalizedSide,
+      quantity: quantityValue
+    });
+
+    const { rows: insertedRows } = await client.query(
+      `INSERT INTO router_orders
+         (user_id, client_order_id, request_hash, symbol, side, quantity, status,
+          selected_venue, quote_snapshot, decision)
+       VALUES ($1, $2, $3, $4, $5, $6, 'PREVIEWED', $7, $8::jsonb, $9::jsonb)
+       ON CONFLICT (user_id, client_order_id) DO NOTHING
+       RETURNING *`,
+      [
+        req.user.id,
+        clientOrderId,
+        requestHash,
+        decision.symbol,
+        decision.side,
+        String(decision.quantity),
+        decision.selectedVenue,
+        JSON.stringify(decision.selectedQuote),
+        JSON.stringify(decision)
+      ]
+    );
+
+    let order = insertedRows[0];
+    if (!order) {
+      const { rows: [concurrentOrder] } = await client.query(
+        `SELECT * FROM router_orders
+         WHERE user_id = $1 AND client_order_id = $2
+         FOR UPDATE`,
+        [req.user.id, clientOrderId]
+      );
+      if (!concurrentOrder || concurrentOrder.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency key conflicts with another router request' } });
+      }
+      order = concurrentOrder;
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'SMART_ROUTER_PREVIEW_CREATED', $2, $3)`,
+      [req.user.id, JSON.stringify({ router_order_id: order.id, client_order_id: clientOrderId, selected_venue: decision.selectedVenue }), req.ip]
+    );
+
+    await client.query('COMMIT');
+    return res.status(insertedRows.length ? 201 : 200).json({ status: 'success', data: serializeRouterOrder(order) });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    const status = err.statusCode || 500;
+    if (status === 500) console.error('create router preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to create router preview' : err.message } });
+  } finally {
+    client.release();
+  }
+});
+
+// GET /api/v1/liquidity/orders/:id — fetch only the authenticated user's router order
+app.get('/api/v1/liquidity/orders/:id', auth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid router order id' } });
+    }
+    const { rows: [order] } = await query(
+      'SELECT * FROM router_orders WHERE id = $1 AND user_id = $2',
+      [id, req.user.id]
+    );
+    if (!order) return res.status(404).json({ status: 'error', message: { error: 'Router order not found' } });
+    return res.status(200).json({ status: 'success', data: serializeRouterOrder(order) });
+  } catch (err) {
+    console.error('fetch router order error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch router order' } });
+  }
+});
+
+// GET /api/v1/liquidity/orders/:id/report — JSON or CSV route decision report
+app.get('/api/v1/liquidity/orders/:id/report', auth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid router order id' } });
+    }
+    const { rows: [order] } = await query(
+      'SELECT * FROM router_orders WHERE id = $1 AND user_id = $2',
+      [id, req.user.id]
+    );
+    if (!order) return res.status(404).json({ status: 'error', message: { error: 'Router order not found' } });
+
+    const report = serializeRouterOrder(order);
+    if (String(req.query.format || '').toLowerCase() === 'csv') {
+      const quotes = [order.decision?.selectedQuote, ...(order.decision?.alternatives || []), ...(order.decision?.excludedVenues || [])].filter(Boolean);
+      const headers = ['venue', 'mode', 'eligible', 'rank', 'price', 'fee', 'totalCost', 'netProceeds', 'quoteAgeMs', 'selected', 'exclusionReason', 'reason'];
+      const rows = quotes.map((quote) => headers.map((header) => csvValue(quote[header])).join(','));
+      return res
+        .set('Content-Type', 'text/csv; charset=utf-8')
+        .set('Content-Disposition', `attachment; filename="router-order-${id}-report.csv"`)
+        .status(200)
+        .send([headers.join(','), ...rows].join('\n'));
+    }
+    return res.status(200).json({ status: 'success', data: { order: report, decision: order.decision } });
+  } catch (err) {
+    console.error('router report error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to generate router report' } });
+  }
+});
+
+// POST /api/v1/liquidity/batch — create route previews for a batch (no execution)
 app.post('/api/v1/liquidity/batch', auth, async (req, res) => {
   try {
     const { orders } = req.body || {};
     if (!Array.isArray(orders) || orders.length === 0 || orders.length > 20) {
       return res.status(400).json({ status: 'error', message: { error: 'orders must be a non-empty array of at most 20 entries' } });
     }
-    for (const o of orders) {
-      const s = String(o?.symbol || '').toUpperCase();
-      if (!LQ_SYMBOLS.includes(s) || !Number.isFinite(Number(o?.quantity)) || Number(o?.quantity) <= 0) {
-        return res.status(400).json({ status: 'error', message: { error: 'Each order needs a supported symbol and a positive quantity' } });
-      }
+
+    const results = {};
+    for (const order of orders) {
+      const symbol = String(order?.symbol || '').trim().toUpperCase();
+      const side = String(order?.side || '').trim().toUpperCase();
+      const decision = await smartOrderRouter.preview({ symbol, side, quantity: String(order?.quantity ?? '') });
+      if (!results[symbol]) results[symbol] = { route: decision, individualOrders: [] };
+      results[symbol].individualOrders.push({
+        ...order,
+        status: 'PREVIEWED',
+        executedQuantity: 0,
+        selectedVenue: decision.selectedVenue,
+        estimatedPrice: decision.selectedQuote.price
+      });
     }
-    const result = await liquidityRouter.batchExecute(orders);
+
+    const batchId = `BATCH_PREVIEW_${crypto.randomUUID()}`;
     await query(
       'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
-      [req.user.id, 'liquidity_batch', JSON.stringify({ batchId: result.batchId, totalOrders: result.totalOrders }), req.ip]
+      [req.user.id, 'LIQUIDITY_BATCH_PREVIEW', JSON.stringify({ batchId, totalOrders: orders.length, symbols: Object.keys(results) }), req.ip]
     );
-    res.status(201).json({ status: 'success', data: result });
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        batchId,
+        symbols: Object.keys(results),
+        totalOrders: orders.length,
+        results,
+        metadata: { executionMode: 'PREVIEW_ONLY', liveExecutionEnabled: false }
+      }
+    });
   } catch (err) {
-    console.error('liquidity batch error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to execute batch orders' } });
+    const status = err.statusCode || 400;
+    console.error('liquidity batch preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: err.message } });
   }
 });
 
@@ -4243,11 +4412,11 @@ app.get('/api/v1/liquidity/risk', auth, async (req, res) => {
 // GET /api/v1/liquidity/health — provider health check
 app.get('/api/v1/liquidity/health', auth, async (_req, res) => {
   try {
-    const results = await liquidityRouter.healthCheck();
-    res.status(200).json({ status: 'success', data: { health: results } });
+    const health = await smartOrderRouter.getVenueHealth();
+    return res.status(200).json({ status: 'success', data: { health } });
   } catch (err) {
     console.error('liquidity health error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to check provider health' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to check provider health' } });
   }
 });
 
