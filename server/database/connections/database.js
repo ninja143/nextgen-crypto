@@ -1,7 +1,8 @@
 import { Pool } from 'pg';
 import dotenv from 'dotenv';
 
-dotenv.config({ path: [new URL('../../config.env', import.meta.url), new URL('../../.env', import.meta.url)] });
+dotenv.config({ path: new URL('../../../.env', import.meta.url) });
+dotenv.config({ path: new URL('../../../config.env', import.meta.url) });
 
 const pool = new Pool({
   host: process.env.DB_HOST || 'localhost',

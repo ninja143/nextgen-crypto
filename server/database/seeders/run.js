@@ -1,7 +1,7 @@
 import { runAllMigrations } from '../migrations/migrate.js';
 import pool, { ensureDatabase } from '../connections/database.js';
 import { readdirSync } from 'fs';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { dirname, join } from 'path';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -26,7 +26,7 @@ async function markSeederApplied(name) {
 }
 
 async function runSeeder(file) {
-  const seeder = await import(join(__dirname, file));
+  const seeder = await import(pathToFileURL(join(__dirname, file)).href);
   const fn = seeder.up || seeder.default || seeder.main;
   if (typeof fn === 'function') {
     await fn(pool);

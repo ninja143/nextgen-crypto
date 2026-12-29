@@ -32,7 +32,7 @@ export const up = async (poolArg) => {
         label VARCHAR(120),
         role VARCHAR(20) NOT NULL DEFAULT 'TRADER'
           CHECK (role IN ('ADMIN','TREASURY','TRADER','VIEWER')),
-        balances JSONB NOT NULL DEFAULT '{}::jsonb',
+        balances JSONB NOT NULL DEFAULT '{}'::jsonb,
         status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
           CHECK (status IN ('ACTIVE','FROZEN')),
         total_deposited NUMERIC(30, 8) NOT NULL DEFAULT 0,
