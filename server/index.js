@@ -4173,7 +4173,7 @@ app.post('/api/v1/liquidity/route', auth, async (req, res) => {
   try {
     const { symbol, side, quantity } = req.body || {};
     const quantityValue = String(quantity ?? '').trim();
-    if (!/^(0|[1-9]\\d{0,21})(\\.\\d{1,8})?$/.test(quantityValue) || Number(quantityValue) <= 0) {
+    if (!/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(quantityValue) || Number(quantityValue) <= 0) {
       return res.status(400).json({ status: 'error', message: { error: 'Quantity must be positive with up to 8 decimal places' } });
     }
     const decision = await smartOrderRouter.preview({ symbol, side, quantity: quantityValue });
@@ -4202,7 +4202,7 @@ app.post('/api/v1/liquidity/orders', auth, async (req, res) => {
     if (!clientOrderId || clientOrderId.length > 128) {
       return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key or clientOrderId (max 128 characters) is required' } });
     }
-    if (!/^(0|[1-9]\\d{0,21})(\\.\\d{1,8})?$/.test(quantityValue) || Number(quantityValue) <= 0) {
+    if (!/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(quantityValue) || Number(quantityValue) <= 0) {
       return res.status(400).json({ status: 'error', message: { error: 'Quantity must be positive with up to 8 decimal places' } });
     }
 
