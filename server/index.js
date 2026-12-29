@@ -3363,50 +3363,97 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
   const client = await pool.connect();
   try {
     const withdrawalId = Number(req.params.id);
-    const { status: newStatus, txid } = req.body;
-    if (!Number.isSafeInteger(withdrawalId) || withdrawalId <= 0) {
-      return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal id is required' } });
+    const { status: newStatus, txid } = req.body || {};
+    if (!Number.isSafeInteger(withdrawalId) || withdrawalId <= 0
+      || !['COMPLETED', 'REJECTED'].includes(newStatus)) {
+      return res.status(400).json({ status: 'error', message: { error: "A valid withdrawal id and status 'COMPLETED' or 'REJECTED' are required" } });
     }
-    if (!newStatus || !['COMPLETED', 'REJECTED'].includes(newStatus)) {
-      return res.status(400).json({ status: 'error', message: { error: "status must be 'COMPLETED' or 'REJECTED'" } });
-    }
-    if (newStatus === 'COMPLETED' && (!txid || typeof txid !== 'string' || txid.trim().length > 255)) {
+    if (newStatus === 'COMPLETED' && (!txid || typeof txid !== 'string' || txid.trim().length < 10 || txid.trim().length > 255)) {
       return res.status(400).json({ status: 'error', message: { error: 'A valid external transaction id is required to complete a withdrawal' } });
     }
 
     await client.query('BEGIN');
-
     const { rows: [withdrawal] } = await client.query(
       `SELECT * FROM transactions WHERE id = $1 AND type = 'WITHDRAWAL' FOR UPDATE`,
       [withdrawalId]
     );
-    if (!withdrawal) {
+    if (!withdrawal || withdrawal.status !== 'PENDING') {
       await client.query('ROLLBACK');
-      return res.status(404).json({ status: 'error', message: { error: 'Withdrawal not found' } });
-    }
-    if (withdrawal.status !== 'PENDING') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ status: 'error', message: { error: 'Withdrawal already processed' } });
+      return res.status(404).json({ status: 'error', message: { error: 'Pending withdrawal not found' } });
     }
 
     const fundsReserved = withdrawal.metadata?.funds_reserved === true;
-    if (newStatus === 'COMPLETED' && !fundsReserved) {
+    if (!fundsReserved) {
       await client.query('ROLLBACK');
-      return res.status(409).json({
-        status: 'error',
-        message: { error: 'This legacy withdrawal has no recorded funds reservation and cannot be completed automatically' },
-      });
+      return res.status(409).json({ status: 'error', message: { error: 'Withdrawal has no recorded funds reservation and cannot be settled or refunded automatically' } });
     }
 
-    if (newStatus === 'REJECTED' && fundsReserved) {
-      const { rows: [wallet] } = await client.query(
-        `SELECT id FROM wallets WHERE user_id = $1 FOR UPDATE`,
-        [withdrawal.user_id]
+    const { rows: [wallet] } = await client.query(
+      'SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE',
+      [withdrawal.user_id]
+    );
+    if (!wallet) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Wallet not found for reserved withdrawal' } });
+    }
+    const balances = typeof wallet.balances === 'object' && wallet.balances
+      ? wallet.balances
+      : JSON.parse(wallet.balances || '{}');
+
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId: withdrawal.user_id,
+      assetCode: withdrawal.coin,
+      openingBalance: String(balances[withdrawal.coin] ?? '0'),
+      createdBy: req.user.id
+    });
+    const withdrawalClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:withdrawal-clearing',
+      assetCode: withdrawal.coin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'pending-withdrawal-reservations' }
+    });
+
+    const { rows: [clearingBalance] } = await client.query(
+      `SELECT COALESCE(SUM(CASE WHEN entry_side = 'CREDIT' THEN amount ELSE -amount END), 0) >= $2::numeric AS sufficient
+       FROM ledger_entries WHERE ledger_account_id = $1`,
+      [withdrawalClearingAccount.id, String(withdrawal.amount)]
+    );
+    if (!clearingBalance?.sufficient) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Ledger clearing balance does not cover this withdrawal reservation' } });
+    }
+
+    if (newStatus === 'COMPLETED') {
+      const platformAssetAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:asset',
+        assetCode: withdrawal.coin,
+        accountType: 'PLATFORM_ASSET',
+        metadata: { accountPurpose: 'platform-asset-balance' }
+      });
+      const { rows: [assetBalance] } = await client.query(
+        `SELECT COALESCE(SUM(CASE WHEN entry_side = 'DEBIT' THEN amount ELSE -amount END), 0) >= $2::numeric AS sufficient
+         FROM ledger_entries WHERE ledger_account_id = $1`,
+        [platformAssetAccount.id, String(withdrawal.amount)]
       );
-      if (!wallet) {
+      if (!assetBalance?.sufficient) {
         await client.query('ROLLBACK');
-        return res.status(404).json({ status: 'error', message: { error: 'Wallet not found while releasing reserved funds' } });
+        return res.status(409).json({ status: 'error', message: { error: 'Platform asset ledger balance does not cover this withdrawal settlement' } });
       }
+
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `withdrawal-complete:${withdrawalId}`,
+        transactionType: 'WITHDRAWAL_SETTLEMENT',
+        scope: 'ledger:withdrawal-settlement',
+        idempotencyKey: `withdrawal-complete:${withdrawalId}`,
+        description: 'Settle a reserved external withdrawal',
+        createdBy: req.user.id,
+        metadata: { withdrawalId, userId: withdrawal.user_id, txid: txid.trim() },
+        entries: [
+          { accountId: withdrawalClearingAccount.id, side: 'DEBIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) },
+          { accountId: platformAssetAccount.id, side: 'CREDIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) }
+        ]
+      });
+    } else {
       await client.query(
         `UPDATE wallets
          SET balances = jsonb_set(
@@ -3419,6 +3466,20 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
          WHERE user_id = $3`,
         [withdrawal.coin, String(withdrawal.amount), withdrawal.user_id]
       );
+
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `withdrawal-reject:${withdrawalId}`,
+        transactionType: 'WITHDRAWAL_REFUND',
+        scope: 'ledger:withdrawal-refund',
+        idempotencyKey: `withdrawal-reject:${withdrawalId}`,
+        description: 'Release a rejected withdrawal reservation back to the customer',
+        createdBy: req.user.id,
+        metadata: { withdrawalId, userId: withdrawal.user_id },
+        entries: [
+          { accountId: withdrawalClearingAccount.id, side: 'DEBIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) },
+          { accountId: userLedgerAccount.id, side: 'CREDIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) }
+        ]
+      });
     }
 
     await client.query(
@@ -3429,7 +3490,6 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
        WHERE id = $3`,
       [newStatus, newStatus === 'COMPLETED' ? txid.trim() : null, withdrawalId]
     );
-
     if (newStatus === 'COMPLETED') {
       await client.query(
         `UPDATE wallets
@@ -3446,7 +3506,7 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
         withdrawal_id: withdrawalId,
         decision: newStatus,
         reviewed_by: req.user.id,
-        funds_reserved: fundsReserved,
+        funds_reserved: true,
         txid: newStatus === 'COMPLETED' ? txid.trim() : null
       })]
     );
@@ -3454,9 +3514,9 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
     await client.query('COMMIT');
     return res.status(200).json({ status: 'success', message: { message: `Withdrawal ${newStatus.toLowerCase()}` } });
   } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    try { await client.query('ROLLBACK'); } catch { /* ignore rollback errors */ }
     console.error('admin withdrawal review error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to review withdrawal' } });
+    return res.status(err.statusCode || 500).json({ status: 'error', message: { error: err.statusCode ? err.message : 'Failed to review withdrawal' } });
   } finally {
     client.release();
   }
