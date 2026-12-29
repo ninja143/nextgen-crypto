@@ -101,6 +101,8 @@ export default function Router() {
         { path: 'portfolio-margin', element: <PortfolioMargin /> },
         { path: 'multi-sig-custody', element: <MultiSigCustody /> },
         { path: 'kyc-compliance', element: <KycCompliance /> },
+        { path: 'institutional-api', element: <InstitutionalApiKeys /> },
+        { path: 'compliance-admin', element: <ComplianceAdmin /> },
         { path: 'derivatives-desk', element: <DerivativesDesk /> },
         { path: 'liquidity-router', element: <LiquidityRouter /> },
         { path: 'copy-trading', element: <CopyTrading /> },
@@ -153,6 +155,8 @@ const ZKPProofOfReserves = Loadable(lazy(() => import('../pages/ZKPProofOfReserv
 const PortfolioMargin = Loadable(lazy(() => import('../pages/PortfolioMargin')));
 const MultiSigCustody = Loadable(lazy(() => import('../pages/MultiSigCustody')));
 const KycCompliance = Loadable(lazy(() => import('../pages/KycCompliance')));
+const InstitutionalApiKeys = Loadable(lazy(() => import('../pages/InstitutionalApiKeys')));
+const ComplianceAdmin = Loadable(lazy(() => import('../pages/ComplianceAdmin')));
 const DerivativesDesk = Loadable(lazy(() => import('../pages/DerivativesDesk')));
 const LiquidityRouter = Loadable(lazy(() => import('../pages/LiquidityRouter')));
 const CopyTrading = Loadable(lazy(() => import('../pages/CopyTrading')));
