@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import { hashLeaf, verifyMerkleProof } from '../server/services/proofOfReserves/merkle.js';
+import { hashLeaf, hashSnapshotArtifact, verifyMerkleProof } from '../server/services/proofOfReserves/merkle.js';
 
 const filePath = process.argv[2];
 if (!filePath) {
@@ -13,6 +13,7 @@ if (!filePath) {
     const leafMatches = computedLeaf === proof.commitment;
     const inclusionValid = leafMatches
       && verifyMerkleProof(computedLeaf, proof.proof, proof.merkle_root);
+    const snapshotChecksumValid = hashSnapshotArtifact(proof) === proof.snapshot_checksum;
 
     const result = {
       valid: inclusionValid,
@@ -20,13 +21,14 @@ if (!filePath) {
       user_id: proof.user_id,
       leaf_matches: leafMatches,
       merkle_inclusion_valid: inclusionValid,
+      snapshot_checksum_valid: snapshotChecksumValid,
       solvency_status: proof.solvency_status,
       reserve_status: proof.reserve_status,
       note: 'This verifies liability inclusion in the published Merkle root. It does not prove control of external reserve assets.'
     };
 
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    if (!inclusionValid) process.exitCode = 1;
+    if (!inclusionValid || !snapshotChecksumValid) process.exitCode = 1;
   } catch (error) {
     process.stderr.write(`Unable to verify proof: ${error.message}\n`);
     process.exitCode = 1;
