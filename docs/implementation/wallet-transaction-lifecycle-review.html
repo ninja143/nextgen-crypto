@@ -88,6 +88,17 @@ ul,ol{padding-left:22px}li{margin:6px 0}.badge{font-size:11px;font-weight:800;le
 <li>Transfer retries with the same idempotency key return the original result and do not move funds twice.</li>
 <li>Every failure path rolls back all wallet and transaction changes.</li>
 </ul>
-<div class="alert caution"><strong>Verification boundary:</strong> These findings are based on the checked source excerpts and the initial schema definition. The full migration chain, deployed database schema, frontend request payloads, and runtime behaviour still require verification. No database was modified and no financial code was changed in this review.</div>
+<div class="alert caution"><strong>Verification boundary:</strong> These findings are based on the checked source excerpts and the initial schema definition. The full migration chain, deployed database schema, frontend request payloads, and runtime behaviour still require verification. The changes are source-level implementation only; no database was modified and no customer funds were moved during this work.</div>
+<h2>7. Implemented remediation on the Phase 0 branch</h2>
+<ul>
+<li>Deposit creation now writes <code>type = DEPOSIT</code>, <code>status = PENDING</code>, and the intended address into the correct column.</li>
+<li>Withdrawal creation now writes <code>type = WITHDRAWAL</code>, reserves the requested wallet amount under a row lock, and records the reservation in transaction metadata.</li>
+<li>Optional idempotency keys prevent duplicate deposit and withdrawal requests; reusing a key with a different request body is rejected.</li>
+<li>Rejecting a new withdrawal releases only the amount previously reserved. Legacy pending withdrawals without a reservation are not refunded automatically.</li>
+<li>Completing a withdrawal requires an external transaction ID and a recorded funds reservation. The application does not broadcast a blockchain transaction.</li>
+<li>Deposit credits and withdrawal reservation/refund arithmetic use PostgreSQL numeric operations instead of JavaScript floating-point balance calculations.</li>
+<li>Migrations 014 and 015 are included in the server startup migration sequence.</li>
+</ul>
+<p>These changes are committed on <code>feature/phase-0-foundation</code>. PostgreSQL migration execution, API integration tests, concurrency tests and end-to-end review are still required before production rollout.</p>
 <footer>NextGen Crypto · Wallet lifecycle review · Phase 0 · Static source analysis</footer>
 </main></body></html>
