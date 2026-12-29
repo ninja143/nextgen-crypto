@@ -116,8 +116,9 @@ ul,ol{padding-left:22px}li{margin:6px 0}.badge{font-size:11px;font-weight:800;le
 <li>Withdrawal request: debit user liability and credit withdrawal clearing in the same transaction as the wallet reservation.</li>
 <li>Withdrawal rejection: debit clearing and credit user liability while restoring the wallet amount.</li>
 <li>Withdrawal completion: debit clearing and credit platform asset only when the specific reservation exists, the platform asset ledger balance is sufficient, and an external transaction id is provided.</li>
+<li>Staking: move user liability to staking clearing on stake; on unstake, release principal and account for rewards and early-exit penalties with balanced entries. Legacy active stakes are offset to suspense pending reconciliation.</li>
 <li>Ledger posting uses exact decimal strings, per-asset balancing, scoped idempotency, append-only entries and audit events.</li>
 </ul>
-<p>Opening balances are offset to an UNVERIFIED suspense account. This is an accounting migration aid, not proof that platform reserves exist. Staking, margin, OTC, DEX, gamification and other wallet-mutating features remain outside this initial ledger integration and must be connected before the ledger is the complete product-wide balance source.</p>
+<p>Opening balances are offset to an UNVERIFIED suspense account. This is an accounting migration aid, not proof that platform reserves exist. Margin, OTC, DEX, gamification and other wallet-mutating features remain outside this initial ledger integration and must be connected before the ledger is the complete product-wide balance source.</p>
 <footer>NextGen Crypto · Wallet lifecycle review · Phase 0 · Static source analysis</footer>
 </main></body></html>
