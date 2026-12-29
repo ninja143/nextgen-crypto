@@ -6,11 +6,9 @@ import express from 'express';
 import http from 'http';
 import cors from 'cors';
 import { Server as SocketIOServer } from 'socket.io';
-import { createRequire } from 'module';
-
-const require = createRequire(import.meta.url);
-const LiquidityRouter = require('../src/services/LiquidityRouter.js');
 import jwt from 'jsonwebtoken';
+const LiquidityRouterModule = await import('../src/services/LiquidityRouter.js');
+const LiquidityRouter = LiquidityRouterModule.default;
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import pool, { query } from './database/connections/database.js';

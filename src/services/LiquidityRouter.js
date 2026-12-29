@@ -355,4 +355,4 @@ class LiquidityRouter {
   }
 }
 
-module.exports = LiquidityRouter;
+export default LiquidityRouter;
