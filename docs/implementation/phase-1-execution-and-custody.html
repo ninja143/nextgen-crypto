@@ -54,6 +54,20 @@ ul{padding-left:21px;margin-bottom:0}.footer{font-size:12px;color:var(--muted);m
 </ul>
 </section>
 <section>
+<h2>Implemented smart router v1</h2>
+<p>The initial router implementation is committed as a deterministic preview engine. It uses two mock venue adapters and one disabled sandbox adapter; it does not connect to a live exchange or submit an order.</p>
+<table><thead><tr><th>Endpoint</th><th>Purpose</th><th>Safety behaviour</th></tr></thead><tbody>
+<tr><td><code>GET /api/v1/liquidity/providers</code></td><td>List adapter mode, fee, capacity and health.</td><td>Sandbox adapter reports disabled until a real adapter and credentials are configured.</td></tr>
+<tr><td><code>POST /api/v1/liquidity/route</code></td><td>Calculate a fresh route preview.</td><td>Returns <code>PREVIEW_ONLY</code>; no execution occurs.</td></tr>
+<tr><td><code>POST /api/v1/liquidity/orders</code></td><td>Persist a preview with a client idempotency key.</td><td>Same key + same request returns the original preview; changed payload is rejected.</td></tr>
+<tr><td><code>GET /api/v1/liquidity/orders/:id</code></td><td>Fetch the user's saved preview.</td><td>Records are scoped to the authenticated user.</td></tr>
+<tr><td><code>GET /api/v1/liquidity/orders/:id/report</code></td><td>Return the decision report as JSON or CSV.</td><td>Report access is user-scoped.</td></tr>
+<tr><td><code>POST /api/v1/liquidity/batch</code></td><td>Create previews for a batch of requests.</td><td>Batch is preview-only; it does not submit orders.</td></tr>
+</tbody></table>
+<p>The router ranks BUY routes by estimated total cost and SELL routes by estimated net proceeds, including venue fees and settlement cost. Unhealthy venues, stale quotes, insufficient depth and venue order-limit violations are excluded. The dashboard now labels the result as a preview, shows alternatives and can download a CSV decision report.</p>
+<p>Persistence is provided by migration <code>101_smart_order_router.js</code> and the <code>router_orders</code> table. Focused routing tests cover BUY/SELL selection, settlement costs, stale quotes, capacity and invalid inputs.</p>
+</section>
+<section>
 <h2>Multisig workflow</h2>
 <table><thead><tr><th>Step</th><th>Behaviour</th><th>Safety rule</th></tr></thead><tbody>
 <tr><td>Proposal</td><td>Create a typed transaction proposal and signer threshold snapshot.</td><td>No wallet transaction is broadcast on proposal creation.</td></tr>
