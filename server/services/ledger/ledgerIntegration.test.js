@@ -109,6 +109,19 @@ test('PostgreSQL migrations, atomic ledger posting, idempotency and immutability
       /ledger entries are immutable/
     );
 
+    await assert.rejects(
+      () => pool.query('UPDATE ledger_transactions SET description = $1 WHERE id = $2', ['tampered', posted.id]),
+      /posted ledger transaction headers are immutable/
+    );
+    await assert.rejects(
+      () => pool.query('UPDATE audit_events SET details = \'{}\'::jsonb WHERE resource_id = $1', [posted.id]),
+      /audit events are immutable/
+    );
+    await assert.rejects(
+      () => pool.query('UPDATE ledger_accounts SET account_code = $1 WHERE id = $2', ['changed-account', firstAccount.id]),
+      /ledger account identity is immutable/
+    );
+
     const triggerClient = await pool.connect();
     try {
       await triggerClient.query('BEGIN');
