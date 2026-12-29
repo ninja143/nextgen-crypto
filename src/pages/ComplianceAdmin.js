@@ -220,7 +220,7 @@ export default function ComplianceAdmin() {
               </TextField>
               <Button type="submit" variant="contained" disabled={loading}>Save tier policy</Button>
             </Box>
-            <Typography variant="caption" color="text.secondary">Example JSON: {"{ "USDT": 10000, "BTC": 0.25 }"}</Typography>
+            <Typography variant="caption" color="text.secondary">Example JSON: <code>{'{ "USDT": 10000, "BTC": 0.25 }'}</code></Typography>
             <TableContainer sx={{ mt: 2 }}>
               <Table size="small">
                 <TableHead><TableRow><TableCell>Tier</TableCell><TableCell>Enabled</TableCell><TableCell>Max Leverage</TableCell><TableCell>Policy Version</TableCell></TableRow></TableHead>
