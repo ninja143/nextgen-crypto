@@ -977,7 +977,7 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
       );
 
       const { rows: [idempotency] } = await client.query(
-        `SELECT request_hash, status, response_body
+        `SELECT request_hash, status, response_status, response_body
          FROM idempotency_keys
          WHERE scope = $1 AND idempotency_key = $2
          FOR UPDATE`,
