@@ -23,6 +23,7 @@ import { up as initializeReferralAffiliate } from './database/migrations/006_ref
 import { up as initializeOtcDesk } from './database/migrations/007_otc_desk.js';
 import { up as initializeDexAggregator } from './database/migrations/008_dex_aggregator.js';
 import { up as initializeGamification } from './database/migrations/009_gamification.js';
+import { up as initializeInsuranceFund } from './database/migrations/010_insurance_fund.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -2250,6 +2251,253 @@ app.post('/api/v1/admin/gamification/competitions/:id/settle', auth, isAdmin, as
   } catch (err) {
     console.error('admin competition settle error:', err.message);
     res.status(500).json({ status: 'error', message: { error: 'Failed to settle competition' } });
+  }
+});
+
+// ── Insurance Fund & Auto-Deleveraging (Roadmap #24) ───────────────
+// The insurance fund backstops perpetual-liquidation shortfalls so a
+// defaulting trader's creditors are always paid in full. Admin triggers
+// ADL on a specific position; any shortfall is credited to the fund, any
+// surplus is returned to the user.
+const INSURANCE_FUND_ID = 1;
+
+const getFundRow = async (client) => {
+  const { rows: [fund] } = await client.query(
+    `SELECT * FROM insurance_fund WHERE id = $1`,
+    [INSURANCE_FUND_ID]
+  );
+  return fund;
+};
+
+// GET /api/v1/insurance-fund — public fund snapshot
+app.get('/api/v1/insurance-fund', auth, async (req, res) => {
+  try {
+    const { rows: [fund] } = await query(`SELECT * FROM insurance_fund WHERE id = $1`, [INSURANCE_FUND_ID]);
+    if (!fund) return res.status(500).json({ status: 'error', message: { error: 'Fund not initialised' } });
+    const { rows: ledger } = await query(
+      `SELECT l.id, l.entry_type AS entryType, l.amount_usdt AS amountUsdt,
+              l.position_id AS positionId, l.user_id AS userId,
+              u.name AS userName, l.note, l.created_at AS createdAt
+       FROM insurance_fund_ledger l LEFT JOIN users u ON u.id = l.user_id
+       WHERE l.fund_id = $1
+       ORDER BY l.created_at DESC, l.id DESC
+       LIMIT 50`,
+      [INSURANCE_FUND_ID]
+    );
+    const { rows: liquidations } = await query(
+      `SELECT p.id AS positionId, p.symbol, p.side, p.user_id AS userId, u.name AS userName,
+        p.entry_price AS entryPrice, p.quantity, p.open_margin AS openMargin,
+        p.realized_pnl AS realizedPnl, p.closed_at AS closedAt,
+        (SELECT s.pnl FROM derivatives_settlements s
+         WHERE s.position_id = p.id AND s.action IN ('liquidate','close')
+         ORDER BY s.created_at DESC LIMIT 1) AS settlementPnl
+       FROM derivatives_positions p
+       JOIN users u ON u.id = p.user_id
+       WHERE p.status = 'liquidated'
+       ORDER BY p.closed_at DESC NULLS LAST, p.created_at DESC
+       LIMIT 50`
+    );
+    res.json({
+      status: 'success',
+      data: {
+        fund: {
+          balanceUsdt: Number(fund.balance_usdt),
+          totalAdlTransfersUsdt: Number(fund.total_adl_transfers_usdt),
+          totalFundShortfallsUsdt: Number(fund.total_fund_shortfalls_usdt),
+          totalLiquidations: Number(fund.total_liquidations),
+          totalDepositsUsdt: Number(fund.total_deposits_usdt),
+          totalWithdrawalsUsdt: Number(fund.total_withdrawals_usdt),
+          updatedAt: fund.updated_at
+        },
+        ledger,
+        recentLiquidations: liquidations
+      }
+    });
+  } catch (err) {
+    console.error('insurance fund snapshot error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch insurance fund' } });
+  }
+});
+
+// POST /api/v1/insurance-fund/adl — admin: run ADL on a specific position
+app.post('/api/v1/insurance-fund/adl', auth, isAdmin, async (req, res) => {
+  const { positionId, markPrice } = req.body || {};
+  const pid = Number(positionId);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return res.status(400).json({ status: 'error', message: { error: 'positionId (int) required' } });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [pos] } = await client.query(
+      `SELECT * FROM derivatives_positions WHERE id = $1 FOR UPDATE`,
+      [pid]
+    );
+    if (!pos) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Position not found' } });
+    }
+    if (pos.status !== 'open') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Position already closed' } });
+    }
+    const mark = Number(markPrice) || DERIV_MARK_PRICES[pos.symbol] || Number(pos.entry_price);
+    const pnl = derivUnrealizedPnl(pos, mark);
+    const total = Number(pos.realized_pnl) + pnl;
+    const fund = await getFundRow(client);
+    if (!fund) {
+      await client.query('ROLLBACK');
+      return res.status(500).json({ status: 'error', message: { error: 'Fund row missing — re-run migration 010' } });
+    }
+
+    let funded = 0;
+    let userReceives = total + Number(pos.open_margin);
+    if (userReceives < 0) {
+      // ADL shortfall — cover from fund, capping at available balance
+      funded = Math.min(Math.abs(userReceives), Number(fund.balance_usdt));
+      const shortfallCovered = Number(funded.toFixed(4));
+      userReceives = 0;
+      // Record shortfall entry
+      await client.query(
+        `INSERT INTO insurance_fund_ledger (fund_id, entry_type, amount_usdt, position_id, user_id, admin_id, note, created_at)
+         VALUES ($1,'FUND_COVERED',$2,$3,$4,$5,$6,NOW())`,
+        [INSURANCE_FUND_ID, -shortfallCovered, pos.id, pos.user_id, req.user.id,
+         `ADL on ${pos.symbol} position ${pos.id} @ ${mark}`]
+      );
+      await client.query(
+        `UPDATE insurance_fund
+         SET balance_usdt = $1, total_fund_shortfalls_usdt = $2, total_liquidations = $3, updated_at = NOW()
+         WHERE id = $4`,
+        [Number(fund.balance_usdt) - shortfallCovered,
+         Number(fund.total_fund_shortfalls_usdt) + shortfallCovered,
+         Number(fund.total_liquidations) + 1,
+         INSURANCE_FUND_ID]
+      );
+    } else {
+      // Surplus goes back to user account
+      const { rows: [acct] } = await client.query(
+        `SELECT * FROM derivatives_accounts WHERE user_id = $1 FOR UPDATE`,
+        [pos.user_id]
+      );
+      if (acct) {
+        const balances = JSON.parse(JSON.stringify(acct.balances));
+        balances.USDT = Number((Number(balances.USDT || 0) + userReceives).toFixed(4));
+        await client.query(
+          `UPDATE derivatives_accounts SET balances = $1, updated_at = NOW() WHERE id = $2`,
+          [JSON.stringify(balances), acct.id]
+        );
+      }
+    }
+
+    // Close position as liquidated
+    await client.query(
+      `UPDATE derivatives_positions SET status = 'liquidated', realized_pnl = $1, closed_at = NOW() WHERE id = $2`,
+      [total, pos.id]
+    );
+    await client.query(
+      `INSERT INTO derivatives_settlements (position_id, user_id, action, price, pnl, details)
+       VALUES ($1,$2,'liquidate',$3,$4,$5)`,
+      [pos.id, pos.user_id, mark, total, JSON.stringify({ adl: true, fundedByFund: funded, markPrice: mark })]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1,$2,$3,$4)`,
+      [req.user.id, 'INSURANCE_FUND_ADL', JSON.stringify({ positionId: pos.id, symbol: pos.symbol, mark, pnl: total, funded }), req.ip]
+    );
+    await client.query('COMMIT');
+    res.json({
+      status: 'success',
+      data: { positionId: pos.id, symbol: pos.symbol, mark, positionPnl: Number(total.toFixed(4)), fundedByInsuranceFund: funded, userReceives }
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('insurance fund ADL error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'ADL run failed' } });
+  } finally {
+    client.release();
+  }
+});
+
+// POST /api/v1/insurance-fund/deposit — admin: top up fund from treasury
+app.post('/api/v1/insurance-fund/deposit', auth, isAdmin, async (req, res) => {
+  const amount = Number(req.body?.amountUsdt);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return res.status(400).json({ status: 'error', message: { error: 'Positive amountUsdt required' } });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const fund = await getFundRow(client);
+    if (!fund) {
+      await client.query('ROLLBACK');
+      return res.status(500).json({ status: 'error', message: { error: 'Fund row missing — re-run migration 010' } });
+    }
+    await client.query(
+      `INSERT INTO insurance_fund_ledger (fund_id, entry_type, amount_usdt, admin_id, note, created_at)
+       VALUES ($1,'ADMIN_DEPOSIT',$2,$3,$4,NOW())`,
+      [INSURANCE_FUND_ID, amount, req.user.id, `Admin deposit via ${req.ip ? 'api' : 'console'}`]
+    );
+    await client.query(
+      `UPDATE insurance_fund
+       SET balance_usdt = $1, total_deposits_usdt = $2, updated_at = NOW()
+       WHERE id = $3`,
+      [Number(fund.balance_usdt) + amount, Number(fund.total_deposits_usdt) + amount, INSURANCE_FUND_ID]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1,$2,$3,$4)`,
+      [req.user.id, 'INSURANCE_FUND_DEPOSIT', JSON.stringify({ amountUsdt: amount }), req.ip]
+    );
+    await client.query('COMMIT');
+    res.json({ status: 'success', data: { newBalance: Number((Number(fund.balance_usdt) + amount).toFixed(4)) } });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('insurance fund deposit error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Deposit failed' } });
+  } finally {
+    client.release();
+  }
+});
+
+// POST /api/v1/insurance-fund/withdraw — admin: sweep excess back to treasury
+app.post('/api/v1/insurance-fund/withdraw', auth, isAdmin, async (req, res) => {
+  const amount = Number(req.body?.amountUsdt);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return res.status(400).json({ status: 'error', message: { error: 'Positive amountUsdt required' } });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const fund = await getFundRow(client);
+    if (!fund) {
+      await client.query('ROLLBACK');
+      return res.status(500).json({ status: 'error', message: { error: 'Fund row missing — re-run migration 010' } });
+    }
+    if (Number(fund.balance_usdt) < amount) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient fund balance for withdrawal' } });
+    }
+    await client.query(
+      `INSERT INTO insurance_fund_ledger (fund_id, entry_type, amount_usdt, admin_id, note, created_at)
+       VALUES ($1,'ADMIN_WITHDRAWAL',$2,$3,$4,NOW())`,
+      [INSURANCE_FUND_ID, -amount, req.user.id, `Admin withdrawal via ${req.ip ? 'api' : 'console'}`]
+    );
+    await client.query(
+      `UPDATE insurance_fund
+       SET balance_usdt = $1, total_withdrawals_usdt = $2, updated_at = NOW()
+       WHERE id = $3`,
+      [Number(fund.balance_usdt) - amount, Number(fund.total_withdrawals_usdt) + amount, INSURANCE_FUND_ID]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1,$2,$3,$4)`,
+      [req.user.id, 'INSURANCE_FUND_WITHDRAW', JSON.stringify({ amountUsdt: amount }), req.ip]
+    );
+    await client.query('COMMIT');
+    res.json({ status: 'success', data: { newBalance: Number((Number(fund.balance_usdt) - amount).toFixed(4)) } });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('insurance fund withdrawal error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Withdrawal failed' } });
+  } finally {
+    client.release();
   }
 });
 
@@ -4989,6 +5237,7 @@ async function start() {
     await initializeOtcDesk();
     await initializeDexAggregator();
     await initializeGamification();
+    await initializeInsuranceFund();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);

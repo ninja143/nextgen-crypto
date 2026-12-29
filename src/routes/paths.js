@@ -43,6 +43,7 @@ export const PATH_DASHBOARD = {
     otcDesk: path(ROOTS_DASHBOARD, '/otc-desk'),
     dexAggregator: path(ROOTS_DASHBOARD, '/dex-aggregator'),
     gamification: path(ROOTS_DASHBOARD, '/gamification'),
+    insuranceFund: path(ROOTS_DASHBOARD, '/insurance-fund'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {
