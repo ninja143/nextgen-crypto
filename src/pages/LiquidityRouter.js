@@ -3,6 +3,7 @@
 // execution, and risk analysis for institutional-grade fills.
 
 import { useEffect, useState, useCallback } from 'react';
+import { io } from 'socket.io-client';
 import {
   Box,
   Card,
@@ -30,12 +31,15 @@ import axios from '../utils/axios';
 import Page from '../components/Page';
 
 const LQ_SYMBOLS = ['BTC', 'ETH', 'BNB'];
+const REALTIME_SERVER = process.env.REACT_APP_NODE_CLIENT_ENV === 'production' ? 'https://api-cr.onrender.com' : 'http://localhost:5001';
 
 export default function LiquidityRouter() {
   const [providers, setProviders] = useState([]);
   const [health, setHealth] = useState({});
   const [route, setRoute] = useState(null);
   const [savedOrder, setSavedOrder] = useState(null);
+  const [liveQuotes, setLiveQuotes] = useState({});
+  const [socketStatus, setSocketStatus] = useState('connecting');
   const [risk, setRisk] = useState(null);
   const [batch, setBatch] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -68,6 +72,53 @@ export default function LiquidityRouter() {
     setError(null);
     if (msg) setSuccess(msg);
   };
+
+  useEffect(() => {
+    const token = window.localStorage.getItem('accessToken');
+    if (!token) {
+      setSocketStatus('disconnected');
+      return undefined;
+    }
+
+    const socket = io(`${REALTIME_SERVER}/market-data`, {
+      auth: { token },
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 500,
+      reconnectionDelayMax: 5000,
+      timeout: 10000
+    });
+
+    const updateQuote = (payload) => {
+      if (!payload?.pair) return;
+      setLiveQuotes((current) => ({
+        ...current,
+        [payload.pair]: {
+          ...(current[payload.pair] || {}),
+          ...payload,
+          quote: payload.quote || current[payload.pair]?.quote,
+          orderbook: payload.orderbook || current[payload.pair]?.orderbook
+        }
+      }));
+    };
+
+    socket.on('connect', () => {
+      setSocketStatus('connected');
+      ['BTC/USDT', 'ETH/USDT', 'BNB/USDT'].forEach((pair) => {
+        socket.emit('market:subscribe', { pair });
+      });
+    });
+    socket.on('disconnect', () => setSocketStatus('disconnected'));
+    socket.on('connect_error', () => setSocketStatus('disconnected'));
+    socket.on('market:snapshot', updateQuote);
+    socket.on('market:update', updateQuote);
+    socket.on('market:error', (payload) => setError(payload?.message || 'Market data subscription failed'));
+
+    return () => {
+      socket.removeAllListeners();
+      socket.disconnect();
+    };
+  }, []);
 
   const fetchProviders = useCallback(async () => {
     try {
@@ -195,6 +246,49 @@ export default function LiquidityRouter() {
             {error}
           </Alert>
         )}
+        <Card sx={{ mb: 3 }}>
+          <CardHeader
+            title="Live Market Data"
+            subheader="Authenticated real-time quotes and order-book snapshots"
+            action={
+              <Chip
+                size="small"
+                label={socketStatus}
+                color={socketStatus === 'connected' ? 'success' : 'default'}
+              />
+            }
+          />
+          <CardContent>
+            <TableContainer>
+              <Table size="small">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Pair</TableCell>
+                    <TableCell>Last / Mid</TableCell>
+                    <TableCell>Bid</TableCell>
+                    <TableCell>Ask</TableCell>
+                    <TableCell>Updated</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {['BTC/USDT', 'ETH/USDT', 'BNB/USDT'].map((pair) => {
+                    const quote = liveQuotes[pair]?.quote || {};
+                    return (
+                      <TableRow key={pair}>
+                        <TableCell>{pair}</TableCell>
+                        <TableCell>{quote.price ?? quote.midPrice ? Number(quote.price ?? quote.midPrice).toLocaleString() : 'Waiting for feed…'}</TableCell>
+                        <TableCell>{quote.bid == null ? '—' : Number(quote.bid).toLocaleString()}</TableCell>
+                        <TableCell>{quote.ask == null ? '—' : Number(quote.ask).toLocaleString()}</TableCell>
+                        <TableCell>{liveQuotes[pair]?.timestamp ? new Date(liveQuotes[pair].timestamp).toLocaleTimeString() : '—'}</TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          </CardContent>
+        </Card>
+
         {success && (
           <Alert severity="success" sx={{ mb: 2 }}>
             {success}
