@@ -21,6 +21,8 @@ export class StaticMockVenueAdapter {
     depthUsd = 1000000,
     maxOrderUsd = 500000,
     latencyMs = 40,
+    settlementCostUsd = 0,
+    settlementType = 'INSTANT',
     isHealthy = true
   }) {
     this.name = name;
@@ -30,6 +32,8 @@ export class StaticMockVenueAdapter {
     this.depthUsd = depthUsd;
     this.maxOrderUsd = maxOrderUsd;
     this.latencyMs = latencyMs;
+    this.settlementCostUsd = settlementCostUsd;
+    this.settlementType = settlementType;
     this.isHealthy = isHealthy;
     this.mode = 'MOCK';
   }
@@ -64,6 +68,8 @@ export class StaticMockVenueAdapter {
       maxOrderUsd: this.maxOrderUsd,
       impactBps,
       latencyMs: this.latencyMs,
+      settlementCostUsd: this.settlementCostUsd,
+      settlementType: this.settlementType,
       timestamp: Date.now(),
       source: 'DETERMINISTIC_MOCK'
     };
@@ -109,7 +115,9 @@ export const createDefaultVenueAdapters = () => [
     feeRate: 0.0008,
     depthUsd: 2500000,
     maxOrderUsd: 1000000,
-    latencyMs: 35
+    latencyMs: 35,
+    settlementCostUsd: 0.15,
+    settlementType: 'INSTANT'
   }),
   new StaticMockVenueAdapter({
     name: 'Nova Mock',
@@ -118,7 +126,9 @@ export const createDefaultVenueAdapters = () => [
     feeRate: 0.001,
     depthUsd: 1800000,
     maxOrderUsd: 750000,
-    latencyMs: 55
+    latencyMs: 55,
+    settlementCostUsd: 0.05,
+    settlementType: 'BATCHED'
   }),
   new DisabledSandboxVenueAdapter()
 ];
@@ -195,8 +205,8 @@ export class SmartOrderRouter {
 
     const withEconomics = eligibleQuotes.map((quote) => {
       const gross = quote.price * parsedQuantity;
-      const totalCost = normalizedSide === 'BUY' ? gross + quote.fee : null;
-      const netProceeds = normalizedSide === 'SELL' ? gross - quote.fee : null;
+      const totalCost = normalizedSide === 'BUY' ? gross + quote.fee + quote.settlementCostUsd : null;
+      const netProceeds = normalizedSide === 'SELL' ? gross - quote.fee - quote.settlementCostUsd : null;
       return { ...quote, gross, totalCost, netProceeds };
     });
 
@@ -240,8 +250,8 @@ export class SmartOrderRouter {
       generatedAt: new Date().toISOString(),
       quoteMaxAgeMs: this.maxQuoteAgeMs,
       methodology: normalizedSide === 'BUY'
-        ? 'Lowest estimated purchase cost including venue fee and deterministic impact'
-        : 'Highest estimated sale proceeds after venue fee and deterministic impact'
+        ? 'Lowest estimated purchase cost including venue fee, settlement cost and deterministic impact'
+        : 'Highest estimated sale proceeds after venue fee, settlement cost and deterministic impact'
     };
   }
 }
