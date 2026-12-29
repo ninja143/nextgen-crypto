@@ -69,6 +69,7 @@ ul{padding-left:21px;margin-bottom:0}.footer{font-size:12px;color:var(--muted);m
 <tr><td>Travel Rule</td><td><code>POST/GET /api/v1/admin/compliance/travel-rule</code></td><td>Originator/beneficiary information is stored as a local READY record. No third-party transmission is enabled.</td></tr>
 <tr><td>FIX</td><td><code>GET /api/v1/institutional/fix/conformance</code> and <code>docs/implementation/fix44-conformance-profile.html</code></td><td>Profile only; no production FIX acceptor, sequence store or resend engine.</td></tr>
 </tbody></table>
+<p>The Socket.IO <code>/institutional</code> namespace accepts API-key credentials in the handshake and revalidates the key and <code>orders:read</code> scope on each order-snapshot request. The <code>subscribe-orders</code> event returns a user-scoped snapshot; it does not submit orders or publish a live execution stream.</p>
 <p>Dashboard routes: <code>/en-US/institutional-api</code>, <code>/en-US/kyc-compliance</code> and <code>/en-US/compliance-admin</code>. New API key secrets are stored as hashes and rate-limit counters are shared through PostgreSQL usage windows.</p>
 <p>Withdrawal requests require an enabled compliance tier and asset-specific daily limit. They are recorded with <code>funds_reserved: false</code>; admin settlement is blocked until the Phase 0 ledger reservation workflow is implemented. This branch does not move funds.</p>
 </section>
