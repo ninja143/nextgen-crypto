@@ -1057,6 +1057,189 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
   }
 });
 
+// ── Progressive custody profile and policy ────────────────────────
+const ensureCustodyProfile = async (userId) => {
+  const { rows: [profile] } = await query(
+    `INSERT INTO custody_profiles (user_id)
+     VALUES ($1)
+     ON CONFLICT (user_id) DO UPDATE SET updated_at = custody_profiles.updated_at
+     RETURNING *`,
+    [userId]
+  );
+  return profile;
+};
+
+app.get('/api/v1/custody/profile', auth, async (req, res) => {
+  try {
+    const profile = await ensureCustodyProfile(req.user.id);
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        ...profile,
+        passkey_integration: 'NOT_CONFIGURED',
+        hardware_signer_integration: 'NOT_CONFIGURED',
+        stage_advance_available: false,
+        note: 'Passkey attestation and hardware signer verification are not configured; the backend will not accept client-supplied verification flags.'
+      }
+    });
+  } catch (err) {
+    console.error('custody profile fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch custody profile' } });
+  }
+});
+
+app.patch('/api/v1/custody/profile', auth, async (req, res) => {
+  try {
+    const current = await ensureCustodyProfile(req.user.id);
+    const body = req.body || {};
+    const allowlist = body.withdrawalAllowlist === undefined
+      ? current.withdrawal_allowlist
+      : body.withdrawalAllowlist;
+    const recoveryContacts = body.recoveryContacts === undefined
+      ? current.recovery_contacts
+      : body.recoveryContacts;
+    const recoveryThreshold = body.recoveryThreshold === undefined
+      ? Number(current.recovery_threshold)
+      : Number(body.recoveryThreshold);
+    const timelockSeconds = body.timelockSeconds === undefined
+      ? Number(current.timelock_seconds)
+      : Number(body.timelockSeconds);
+    const smartWalletAddress = body.smartWalletAddress === undefined
+      ? current.smart_wallet_address
+      : String(body.smartWalletAddress || '').trim() || null;
+
+    if (!Array.isArray(allowlist) || allowlist.length > 20
+      || allowlist.some((address) => typeof address !== 'string' || address.trim().length < 3 || address.trim().length > 160 || /\\s/.test(address))) {
+      return res.status(400).json({ status: 'error', message: { error: 'Withdrawal allowlist must contain at most 20 valid address strings' } });
+    }
+    if (!Array.isArray(recoveryContacts) || recoveryContacts.length > 5
+      || recoveryContacts.some((contact) => typeof contact !== 'string' || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(contact))) {
+      return res.status(400).json({ status: 'error', message: { error: 'Recovery contacts must contain at most 5 valid email addresses' } });
+    }
+    if (!Number.isSafeInteger(recoveryThreshold) || recoveryThreshold < 0 || recoveryThreshold > recoveryContacts.length) {
+      return res.status(400).json({ status: 'error', message: { error: 'Recovery threshold must be between zero and the number of configured contacts' } });
+    }
+    if (!Number.isSafeInteger(timelockSeconds) || timelockSeconds < 0 || timelockSeconds > 2592000) {
+      return res.status(400).json({ status: 'error', message: { error: 'Timelock must be between 0 and 30 days' } });
+    }
+    if (smartWalletAddress && (smartWalletAddress.length > 160 || /\\s/.test(smartWalletAddress))) {
+      return res.status(400).json({ status: 'error', message: { error: 'Smart wallet address is invalid' } });
+    }
+
+    const { rows: [profile] } = await query(
+      `UPDATE custody_profiles
+       SET smart_wallet_address = $1,
+           recovery_contacts = $2::jsonb,
+           recovery_threshold = $3,
+           withdrawal_allowlist = $4::jsonb,
+           timelock_seconds = $5,
+           policy_version = policy_version + 1,
+           updated_at = NOW()
+       WHERE user_id = $6
+       RETURNING *`,
+      [
+        smartWalletAddress,
+        JSON.stringify(recoveryContacts),
+        recoveryThreshold,
+        JSON.stringify(allowlist.map((address) => address.trim())),
+        timelockSeconds,
+        req.user.id
+      ]
+    );
+
+    await query(
+      `INSERT INTO custody_events (user_id, actor_user_id, event_type, details)
+       VALUES ($1, $1, 'CUSTODY_POLICY_UPDATED', $2::jsonb)`,
+      [req.user.id, JSON.stringify({
+        policy_version: profile.policy_version,
+        recovery_contact_count: recoveryContacts.length,
+        recovery_threshold: recoveryThreshold,
+        allowlist_count: allowlist.length,
+        timelock_seconds: timelockSeconds
+      })]
+    );
+    return res.status(200).json({ status: 'success', data: profile });
+  } catch (err) {
+    console.error('custody profile update error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update custody profile' } });
+  }
+});
+
+app.post('/api/v1/custody/stage', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const requestedStage = String(req.body?.stage || '').trim().toUpperCase();
+    if (req.body?.confirm !== true || !['SELF_CUSTODY_READY', 'INSTITUTIONAL'].includes(requestedStage)) {
+      return res.status(400).json({ status: 'error', message: { error: 'A supported stage and explicit confirm=true are required' } });
+    }
+
+    await client.query('BEGIN');
+    const { rows: [profile] } = await client.query(
+      'SELECT * FROM custody_profiles WHERE user_id = $1 FOR UPDATE',
+      [req.user.id]
+    );
+    if (!profile) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Custody profile not found; load the profile first' } });
+    }
+
+    const missing = [];
+    if (requestedStage === 'SELF_CUSTODY_READY') {
+      if (profile.stage !== 'PLATFORM_MANAGED') missing.push('Current stage must be PLATFORM_MANAGED');
+      if (!profile.passkey_verified) missing.push('Verified passkey enrollment is required');
+      if (!profile.smart_wallet_address) missing.push('Smart wallet address is required');
+      if (!Array.isArray(profile.recovery_contacts) || profile.recovery_contacts.length < 2) missing.push('At least two recovery contacts are required');
+      if (Number(profile.recovery_threshold) < 2) missing.push('Recovery threshold must be at least 2');
+    } else {
+      if (profile.stage !== 'SELF_CUSTODY_READY') missing.push('Current stage must be SELF_CUSTODY_READY');
+      if (!profile.hardware_signer_registered) missing.push('Verified hardware signer registration is required');
+      if (Number(profile.recovery_threshold) < 2) missing.push('Recovery threshold must be at least 2');
+      if (Number(profile.timelock_seconds) <= 0) missing.push('A withdrawal timelock is required');
+      if (!Array.isArray(profile.withdrawal_allowlist) || profile.withdrawal_allowlist.length === 0) missing.push('Withdrawal allowlist is required');
+    }
+
+    if (missing.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        status: 'error',
+        message: { error: 'Custody stage requirements are not met', missing }
+      });
+    }
+
+    const { rows: [updated] } = await client.query(
+      'UPDATE custody_profiles SET stage = $1, updated_at = NOW() WHERE user_id = $2 RETURNING *',
+      [requestedStage, req.user.id]
+    );
+    await client.query(
+      `INSERT INTO custody_events (user_id, actor_user_id, event_type, from_stage, to_stage, details)
+       VALUES ($1, $1, 'CUSTODY_STAGE_CHANGED', $2, $3, $4::jsonb)`,
+      [req.user.id, profile.stage, requestedStage, JSON.stringify({ policy_version: profile.policy_version })]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', data: updated });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('custody stage transition error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update custody stage' } });
+  } finally {
+    client.release();
+  }
+});
+
+app.get('/api/v1/custody/events', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, event_type, from_stage, to_stage, details, created_at
+       FROM custody_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { events: rows } });
+  } catch (err) {
+    console.error('custody events fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch custody events' } });
+  }
+});
+
 // ── Guarded AI execution agent ─────────────────────────────────────
 const AGENT_ASSETS = ['BTC', 'ETH', 'BNB', 'SOL', 'USDT', 'USDC'];
 
