@@ -47,6 +47,18 @@
     </ul>
   </section>
   <section>
+    <h2>Posting service and validation</h2>
+    <p>The backend posting service is implemented in <code>server/services/ledger/ledgerService.js</code>, with pure validation helpers separated into <code>ledgerValidation.js</code>.</p>
+    <ul>
+      <li>Amounts are accepted as decimal strings only and are checked against the database precision of 20 whole digits and 18 fractional digits.</li>
+      <li>Debit and credit totals are compared using integer arithmetic at 18 decimal places, independently for each asset.</li>
+      <li>Request hashes use canonical object-key ordering, so equivalent metadata objects produce the same hash.</li>
+      <li>The idempotency reservation, ledger header, entries, posting status and audit event are committed atomically.</li>
+      <li>PostgreSQL triggers independently verify balance at posting time, validate account/asset matches, prevent entries being added after posting and prevent entry mutation.</li>
+    </ul>
+    <p>Focused pure validation tests are in <code>server/services/ledger/ledgerService.test.js</code> and can be run with <code>npm run test:ledger</code>.</p>
+  </section>
+  <section>
     <h2>Tables and responsibilities</h2>
     <table><thead><tr><th>Table</th><th>Purpose</th><th>Key controls</th></tr></thead><tbody>
       <tr><td><code>ledger_accounts</code></td><td>Chart of accounts per asset</td><td>Unique account code + asset; user liability accounts require a user</td></tr>
