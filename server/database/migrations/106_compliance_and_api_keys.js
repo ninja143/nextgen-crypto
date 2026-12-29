@@ -63,6 +63,25 @@ export const up = async (poolArg) => {
     `);
 
     await client.query(`
+      ALTER TABLE kyc_documents
+      ADD COLUMN IF NOT EXISTS submission_id BIGINT REFERENCES kyc_submissions(id) ON DELETE SET NULL
+    `);
+    await client.query(`
+      CREATE INDEX IF NOT EXISTS idx_kyc_documents_submission
+      ON kyc_documents (submission_id)
+    `);
+
+    await client.query(`
+      ALTER TABLE transactions
+      DROP CONSTRAINT IF EXISTS transactions_status_check
+    `);
+    await client.query(`
+      ALTER TABLE transactions
+      ADD CONSTRAINT transactions_status_check
+      CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED', 'CANCELLED', 'REJECTED'))
+    `);
+
+    await client.query(`
       CREATE INDEX IF NOT EXISTS idx_kyc_submissions_user
       ON kyc_submissions (user_id, submitted_at DESC)
     `);
