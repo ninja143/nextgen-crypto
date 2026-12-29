@@ -1007,11 +1007,11 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
 
     // Lock both wallets in ascending user-id order to avoid opposite-transfer deadlocks.
     const { rows: wallets } = await client.query(
-      `SELECT user_id, balances FROM wallets
-       WHERE user_id = ANY($1::int[])
+      `SELECT user_id, COALESCE(balances->>$1, '0') AS asset_balance FROM wallets
+       WHERE user_id = ANY($2::int[])
        ORDER BY user_id
        FOR UPDATE`,
-      [[senderId, recipientUser.id]]
+      [normalizedCoin, [senderId, recipientUser.id]]
     );
     const walletIds = new Set(wallets.map((wallet) => Number(wallet.user_id)));
     if (!walletIds.has(senderId)) {
@@ -1024,22 +1024,17 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
     }
 
     const walletByUser = new Map(wallets.map((wallet) => [Number(wallet.user_id), wallet]));
-    const getOpeningBalance = (wallet, asset) => {
-      const balances = typeof wallet.balances === 'object' && wallet.balances
-        ? wallet.balances
-        : JSON.parse(wallet.balances || '{}');
-      return String(balances[asset] ?? '0');
-    };
+    const getOpeningBalance = (wallet) => String(wallet.asset_balance ?? '0');
     const senderLedgerAccount = await ensureUserLedgerAccount(client, {
       userId: senderId,
       assetCode: normalizedCoin,
-      openingBalance: getOpeningBalance(walletByUser.get(senderId), normalizedCoin),
+      openingBalance: getOpeningBalance(walletByUser.get(senderId)),
       createdBy: senderId
     });
     const recipientLedgerAccount = await ensureUserLedgerAccount(client, {
       userId: recipientUser.id,
       assetCode: normalizedCoin,
-      openingBalance: getOpeningBalance(walletByUser.get(recipientUser.id), normalizedCoin),
+      openingBalance: getOpeningBalance(walletByUser.get(recipientUser.id)),
       createdBy: senderId
     });
 
@@ -3279,20 +3274,17 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
 
     if (newStatus === 'COMPLETED') {
       const { rows: [wallet] } = await client.query(
-        `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-        [deposit.user_id]
+        `SELECT *, COALESCE(balances->>$2, '0') AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
+        [deposit.user_id, deposit.coin]
       );
       if (!wallet) {
         await client.query('ROLLBACK');
         return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
       }
-      const existingBalances = typeof wallet.balances === 'object' && wallet.balances
-        ? wallet.balances
-        : JSON.parse(wallet.balances || '{}');
       const userLedgerAccount = await ensureUserLedgerAccount(client, {
         userId: deposit.user_id,
         assetCode: deposit.coin,
-        openingBalance: String(existingBalances[deposit.coin] ?? '0'),
+        openingBalance: String(wallet.asset_balance ?? '0'),
         createdBy: req.user.id
       });
       const platformAssetAccount = await ensureLedgerAccount(client, {
@@ -3398,21 +3390,17 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
     }
 
     const { rows: [wallet] } = await client.query(
-      'SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE',
-      [withdrawal.user_id]
+      'SELECT *, COALESCE(balances->>$2, '0') AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE',
+      [withdrawal.user_id, withdrawal.coin]
     );
     if (!wallet) {
       await client.query('ROLLBACK');
       return res.status(409).json({ status: 'error', message: { error: 'Wallet not found for reserved withdrawal' } });
     }
-    const balances = typeof wallet.balances === 'object' && wallet.balances
-      ? wallet.balances
-      : JSON.parse(wallet.balances || '{}');
-
     const userLedgerAccount = await ensureUserLedgerAccount(client, {
       userId: withdrawal.user_id,
       assetCode: withdrawal.coin,
-      openingBalance: String(balances[withdrawal.coin] ?? '0'),
+      openingBalance: String(wallet.asset_balance ?? '0'),
       createdBy: req.user.id
     });
     const withdrawalClearingAccount = await ensureLedgerAccount(client, {
@@ -5065,21 +5053,18 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     }
 
     const { rows: [wallet] } = await client.query(
-      'SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE',
-      [userId]
+      'SELECT *, COALESCE(balances->>$2, '0') AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE',
+      [userId, normalizedCoin]
     );
     if (!wallet) {
       await client.query('ROLLBACK');
       return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
     }
 
-    const currentBalances = typeof wallet.balances === 'object' && wallet.balances
-      ? wallet.balances
-      : JSON.parse(wallet.balances || '{}');
     const userLedgerAccount = await ensureUserLedgerAccount(client, {
       userId,
       assetCode: normalizedCoin,
-      openingBalance: String(currentBalances[normalizedCoin] ?? '0'),
+      openingBalance: String(wallet.asset_balance ?? '0'),
       createdBy: userId
     });
     const withdrawalClearingAccount = await ensureLedgerAccount(client, {
