@@ -89,10 +89,15 @@ export default function ExecutionTransparency() {
   }, []);
 
   useEffect(() => {
+    // Initial load only; filter changes are applied explicitly from the form.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     fetchExecutions(1);
+  }, []);
+
+  useEffect(() => {
     fetchMargin();
     fetchMarginHistory();
-  }, [fetchExecutions, fetchMargin, fetchMarginHistory]);
+  }, [fetchMargin, fetchMarginHistory]);
 
   const exportCsv = async () => {
     try {
