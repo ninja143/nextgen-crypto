@@ -1109,11 +1109,11 @@ app.patch('/api/v1/custody/profile', auth, async (req, res) => {
       : String(body.smartWalletAddress || '').trim() || null;
 
     if (!Array.isArray(allowlist) || allowlist.length > 20
-      || allowlist.some((address) => typeof address !== 'string' || address.trim().length < 3 || address.trim().length > 160 || /\\s/.test(address))) {
+      || allowlist.some((address) => typeof address !== 'string' || address.trim().length < 3 || address.trim().length > 160 || /\s/.test(address))) {
       return res.status(400).json({ status: 'error', message: { error: 'Withdrawal allowlist must contain at most 20 valid address strings' } });
     }
     if (!Array.isArray(recoveryContacts) || recoveryContacts.length > 5
-      || recoveryContacts.some((contact) => typeof contact !== 'string' || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(contact))) {
+      || recoveryContacts.some((contact) => typeof contact !== 'string' || !/^[^\s@]+@[^\s@]+\\.[^\s@]+$/.test(contact))) {
       return res.status(400).json({ status: 'error', message: { error: 'Recovery contacts must contain at most 5 valid email addresses' } });
     }
     if (!Number.isSafeInteger(recoveryThreshold) || recoveryThreshold < 0 || recoveryThreshold > recoveryContacts.length) {
@@ -1122,7 +1122,7 @@ app.patch('/api/v1/custody/profile', auth, async (req, res) => {
     if (!Number.isSafeInteger(timelockSeconds) || timelockSeconds < 0 || timelockSeconds > 2592000) {
       return res.status(400).json({ status: 'error', message: { error: 'Timelock must be between 0 and 30 days' } });
     }
-    if (smartWalletAddress && (smartWalletAddress.length > 160 || /\\s/.test(smartWalletAddress))) {
+    if (smartWalletAddress && (smartWalletAddress.length > 160 || /\s/.test(smartWalletAddress))) {
       return res.status(400).json({ status: 'error', message: { error: 'Smart wallet address is invalid' } });
     }
 
