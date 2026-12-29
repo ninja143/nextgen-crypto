@@ -998,7 +998,7 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
 
     // Lock both wallets in ascending user-id order to avoid opposite-transfer deadlocks.
     const { rows: wallets } = await client.query(
-      `SELECT user_id FROM wallets
+      `SELECT user_id, balances FROM wallets
        WHERE user_id = ANY($1::int[])
        ORDER BY user_id
        FOR UPDATE`,
@@ -1013,6 +1013,26 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(404).json({ status: 'error', message: { error: 'Recipient wallet not found' } });
     }
+
+    const walletByUser = new Map(wallets.map((wallet) => [Number(wallet.user_id), wallet]));
+    const getOpeningBalance = (wallet, asset) => {
+      const balances = typeof wallet.balances === 'object' && wallet.balances
+        ? wallet.balances
+        : JSON.parse(wallet.balances || '{}');
+      return String(balances[asset] ?? '0');
+    };
+    const senderLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId: senderId,
+      assetCode: normalizedCoin,
+      openingBalance: getOpeningBalance(walletByUser.get(senderId), normalizedCoin),
+      createdBy: senderId
+    });
+    const recipientLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId: recipientUser.id,
+      assetCode: normalizedCoin,
+      openingBalance: getOpeningBalance(walletByUser.get(recipientUser.id), normalizedCoin),
+      createdBy: senderId
+    });
 
     const { rows: debited } = await client.query(
       `UPDATE wallets
@@ -1069,6 +1089,25 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
         counterparty: req.user.email
       }), now]
     );
+
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `transfer:${transferRef}`,
+      transactionType: 'WALLET_TRANSFER',
+      scope: `ledger:wallet-transfer:${senderId}`,
+      idempotencyKey: `transfer:${idempotencyKey || transferRef}`,
+      description: 'Internal wallet transfer',
+      createdBy: senderId,
+      metadata: {
+        transferRef,
+        senderId,
+        recipientId: recipientUser.id,
+        assetCode: normalizedCoin
+      },
+      entries: [
+        { accountId: senderLedgerAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amountValue },
+        { accountId: recipientLedgerAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amountValue }
+      ]
+    });
 
     const responseBody = {
       status: 'success',
