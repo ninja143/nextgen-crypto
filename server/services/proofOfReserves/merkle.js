@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 
 export const canonicalDecimal = (value) => {
   const raw = String(value ?? '').trim();
-  const match = raw.match(/^(0|[1-9]\\d*)(?:\\.(\\d+))?$/);
+  const match = raw.match(/^(0|[1-9]\d*)(?:\.(\d+))?$/);
   if (!match) throw new Error('Balance values must be non-negative decimal strings');
 
   const whole = match[1];
