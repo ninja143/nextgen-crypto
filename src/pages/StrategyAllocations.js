@@ -14,8 +14,7 @@ import {
   TableContainer,
   TableHead,
   TableRow,
-  TextField,
-  Typography
+  TextField
 } from '@mui/material';
 import axios from '../utils/axios';
 import Page from '../components/Page';
