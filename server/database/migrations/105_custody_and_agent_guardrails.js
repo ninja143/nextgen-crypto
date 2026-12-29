@@ -14,6 +14,16 @@ export const up = async (poolArg) => {
     `);
 
     await client.query(`
+      ALTER TABLE transactions
+      DROP CONSTRAINT IF EXISTS transactions_status_check
+    `);
+    await client.query(`
+      ALTER TABLE transactions
+      ADD CONSTRAINT transactions_status_check
+      CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED', 'CANCELLED', 'REJECTED'))
+    `);
+
+    await client.query(`
       CREATE TABLE IF NOT EXISTS custody_profiles (
         id BIGSERIAL PRIMARY KEY,
         user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
