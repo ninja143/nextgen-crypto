@@ -10,7 +10,7 @@ export const up = async (poolArg) => {
     await client.query(`
       ALTER TABLE api_keys
       ALTER COLUMN secret_key DROP NOT NULL,
-      ADD COLUMN IF NOT EXISTS secret_key_hash CHAR(64),
+      ADD COLUMN IF NOT EXISTS secret_key_hash VARCHAR(64),
       ADD COLUMN IF NOT EXISTS secret_prefix VARCHAR(24),
       ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ,
       ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ,
