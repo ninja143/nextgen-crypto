@@ -46,7 +46,6 @@ export default function LiquidityRouter() {
   const [fSymbol, setFSymbol] = useState('BTC');
   const [fSide, setFSide] = useState('BUY');
   const [fQty, setFQty] = useState('');
-  const [fUseCase, setFUseCase] = useState('institutional');
 
   // risk form
   const [rSymbol, setRSymbol] = useState('BTC');
@@ -99,6 +98,7 @@ export default function LiquidityRouter() {
     setLoading(true);
     setError(null);
     setRoute(null);
+    setSavedOrder(null);
     try {
       const clientOrderId = `router-ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const res = await axios.post('/api/v1/liquidity/orders', {
@@ -204,7 +204,7 @@ export default function LiquidityRouter() {
         <Grid container spacing={3} sx={{ mb: 3 }}>
           <Grid item xs={12} md={7}>
             <Card>
-              <CardHeader title="Order Routing" subheader="Smart-route an order across all active venues" />
+              <CardHeader title="Smart Order Router" subheader="Compare healthy venue quotes and save an auditable preview" />
               <CardContent>
                 <Box component="form" onSubmit={runRoute} sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', mb: 2 }}>
                   <TextField
@@ -241,20 +241,9 @@ export default function LiquidityRouter() {
                     inputProps={{ min: 0 }}
                     sx={{ width: 140 }}
                   />
-                  <TextField
-                    select
-                    size="small"
-                    label="Use Case"
-                    value={fUseCase}
-                    onChange={(e) => setFUseCase(e.target.value)}
-                    sx={{ width: 150 }}
-                  >
-                    <MenuItem value="institutional">Institutional</MenuItem>
-                    <MenuItem value="retail">Retail</MenuItem>
-                    <MenuItem value="batch">Batch</MenuItem>
-                  </TextField>
+
                   <Button type="submit" size="small" variant="contained" disabled={loading || !fQty}>
-                    Route Order
+                    Save Route Preview
                   </Button>
                 </Box>
                 {route && (
@@ -471,8 +460,8 @@ export default function LiquidityRouter() {
                         <TableCell>
                           <Chip
                             size="small"
-                            label={p.health?.healthy ? 'Healthy' : 'Disabled'}
-                            color={p.health?.healthy ? 'success' : 'default'}
+                            label={(health[p.name]?.healthy ?? p.health?.healthy) ? 'Healthy' : 'Disabled'}
+                            color={(health[p.name]?.healthy ?? p.health?.healthy) ? 'success' : 'default'}
                           />
                         </TableCell>
                       </TableRow>
