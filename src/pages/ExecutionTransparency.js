@@ -31,6 +31,12 @@ const initialScenario = {
   maintenanceMarginRate: '0.005'
 };
 
+const orderStatusColor = (status) => {
+  if (status === 'FULLY_FILLED') return 'success';
+  if (status === 'REJECTED') return 'error';
+  return 'default';
+};
+
 const number = (value, digits = 4) => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed.toLocaleString(undefined, { maximumFractionDigits: digits }) : '—';
@@ -48,7 +54,7 @@ export default function ExecutionTransparency() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  const fetchExecutions = useCallback(async (requestedPage = page) => {
+  const fetchExecutions = useCallback(async (requestedPage = 1) => {
     setLoading(true);
     setError('');
     try {
@@ -88,9 +94,9 @@ export default function ExecutionTransparency() {
     }
   }, []);
 
+  // Initial load only; filter changes are applied explicitly from the form.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
-    // Initial load only; filter changes are applied explicitly from the form.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     fetchExecutions(1);
   }, []);
 
@@ -194,7 +200,7 @@ export default function ExecutionTransparency() {
                       <TableCell>{number(order.original_quantity, 8)}</TableCell>
                       <TableCell>{number(order.filled_quantity, 8)}</TableCell>
                       <TableCell>{number(order.average_price, 8)}</TableCell>
-                      <TableCell><Chip size="small" label={order.status} color={order.status === 'FULLY_FILLED' ? 'success' : order.status === 'REJECTED' ? 'error' : 'default'} /></TableCell>
+                      <TableCell><Chip size="small" label={order.status} color={orderStatusColor(order.status)} /></TableCell>
                       <TableCell>{(order.fills || []).length}</TableCell>
                       <TableCell>
                         {order.routing_decision
