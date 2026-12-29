@@ -3640,7 +3640,7 @@ app.post('/api/v1/kyc', auth, async (req, res) => {
 // POST /api/v1/kyc/documents — add a document to a mock-provider application
 app.post('/api/v1/kyc/documents', auth, async (req, res) => {
   try {
-    const { docType, filePath, requestedTier = 'basic', metadata = {} } = req.body || {};
+    const { docType, filePath, requestedTier = 'basic' } = req.body || {};
     const result = await submitKycApplication({
       userId: req.user.id,
       requestedTier,
