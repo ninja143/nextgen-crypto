@@ -124,6 +124,7 @@ export const validateLedgerTransaction = (input) => {
     idempotencyKey,
     description: input.description ? String(input.description).slice(0, 2000) : null,
     createdBy: input.createdBy == null ? null : Number(input.createdBy),
+    actorType: String(input.actorType || (input.createdBy == null ? 'SYSTEM' : 'USER')).toUpperCase(),
     metadata: input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
       ? input.metadata
       : {},
@@ -133,6 +134,9 @@ export const validateLedgerTransaction = (input) => {
   if (normalized.createdBy !== null && (!Number.isSafeInteger(normalized.createdBy) || normalized.createdBy <= 0)) {
     throw new LedgerValidationError('createdBy must be a positive user id');
   }
+  if (!['USER', 'SYSTEM', 'ADMIN', 'SERVICE'].includes(normalized.actorType)) {
+    throw new LedgerValidationError('actorType must be USER, SYSTEM, ADMIN or SERVICE');
+  }
 
   return {
     ...normalized,
@@ -141,6 +145,7 @@ export const validateLedgerTransaction = (input) => {
       transactionType,
       description: normalized.description,
       createdBy: normalized.createdBy,
+      actorType: normalized.actorType,
       metadata: normalized.metadata,
       entries
     })
