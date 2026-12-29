@@ -3414,9 +3414,14 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
     });
 
     const { rows: [clearingBalance] } = await client.query(
-      `SELECT COALESCE(SUM(CASE WHEN entry_side = 'CREDIT' THEN amount ELSE -amount END), 0) >= $2::numeric AS sufficient
-       FROM ledger_entries WHERE ledger_account_id = $1`,
-      [withdrawalClearingAccount.id, String(withdrawal.amount)]
+      `SELECT COALESCE(SUM(CASE WHEN e.entry_side = 'CREDIT' THEN e.amount ELSE -e.amount END), 0) >= $3::numeric AS sufficient
+       FROM ledger_entries e
+       JOIN ledger_transactions t ON t.id = e.ledger_transaction_id
+       WHERE e.ledger_account_id = $1
+         AND t.transaction_type = 'WITHDRAWAL_RESERVE'
+         AND t.status = 'POSTED'
+         AND t.metadata->>'withdrawalId' = $2`,
+      [withdrawalClearingAccount.id, String(withdrawalId), String(withdrawal.amount)]
     );
     if (!clearingBalance?.sufficient) {
       await client.query('ROLLBACK');
