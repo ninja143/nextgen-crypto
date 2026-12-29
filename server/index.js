@@ -5595,7 +5595,7 @@ app.post('/api/v1/multisig/proposals', auth, async (req, res) => {
     if (!Number.isSafeInteger(vid) || vid <= 0) {
       return res.status(400).json({ status: 'error', message: { error: 'A valid vaultId is required' } });
     }
-    if (!/^(0|[1-9]\\d{0,9})(\\.\\d{1,8})?$/.test(amountValue) || Number(amountValue) <= 0) {
+    if (!/^(0|[1-9]\d{0,9})(\.\d{1,8})?$/.test(amountValue) || Number(amountValue) <= 0) {
       return res.status(400).json({ status: 'error', message: { error: 'Amount must be positive with up to 8 decimal places and fit the custody amount limit' } });
     }
     if (!MULTISIG_COINS.includes(normalizedCoin)) {
