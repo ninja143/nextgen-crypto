@@ -5572,11 +5572,11 @@ app.get('/api/v1/multisig/proposals', auth, async (req, res) => {
       `SELECT p.* FROM multi_sig_proposals p
        WHERE p.initiator_id = $1
           OR EXISTS (
-            SELECT 1 FROM jsonb_array_elements_text(p.signatures) s
-            WHERE s = $1::text
+            SELECT 1 FROM multi_sig_signers s
+            WHERE s.vault_id = p.vault_id AND s.user_id = $1
           )
        ORDER BY p.created_at DESC LIMIT 50`,
-      [String(userId)]
+      [userId]
     );
     res.status(200).json({ status: 'success', data: rows });
   } catch (err) {
