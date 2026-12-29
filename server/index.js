@@ -28,6 +28,7 @@ import { up as initializeInstitutional } from './database/migrations/011_institu
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
 import { ensureLedgerAccount, ensureUserLedgerAccount, postLedgerTransactionInTransaction } from './services/ledger/ledgerService.js';
+import { ledgerInternals } from './services/ledger/ledgerValidation.js';
 import { up as initializeLedgerFoundation } from './database/migrations/014_ledger_foundation.js';
 import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
 import Redis from 'ioredis';
@@ -67,6 +68,14 @@ redis.on('error', (err) => {
 
 // ── PostgreSQL init ────────────────────────────────────────────────
 const app = express();
+
+const isPositiveDecimalAmount = (value) => {
+  try {
+    return ledgerInternals.toAtomicUnits(String(value)) > 0n;
+  } catch {
+    return false;
+  }
+};
 
 // CORS — allow the CRA dev origin (and any FRONTEND_URL) to call the API
 app.use(
@@ -938,8 +947,8 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
       typeof recipient !== 'string'
       || !recipient.trim()
       || !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
-      || !/^(0|[1-9]\\d{0,21})(\\.\\d{1,8})?$/.test(amountValue)
-      || Number(amountValue) <= 0
+      || !/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(amountValue)
+      || !isPositiveDecimalAmount(amountValue)
     ) {
       return res.status(400).json({
         status: 'error',
@@ -4907,8 +4916,8 @@ app.post('/api/v1/deposits', auth, async (req, res) => {
 
     if (
       !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
-      || !/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(amountValue)
-      || Number(amountValue) <= 0
+      || !/^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(amountValue)
+      || !isPositiveDecimalAmount(amountValue)
     ) {
       return res.status(400).json({
         status: 'error',
@@ -5002,8 +5011,8 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
 
     if (
       !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
-      || !/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(amountValue)
-      || Number(amountValue) <= 0
+      || !/^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(amountValue)
+      || !isPositiveDecimalAmount(amountValue)
     ) {
       return res.status(400).json({
         status: 'error',
