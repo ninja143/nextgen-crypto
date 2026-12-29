@@ -947,7 +947,7 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
       typeof recipient !== 'string'
       || !recipient.trim()
       || !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
-      || !/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(amountValue)
+      || !/^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(amountValue)
       || !isPositiveDecimalAmount(amountValue)
     ) {
       return res.status(400).json({
