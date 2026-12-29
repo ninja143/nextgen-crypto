@@ -3182,13 +3182,32 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
     );
 
     if (newStatus === 'COMPLETED') {
-      const { rows: [wallet] } = await client.query(
-        `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      const { rows: [tierPolicy] } = await client.query(
+        `SELECT u.compliance_tier, p.max_asset_values, p.is_enabled, p.policy_version
+         FROM users u
+         LEFT JOIN kyc_tier_policies p ON p.tier = u.compliance_tier
+         WHERE u.id = $1 FOR UPDATE OF u`,
         [deposit.user_id]
+      );
+      const assetLimit = Number(tierPolicy?.max_asset_values?.[deposit.coin] || 0);
+      if (!tierPolicy?.is_enabled || !Number.isFinite(assetLimit) || assetLimit <= 0) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ status: 'error', message: { error: `Deposits for ${deposit.coin} are not enabled by the user's compliance tier policy` } });
+      }
+
+      const { rows: [wallet] } = await client.query(
+        `SELECT *,
+                COALESCE((balances->>$2)::numeric, 0) + $3::numeric > $4::numeric AS exceeds_asset_limit
+         FROM wallets WHERE user_id = $1 FOR UPDATE`,
+        [deposit.user_id, deposit.coin, deposit.amount, assetLimit]
       );
       if (!wallet) {
         await client.query('ROLLBACK');
         return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+      }
+      if (wallet.exceeds_asset_limit) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ status: 'error', message: { error: `Deposit would exceed the configured ${deposit.coin} asset limit` } });
       }
       const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
       await client.query(
