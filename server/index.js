@@ -922,26 +922,33 @@ app.get('/api/v1/wallets/getBalance', auth, async (req, res) => {
   }
 });
 
-// ── Internal Friendly Transfers #14 ───────────────────────────────────
-// Instant, fee-free peer-to-peer transfer between users by email/username/QR handle.
-// Debits sender wallet and credits recipient wallet atomically inside a DB transaction,
-// with a transaction record logged for both parties.
+// ── Internal Friendly Transfers ────────────────────────────────────
+// Atomic peer-to-peer wallet transfer with deterministic locking and retry safety.
 app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
   const client = await pool.connect();
   try {
     const senderId = req.user.id;
     const { recipient, coin, amount } = req.body;
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
+    const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
 
-    if (!recipient || !coin || !amount || amount <= 0) {
+    if (
+      typeof recipient !== 'string'
+      || !recipient.trim()
+      || !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
+      || !/^(0|[1-9]\\d{0,21})(\\.\\d{1,8})?$/.test(amountValue)
+      || Number(amountValue) <= 0
+    ) {
       return res.status(400).json({
         status: 'error',
-        message: { error: 'recipient, coin and positive amount are required' },
+        message: { error: 'A valid recipient, coin and positive amount with up to 8 decimal places are required' },
       });
     }
+    if (idempotencyKey && idempotencyKey.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key must be at most 128 characters' } });
+    }
 
-    const normalizedCoin = coin.toUpperCase();
-
-    // Resolve recipient by email, username (name), or QR handle.
     const { rows: [recipientUser] } = await query(
       `SELECT id, name, email FROM users
        WHERE lower(email) = lower($1) OR lower(name) = lower($1)
@@ -949,105 +956,149 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
       [recipient.trim()]
     );
     if (!recipientUser) {
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Recipient not found' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Recipient not found' } });
+    }
+    if (recipientUser.id === senderId) {
+      return res.status(400).json({ status: 'error', message: { error: 'Cannot transfer to yourself' } });
     }
 
-    if (recipientUser.id === senderId) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Cannot transfer to yourself' },
-      });
-    }
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ recipientId: recipientUser.id, coin: normalizedCoin, amount: amountValue }))
+      .digest('hex');
 
     await client.query('BEGIN');
 
-    // Lock sender wallet row for the duration of the transaction
-    const { rows: [senderWallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [senderId]
+    if (idempotencyKey) {
+      await client.query(
+        `INSERT INTO idempotency_keys (scope, idempotency_key, request_hash)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (scope, idempotency_key) DO NOTHING`,
+        [`wallet-transfer:${senderId}`, idempotencyKey, requestHash]
+      );
+
+      const { rows: [idempotency] } = await client.query(
+        `SELECT request_hash, status, response_body
+         FROM idempotency_keys
+         WHERE scope = $1 AND idempotency_key = $2
+         FOR UPDATE`,
+        [`wallet-transfer:${senderId}`, idempotencyKey]
+      );
+
+      if (idempotency.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency-Key was already used for a different transfer' } });
+      }
+      if (idempotency.status === 'SUCCEEDED') {
+        await client.query('COMMIT');
+        return res.status(idempotency.response_status || 200).json(idempotency.response_body);
+      }
+    }
+
+    // Lock both wallets in ascending user-id order to avoid opposite-transfer deadlocks.
+    const { rows: wallets } = await client.query(
+      `SELECT user_id FROM wallets
+       WHERE user_id = ANY($1::int[])
+       ORDER BY user_id
+       FOR UPDATE`,
+      [[senderId, recipientUser.id]]
     );
-    if (!senderWallet) {
+    const walletIds = new Set(wallets.map((wallet) => Number(wallet.user_id)));
+    if (!walletIds.has(senderId)) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Sender wallet not found' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Sender wallet not found' } });
+    }
+    if (!walletIds.has(recipientUser.id)) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Recipient wallet not found' } });
     }
 
-    const senderBalances = typeof senderWallet.balances === 'object'
-      ? senderWallet.balances
-      : JSON.parse(senderWallet.balances || '{}');
-    const senderBalance = Number(senderBalances[normalizedCoin] || 0);
-    if (senderBalance < Number(amount)) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Insufficient balance' },
-      });
-    }
-
-    // Lock recipient wallet row
-    const { rows: [recipientWallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [recipientUser.id]
+    const { rows: debited } = await client.query(
+      `UPDATE wallets
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) - $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $3
+         AND COALESCE(NULLIF(balances->>$1, '')::numeric, 0) >= $2::numeric
+       RETURNING id`,
+      [normalizedCoin, amountValue, senderId]
     );
-    if (!recipientWallet) {
+    if (!debited.length) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Recipient wallet not found' },
-      });
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient available balance' } });
     }
 
-    const recipientBalances = typeof recipientWallet.balances === 'object'
-      ? recipientWallet.balances
-      : JSON.parse(recipientWallet.balances || '{}');
+    await client.query(
+      `UPDATE wallets
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) + $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $3`,
+      [normalizedCoin, amountValue, recipientUser.id]
+    );
 
+    const transferRef = crypto.randomUUID();
     const now = new Date();
-    const transferAmount = Number(amount).toFixed(8);
-
-    // Debit sender, credit recipient
-    await client.query(
-      `UPDATE wallets
-       SET balances = $1, updated_at = $2
-       WHERE user_id = $3`,
-      [JSON.stringify({ ...senderBalances, [normalizedCoin]: Number((senderBalance - transferAmount).toFixed(8)) }), now, senderId]
-    );
-    await client.query(
-      `UPDATE wallets
-       SET balances = $1, updated_at = $2
-       WHERE user_id = $3`,
-      [JSON.stringify({ ...recipientBalances, [normalizedCoin]: Number((Number(recipientBalances[normalizedCoin] || 0) + transferAmount).toFixed(8)) }), now, recipientUser.id]
-    );
-
-    // Log the transfer for both parties
-    await client.query(
+    const { rows: [senderTransaction] } = await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
-       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, $5, $5)`,
-      [senderId, normalizedCoin, transferAmount, JSON.stringify({ direction: 'sent', counterparty_id: recipientUser.id, counterparty: recipientUser.email }), now]
+       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4::jsonb, $5, $5)
+       RETURNING id`,
+      [senderId, normalizedCoin, amountValue, JSON.stringify({
+        transfer_ref: transferRef,
+        direction: 'sent',
+        counterparty_id: recipientUser.id,
+        counterparty: recipientUser.email
+      }), now]
     );
     await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
-       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, $5, $5)`,
-      [recipientUser.id, normalizedCoin, transferAmount, JSON.stringify({ direction: 'received', counterparty_id: senderId, counterparty: req.user.email }), now]
+       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4::jsonb, $5, $5)`,
+      [recipientUser.id, normalizedCoin, amountValue, JSON.stringify({
+        transfer_ref: transferRef,
+        direction: 'received',
+        counterparty_id: senderId,
+        counterparty: req.user.email
+      }), now]
+    );
+
+    const responseBody = {
+      status: 'success',
+      data: {
+        id: senderTransaction.id,
+        transfer_ref: transferRef,
+        coin: normalizedCoin,
+        amount: amountValue,
+        status: 'COMPLETED',
+        to: recipientUser.email,
+        created_at: now.toISOString()
+      }
+    };
+
+    if (idempotencyKey) {
+      await client.query(
+        `UPDATE idempotency_keys
+         SET status = 'SUCCEEDED', response_status = 200, response_body = $3::jsonb,
+             resource_type = 'WALLET_TRANSFER', resource_id = $4, updated_at = NOW()
+         WHERE scope = $1 AND idempotency_key = $2`,
+        [`wallet-transfer:${senderId}`, idempotencyKey, JSON.stringify(responseBody), transferRef]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at)
+       VALUES ($1, 'WALLET_TRANSFER_COMPLETED', $2, NOW())`,
+      [senderId, JSON.stringify({ transfer_ref: transferRef, recipient_id: recipientUser.id, coin: normalizedCoin, amount: amountValue })]
     );
 
     await client.query('COMMIT');
-
-    return res.status(200).json({
-      status: 'success',
-      data: {
-        id: null,
-        coin: normalizedCoin,
-        amount: transferAmount,
-        status: 'COMPLETED',
-        to: recipientUser.email,
-        created_at: now.toISOString(),
-      },
-    });
+    return res.status(200).json(responseBody);
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore rollback errors */ }
     console.error('transfer error:', err.message);
