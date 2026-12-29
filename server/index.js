@@ -1057,6 +1057,344 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
   }
 });
 
+// ── Guarded AI execution agent ─────────────────────────────────────
+const AGENT_ASSETS = ['BTC', 'ETH', 'BNB', 'SOL', 'USDT', 'USDC'];
+
+app.get('/api/v1/agent/subaccounts', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, label, status, allowed_assets, max_order_notional, daily_notional_limit,
+              max_actions_per_day, max_loss_budget, created_at, updated_at
+       FROM agent_subaccounts WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { subaccounts: rows } });
+  } catch (err) {
+    console.error('agent subaccounts error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch agent subaccounts' } });
+  }
+});
+
+app.post('/api/v1/agent/subaccounts', auth, async (req, res) => {
+  try {
+    const {
+      label,
+      allowedAssets = ['BTC', 'ETH'],
+      maxOrderNotional = 1000,
+      dailyNotionalLimit = 5000,
+      maxActionsPerDay = 5,
+      maxLossBudget = 100
+    } = req.body || {};
+    const normalizedLabel = String(label || '').trim();
+    const assets = Array.isArray(allowedAssets) ? [...new Set(allowedAssets.map((asset) => String(asset).trim().toUpperCase()))] : [];
+    const orderLimit = Number(maxOrderNotional);
+    const dailyLimit = Number(dailyNotionalLimit);
+    const actionLimit = Number(maxActionsPerDay);
+    const lossBudget = Number(maxLossBudget);
+
+    if (!normalizedLabel || normalizedLabel.length > 80) {
+      return res.status(400).json({ status: 'error', message: { error: 'Label must contain 1-80 characters' } });
+    }
+    if (!assets.length || assets.length > 6 || assets.some((asset) => !AGENT_ASSETS.includes(asset))) {
+      return res.status(400).json({ status: 'error', message: { error: `Choose 1-6 supported assets: ${AGENT_ASSETS.join(', ')}` } });
+    }
+    if (!Number.isFinite(orderLimit) || orderLimit <= 0 || !Number.isFinite(dailyLimit) || dailyLimit < orderLimit) {
+      return res.status(400).json({ status: 'error', message: { error: 'Daily notional limit must be at least the positive per-order limit' } });
+    }
+    if (!Number.isSafeInteger(actionLimit) || actionLimit < 1 || actionLimit > 100 || !Number.isFinite(lossBudget) || lossBudget < 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Action limit must be 1-100 and loss budget cannot be negative' } });
+    }
+
+    const { rows: [subaccount] } = await query(
+      `INSERT INTO agent_subaccounts
+         (user_id, label, allowed_assets, max_order_notional, daily_notional_limit, max_actions_per_day, max_loss_budget)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, label, status, allowed_assets, max_order_notional, daily_notional_limit,
+                 max_actions_per_day, max_loss_budget, created_at`,
+      [req.user.id, normalizedLabel, assets, orderLimit, dailyLimit, actionLimit, lossBudget]
+    );
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_SUBACCOUNT_CREATED', $2, $3)`,
+      [req.user.id, JSON.stringify({ subaccount_id: subaccount.id, policy: subaccount }), req.ip]
+    );
+    return res.status(201).json({ status: 'success', data: subaccount });
+  } catch (err) {
+    if (err.code === '23505') return res.status(409).json({ status: 'error', message: { error: 'A subaccount with this label already exists' } });
+    console.error('create agent subaccount error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create agent subaccount' } });
+  }
+});
+
+app.get('/api/v1/agent/kill-switch', auth, async (req, res) => {
+  try {
+    const { rows: [state] } = await query(
+      'SELECT enabled, reason, updated_at FROM agent_kill_switches WHERE user_id = $1',
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: state || { enabled: false, reason: null } });
+  } catch (err) {
+    console.error('agent kill switch fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch agent kill switch' } });
+  }
+});
+
+app.post('/api/v1/agent/kill-switch', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { enabled, reason, confirm } = req.body || {};
+    if (typeof enabled !== 'boolean' || confirm !== true) {
+      return res.status(400).json({ status: 'error', message: { error: 'enabled and explicit confirm=true are required' } });
+    }
+    await client.query('BEGIN');
+    const { rows: [state] } = await client.query(
+      `INSERT INTO agent_kill_switches (user_id, enabled, reason, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (user_id) DO UPDATE
+       SET enabled = EXCLUDED.enabled, reason = EXCLUDED.reason, updated_at = NOW()
+       RETURNING enabled, reason, updated_at`,
+      [req.user.id, enabled, String(reason || (enabled ? 'User activated kill switch' : 'User re-enabled agent proposals')).slice(0, 255)]
+    );
+
+    let killedCount = 0;
+    if (enabled) {
+      const result = await client.query(
+        `UPDATE agent_intents SET status = 'KILLED', updated_at = NOW()
+         WHERE user_id = $1 AND status IN ('PREVIEWED', 'APPROVED')`,
+        [req.user.id]
+      );
+      killedCount = result.rowCount || 0;
+    }
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_KILL_SWITCH_CHANGED', $2, $3)`,
+      [req.user.id, JSON.stringify({ enabled, reason: state.reason, killed_intents: killedCount }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', data: { ...state, killed_intents: killedCount } });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('agent kill switch update error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update agent kill switch' } });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/v1/agent/intents/preview', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const subaccountId = Number(req.body?.subaccountId);
+    const clientRequestId = String(req.get('Idempotency-Key') || req.body?.clientRequestId || '').trim();
+    if (!Number.isSafeInteger(subaccountId) || subaccountId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid subaccountId is required' } });
+    }
+    if (!clientRequestId || clientRequestId.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key or clientRequestId (max 128 characters) is required' } });
+    }
+
+    await client.query('BEGIN');
+    const { rows: [subaccount] } = await client.query(
+      'SELECT * FROM agent_subaccounts WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [subaccountId, req.user.id]
+    );
+    if (!subaccount) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Agent subaccount not found' } });
+    }
+    if (subaccount.status !== 'ACTIVE') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Agent subaccount is not active' } });
+    }
+
+    const { rows: [killSwitch] } = await client.query(
+      'SELECT enabled FROM agent_kill_switches WHERE user_id = $1 FOR UPDATE',
+      [req.user.id]
+    );
+    if (killSwitch?.enabled) {
+      await client.query('ROLLBACK');
+      return res.status(423).json({ status: 'error', message: { error: 'Agent kill switch is enabled' } });
+    }
+
+    const evaluated = evaluateAgentIntent({ input: req.body, policy: subaccount });
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ subaccountId, intent: evaluated.intent }))
+      .digest('hex');
+
+    const { rows: [existing] } = await client.query(
+      'SELECT * FROM agent_intents WHERE user_id = $1 AND client_request_id = $2 FOR UPDATE',
+      [req.user.id, clientRequestId]
+    );
+    if (existing) {
+      if (existing.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency key was used for a different agent intent' } });
+      }
+      await client.query('COMMIT');
+      return res.status(200).json({ status: 'success', data: existing });
+    }
+
+    const { rows: [usage] } = await client.query(
+      `SELECT COUNT(*)::int AS actions,
+              COALESCE(SUM((preview->>'estimatedNotional')::numeric), 0)::text AS notional
+       FROM agent_intents
+       WHERE user_id = $1 AND subaccount_id = $2
+         AND created_at >= date_trunc('day', NOW())
+         AND status IN ('PREVIEWED', 'APPROVED')`,
+      [req.user.id, subaccountId]
+    );
+    const result = evaluateAgentIntent({
+      input: evaluated.intent,
+      policy: subaccount,
+      dailyUsage: { actions: usage.actions, notional: usage.notional }
+    });
+
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+    const { rows: [intent] } = await client.query(
+      `INSERT INTO agent_intents
+         (user_id, subaccount_id, client_request_id, request_hash, intent, preview, policy_version, status, expires_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, 1, 'PREVIEWED', $7)
+       RETURNING *`,
+      [
+        req.user.id,
+        subaccountId,
+        clientRequestId,
+        requestHash,
+        JSON.stringify(result.intent),
+        JSON.stringify({ ...result.preview, expiresAt: expiresAt.toISOString() }),
+        expiresAt
+      ]
+    );
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_INTENT_PREVIEWED', $2, $3)`,
+      [req.user.id, JSON.stringify({ intent_id: intent.id, subaccount_id: subaccountId, intent: result.intent, preview: result.preview }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(201).json({ status: 'success', data: intent });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    const status = err.statusCode || 500;
+    if (status === 500) console.error('agent intent preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to preview agent intent' : err.message } });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/v1/agent/intents/:id/approve', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const intentId = Number(req.params.id);
+    if (!Number.isSafeInteger(intentId) || intentId <= 0 || req.body?.confirm !== true) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid intent id and explicit confirm=true are required' } });
+    }
+    await client.query('BEGIN');
+    const { rows: [intent] } = await client.query(
+      'SELECT * FROM agent_intents WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [intentId, req.user.id]
+    );
+    if (!intent) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Agent intent not found' } });
+    }
+    if (intent.status !== 'PREVIEWED' || new Date(intent.expires_at) <= new Date()) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Agent intent is not previewable or has expired' } });
+    }
+
+    const { rows: [subaccount] } = await client.query(
+      'SELECT * FROM agent_subaccounts WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [intent.subaccount_id, req.user.id]
+    );
+    const { rows: [killSwitch] } = await client.query(
+      'SELECT enabled FROM agent_kill_switches WHERE user_id = $1 FOR UPDATE',
+      [req.user.id]
+    );
+    if (!subaccount || subaccount.status !== 'ACTIVE' || killSwitch?.enabled) {
+      await client.query('ROLLBACK');
+      return res.status(423).json({ status: 'error', message: { error: 'Subaccount is inactive or agent kill switch is enabled' } });
+    }
+
+    const { rows: [usage] } = await client.query(
+      `SELECT COUNT(*)::int AS actions,
+              COALESCE(SUM((preview->>'estimatedNotional')::numeric), 0)::text AS notional
+       FROM agent_intents
+       WHERE user_id = $1 AND subaccount_id = $2 AND id <> $3
+         AND created_at >= date_trunc('day', NOW())
+         AND status IN ('PREVIEWED', 'APPROVED')`,
+      [req.user.id, intent.subaccount_id, intentId]
+    );
+    const result = evaluateAgentIntent({
+      input: intent.intent,
+      policy: subaccount,
+      dailyUsage: { actions: usage.actions, notional: usage.notional }
+    });
+
+    const { rows: [updated] } = await client.query(
+      `UPDATE agent_intents
+       SET status = 'APPROVED', preview = $1::jsonb, approved_at = NOW(), updated_at = NOW()
+       WHERE id = $2
+       RETURNING *`,
+      [JSON.stringify({ ...result.preview, expiresAt: intent.expires_at, requiresUserApproval: false, executionEnabled: false }), intentId]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_INTENT_APPROVED', $2, $3)`,
+      [req.user.id, JSON.stringify({ intent_id: intentId, subaccount_id: intent.subaccount_id, executed: false }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({
+      status: 'success',
+      data: { intent: updated, executed: false, executionEnabled: false, message: 'Approved proposal only; no order was submitted.' }
+    });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    const status = err.statusCode || 500;
+    if (status === 500) console.error('agent intent approval error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to approve agent intent' : err.message } });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/v1/agent/intents/:id/reject', auth, async (req, res) => {
+  try {
+    const intentId = Number(req.params.id);
+    const { rows: [intent] } = await query(
+      `UPDATE agent_intents SET status = 'REJECTED', updated_at = NOW()
+       WHERE id = $1 AND user_id = $2 AND status IN ('PREVIEWED', 'APPROVED')
+       RETURNING id, status`,
+      [intentId, req.user.id]
+    );
+    if (!intent) return res.status(404).json({ status: 'error', message: { error: 'Active agent intent not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_INTENT_REJECTED', $2, $3)`,
+      [req.user.id, JSON.stringify({ intent_id: intentId }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: intent });
+  } catch (err) {
+    console.error('agent intent rejection error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to reject agent intent' } });
+  }
+});
+
+app.get('/api/v1/agent/intents', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, subaccount_id, client_request_id, intent, preview, policy_version, status, expires_at, approved_at, created_at, updated_at
+       FROM agent_intents WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { intents: rows } });
+  } catch (err) {
+    console.error('agent intents fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch agent intents' } });
+  }
+});
+
 // ── Staking endpoints (#13) ───────────────────────────────────────
 // GET /api/v1/staking/plans — list available staking plans
 app.get('/api/v1/staking/plans', auth, async (_req, res) => {
