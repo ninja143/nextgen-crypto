@@ -23,7 +23,7 @@ const toAtomicUnits = (value) => {
     throw new LedgerValidationError('Ledger amounts must be positive decimals with at most 18 decimal places');
   }
 
-  const whole = BigInt(match[1]);
+  if (match[1].length > 20) {\n    throw new LedgerValidationError('Ledger amounts cannot exceed 20 whole-number digits');\n  }\n\n  const whole = BigInt(match[1]);
   const fraction = BigInt((match[2] || '').padEnd(18, '0') || '0');
   return whole * UNIT + fraction;
 };
@@ -79,7 +79,18 @@ const normalizeEntries = (entries) => {
   return normalized;
 };
 
-const hashRequest = (value) => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const canonicalize = (value) => {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === 'object') {
+    return Object.keys(value).sort().reduce((result, key) => {
+      result[key] = canonicalize(value[key]);
+      return result;
+    }, {});
+  }
+  return value;
+};
+
+const hashRequest = (value) => crypto.createHash('sha256').update(JSON.stringify(canonicalize(value))).digest('hex');
 
 export const validateLedgerTransaction = (input) => {
   if (!input || typeof input !== 'object') {
