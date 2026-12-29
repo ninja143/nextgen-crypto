@@ -25,6 +25,7 @@ import { up as initializeDexAggregator } from './database/migrations/008_dex_agg
 import { up as initializeGamification } from './database/migrations/009_gamification.js';
 import { up as initializeInsuranceFund } from './database/migrations/010_insurance_fund.js';
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
+import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -5626,6 +5627,227 @@ app.get('/api/v1/orderbook/:pair', (req, res) => {
   });
 });
 
+// ── Algo Execution Desk — TWAP / VWAP order slicing (#4) ───────────
+// Parent algo orders split a large intent into timed slices. The slice
+// scheduler (registered in start()) fills each due slice at the mark
+// price with wallet settlement and referral credit.
+const ALGO_FEE_RATE = 0.001;
+const ALGO_STRATEGIES = ['TWAP', 'VWAP'];
+
+function distributeStrategyQuantities(strategy, totalQuantity, sliceCount) {
+  const round6 = (x) => Number(x.toFixed(6));
+  if (strategy === 'VWAP') {
+    // Volume-profile weighting: heaviest slice in the middle of the window
+    const weights = Array.from({ length: sliceCount }, (_, i) => 1 + Math.cos((Math.PI * i) / (sliceCount - 1)));
+    const weightSum = weights.reduce((a, b) => a + b, 0);
+    const quantities = weights.map((w) => round6((totalQuantity * w) / weightSum));
+    const assigned = quantities.reduce((a, b) => a + b, 0);
+    quantities[sliceCount - 1] = round6(quantities[sliceCount - 1] + (totalQuantity - assigned));
+    return quantities;
+  }
+  const base = round6(totalQuantity / sliceCount);
+  const quantities = Array.from({ length: sliceCount }, () => base);
+  const assigned = base * sliceCount;
+  quantities[sliceCount - 1] = round6(quantities[sliceCount - 1] + (totalQuantity - assigned));
+  return quantities;
+}
+
+async function settleAlgoSlice(order, slice, price) {
+  const notionalUsdt = Number((Number(slice.quantity) * price).toFixed(2));
+  const feeUsdt = Number((notionalUsdt * ALGO_FEE_RATE).toFixed(2));
+  const coin = order.pair.split('/')[0].toLowerCase();
+
+  const markSliceFailed = (note) =>
+    query(`UPDATE algo_slices SET status = 'FAILED', execution_price = $2, notional_usdt = $3, fee_usdt = $4, note = $5, filled_at = NOW() WHERE id = $1`, [slice.id, price, notionalUsdt, feeUsdt, note]);
+
+  const { rows: [wallet] } = await query('SELECT * FROM wallets WHERE user_id = $1', [order.user_id]);
+  if (!wallet) {
+    await markSliceFailed('Wallet not found');
+    return;
+  }
+
+  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+  if (order.side === 'BUY') {
+    const totalCost = notionalUsdt + feeUsdt;
+    if (Number(balances.USDT || 0) < totalCost) {
+      await markSliceFailed('Insufficient USDT balance');
+      return;
+    }
+    await query(
+      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
+      [JSON.stringify({ ...balances, USDT: Number((Number(balances.USDT || 0) - totalCost).toFixed(8)), [coin]: Number((Number(balances[coin] || 0) + Number(slice.quantity)).toFixed(8)) }), order.user_id]
+    );
+  } else {
+    if (Number(balances[coin] || 0) < Number(slice.quantity)) {
+      await markSliceFailed(`Insufficient ${coin.toUpperCase()} balance`);
+      return;
+    }
+    await query(
+      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
+      [JSON.stringify({ ...balances, [coin]: Number((Number(balances[coin] || 0) - Number(slice.quantity)).toFixed(8)), USDT: Number((Number(balances.USDT || 0) + notionalUsdt - feeUsdt).toFixed(8)) }), order.user_id]
+    );
+  }
+
+  await query(
+    `UPDATE algo_slices SET status = 'FILLED', execution_price = $2, notional_usdt = $3, fee_usdt = $4, filled_at = NOW() WHERE id = $1`,
+    [slice.id, price, notionalUsdt, feeUsdt]
+  );
+  const newFilled = Number(order.filled_quantity) + Number(slice.quantity);
+  const newAvg = Number(order.avg_price || 0) > 0
+    ? Number(((Number(order.avg_price) * Number(order.filled_quantity) + price * Number(slice.quantity)) / newFilled).toFixed(8))
+    : price;
+  await query(
+    `UPDATE algo_orders SET filled_quantity = $2, total_notional = total_notional + $3, total_fee = total_fee + $4, avg_price = $5, last_slice_at = NOW(), updated_at = NOW() WHERE id = $1`,
+    [order.id, newFilled, notionalUsdt, feeUsdt, newAvg]
+  );
+  await creditReferralCommission(order.user_id, order.pair, price, Number(slice.quantity), true);
+}
+
+// POST /api/v1/algo/orders — create a TWAP/VWAP execution plan
+app.post('/api/v1/algo/orders', auth, async (req, res) => {
+  try {
+    const { pair, side, strategy, totalQuantity, slices, intervalSec, limitPrice } = req.body || {};
+    const sPair = String(pair || '').toUpperCase();
+    if (!SUPPORTED_PAIRS.includes(sPair)) {
+      return res.status(400).json({ status: 'error', message: { error: `Unsupported pair. Supported: ${SUPPORTED_PAIRS.join(', ')}` } });
+    }
+    const sSide = String(side || '').toUpperCase();
+    if (!['BUY', 'SELL'].includes(sSide)) {
+      return res.status(400).json({ status: 'error', message: { error: "Side must be 'BUY' or 'SELL'" } });
+    }
+    const sStrategy = String(strategy || '').toUpperCase();
+    if (!ALGO_STRATEGIES.includes(sStrategy)) {
+      return res.status(400).json({ status: 'error', message: { error: "Strategy must be 'TWAP' or 'VWAP'" } });
+    }
+    const totalQ = Number(totalQuantity);
+    if (!Number.isFinite(totalQ) || totalQ <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Total quantity must be a positive number' } });
+    }
+    const nSlices = Number(slices);
+    if (!Number.isInteger(nSlices) || nSlices < 2 || nSlices > 50) {
+      return res.status(400).json({ status: 'error', message: { error: 'Slice count must be an integer between 2 and 50' } });
+    }
+    const interval = Number(intervalSec);
+    if (!Number.isInteger(interval) || interval < 2 || interval > 3600) {
+      return res.status(400).json({ status: 'error', message: { error: 'Interval must be an integer between 2 and 3600 seconds' } });
+    }
+    const limit = limitPrice === undefined || limitPrice === null ? null : Number(limitPrice);
+    if (limit !== null && (!Number.isFinite(limit) || limit <= 0)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Limit price must be a positive number' } });
+    }
+
+    const sliceQuantities = distributeStrategyQuantities(sStrategy, totalQ, nSlices);
+    const client = await pool.connect();
+    let order;
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `INSERT INTO algo_orders (user_id, pair, side, strategy, total_quantity, slices, interval_sec, limit_price, next_slice_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW()) RETURNING *`,
+        [req.user.id, sPair, sSide, sStrategy, totalQ, nSlices, interval, limit]
+      );
+      order = rows[0];
+      for (let i = 0; i < nSlices; i += 1) {
+        await client.query(
+          `INSERT INTO algo_slices (algo_order_id, slice_number, quantity, status) VALUES ($1, $2, $3, 'PENDING')`,
+          [order.id, i + 1, sliceQuantities[i]]
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'ALGO_ORDER_CREATED', JSON.stringify({ algoOrderId: order.id, pair: sPair, side: sSide, strategy: sStrategy, totalQuantity: String(totalQ), slices: nSlices, intervalSec: interval, limitPrice: limit }), req.ip]
+    );
+    res.status(201).json({ status: 'success', data: { order, sliceQuantities } });
+  } catch (err) {
+    console.error('algo order error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to create algo order' } });
+  }
+});
+
+// GET /api/v1/algo/orders — user's algo execution plans
+app.get('/api/v1/algo/orders', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT o.*,
+        (SELECT COUNT(*)::int FROM algo_slices s WHERE s.algo_order_id = o.id) AS total_slices,
+        (SELECT COUNT(*)::int FROM algo_slices s WHERE s.algo_order_id = o.id AND s.status = 'FILLED') AS filled_slices,
+        (SELECT COUNT(*)::int FROM algo_slices s WHERE s.algo_order_id = o.id AND s.status = 'FAILED') AS failed_slices
+       FROM algo_orders o
+       WHERE o.user_id = $1
+       ORDER BY o.created_at DESC LIMIT 100`,
+      [req.user.id]
+    );
+    res.status(200).json({ status: 'success', data: { orders: rows } });
+  } catch (err) {
+    console.error('algo orders error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch algo orders' } });
+  }
+});
+
+// GET /api/v1/algo/orders/:id — plan detail with slice ledger
+app.get('/api/v1/algo/orders/:id', auth, async (req, res) => {
+  try {
+    const { rows: [order] } = await query(`SELECT * FROM algo_orders WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
+    if (!order) {
+      return res.status(404).json({ status: 'error', message: { error: 'Algo order not found' } });
+    }
+    const { rows: sliceRows } = await query(`SELECT * FROM algo_slices WHERE algo_order_id = $1 ORDER BY slice_number`, [order.id]);
+    res.status(200).json({ status: 'success', data: { order, slices: sliceRows } });
+  } catch (err) {
+    console.error('algo order detail error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch algo order' } });
+  }
+});
+
+// POST /api/v1/algo/orders/:id/cancel — stop a running plan and cancel pending slices
+app.post('/api/v1/algo/orders/:id/cancel', auth, async (req, res) => {
+  try {
+    const { rows: [order] } = await query(
+      `UPDATE algo_orders SET status = 'CANCELLED', updated_at = NOW() WHERE id = $1 AND user_id = $2 AND status = 'RUNNING' RETURNING *`,
+      [req.params.id, req.user.id]
+    );
+    if (!order) {
+      return res.status(404).json({ status: 'error', message: { error: 'Running algo order not found' } });
+    }
+    await query(`UPDATE algo_slices SET status = 'CANCELLED', note = 'Order cancelled' WHERE algo_order_id = $1 AND status = 'PENDING'`, [order.id]);
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'ALGO_ORDER_CANCELLED', JSON.stringify({ algoOrderId: order.id, pair: order.pair, strategy: order.strategy, filledQuantity: String(order.filled_quantity) }), req.ip]
+    );
+    res.status(200).json({ status: 'success', data: { order } });
+  } catch (err) {
+    console.error('algo cancel error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to cancel algo order' } });
+  }
+});
+
+// GET /api/v1/algo/slices — user's slice execution ledger
+app.get('/api/v1/algo/slices', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT s.*, o.pair, o.side, o.strategy, o.id AS algo_order_id_ref
+       FROM algo_slices s
+       JOIN algo_orders o ON o.id = s.algo_order_id
+       WHERE o.user_id = $1
+       ORDER BY s.filled_at DESC NULLS LAST, s.id DESC
+       LIMIT 100`,
+      [req.user.id]
+    );
+    res.status(200).json({ status: 'success', data: { slices: rows } });
+  } catch (err) {
+    console.error('algo slices error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch algo slices' } });
+  }
+});
+
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', uptime: process.uptime() });
 });
@@ -5652,6 +5874,7 @@ async function start() {
     await initializeGamification();
     await initializeInsuranceFund();
     await initializeInstitutional();
+    await initializeAlgo();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
@@ -5857,6 +6080,42 @@ async function start() {
       }
     }
   }, 2000);
+
+  // ── Algo TWAP/VWAP slice scheduler — settles due slices at mark price ──
+  setInterval(async () => {
+    try {
+      const { rows: due } = await query(
+        `SELECT o.id AS order_id, o.user_id, o.pair, o.side, o.strategy, o.interval_sec, o.limit_price,
+                o.filled_quantity, o.avg_price, o.total_quantity,
+                s.id AS slice_id, s.slice_number, s.quantity AS slice_quantity
+         FROM algo_orders o
+         JOIN algo_slices s ON s.algo_order_id = o.id AND s.status = 'PENDING'
+         WHERE o.status = 'RUNNING' AND (o.next_slice_at IS NULL OR o.next_slice_at <= NOW())
+         LIMIT 50`
+      );
+      for (const row of due) {
+        let price = Number(PRICE_FEED[row.pair] || 0);
+        if (price > 0 && row.limit_price !== null) {
+          price = row.side === 'BUY' ? Math.min(price, Number(row.limit_price)) : Math.max(price, Number(row.limit_price));
+        }
+        if (price > 0) {
+          await settleAlgoSlice(
+            { user_id: row.user_id, pair: row.pair, side: row.side, filled_quantity: row.filled_quantity, avg_price: row.avg_price },
+            { id: row.slice_id, quantity: row.slice_quantity },
+            price
+          );
+        }
+        const { rows: [updated] } = await query(`SELECT filled_quantity, total_quantity FROM algo_orders WHERE id = $1`, [row.order_id]);
+        if (Number(updated.filled_quantity) >= Number(updated.total_quantity)) {
+          await query(`UPDATE algo_orders SET status = 'COMPLETED', updated_at = NOW() WHERE id = $1`, [row.order_id]);
+        } else {
+          await query(`UPDATE algo_orders SET next_slice_at = NOW() + make_interval(secs => $2), updated_at = NOW() WHERE id = $1`, [row.order_id, Number(row.interval_sec)]);
+        }
+      }
+    } catch (err) {
+      console.error('algo scheduler error:', err.message);
+    }
+  }, 5000);
 
   server.listen(port, () => {
     console.log(`🚀 NextGen server running on port ${port}`);

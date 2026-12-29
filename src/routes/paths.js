@@ -45,6 +45,7 @@ export const PATH_DASHBOARD = {
     gamification: path(ROOTS_DASHBOARD, '/gamification'),
     insuranceFund: path(ROOTS_DASHBOARD, '/insurance-fund'),
     institutional: path(ROOTS_DASHBOARD, '/institutional'),
+    algoTrading: path(ROOTS_DASHBOARD, '/algo-trading'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {

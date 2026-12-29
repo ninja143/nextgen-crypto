@@ -110,6 +110,7 @@ export default function Router() {
         { path: 'gamification', element: <Gamification /> },
         { path: 'insurance-fund', element: <InsuranceFund /> },
         { path: 'institutional', element: <Institutional /> },
+        { path: 'algo-trading', element: <AlgoTrading /> },
         { path: 'Contact-us', element: <ContactUs /> }
       ]
     },
@@ -161,6 +162,7 @@ const DexAggregator = Loadable(lazy(() => import('../pages/DexAggregator')));
 const Gamification = Loadable(lazy(() => import('../pages/Gamification')));
 const InsuranceFund = Loadable(lazy(() => import('../pages/InsuranceFund')));
 const Institutional = Loadable(lazy(() => import('../pages/Institutional')));
+const AlgoTrading = Loadable(lazy(() => import('../pages/AlgoTrading')));
 const ContactUs = Loadable(lazy(() => import('../pages/ContactUs')));
 const UpdatePassword = Loadable(lazy(() => import('../pages/UpdatePassword')));
 const UpdateTransactionKey = Loadable(lazy(() => import('../pages/UpdateTransactionKey')));
