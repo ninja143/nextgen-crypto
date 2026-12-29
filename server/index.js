@@ -14,6 +14,7 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import pool, { query } from './database/connections/database.js';
+import { evaluateAgentIntent } from './services/agents/intentPolicy.js';
 import { initializeDatabase } from './database/migrations/001_init.js';
 import { up as initializeMultiSigCustody } from './database/migrations/002_multi_sig_custody.js';
 import { up as initializeKycCompliance } from './database/migrations/003_kyc_compliance.js';
@@ -27,6 +28,7 @@ import { up as initializeInsuranceFund } from './database/migrations/010_insuran
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
+import { up as initializeCustodyAgentGuardrails } from './database/migrations/105_custody_and_agent_guardrails.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -6009,6 +6011,7 @@ async function start() {
     await initializeInstitutional();
     await initializeAlgo();
     await initializeMobile();
+    await initializeCustodyAgentGuardrails();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
