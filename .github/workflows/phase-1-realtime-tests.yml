@@ -66,8 +66,8 @@ jobs:
         with:
           name: formatted-ui-${{ github.run_id }}
           path: |
-      src/pages/LiquidityRouter.js
-      src/pages/MultiSigCustody.js
+            src/pages/LiquidityRouter.js
+            src/pages/MultiSigCustody.js
 
       - name: Build frontend
         run: npm run build
