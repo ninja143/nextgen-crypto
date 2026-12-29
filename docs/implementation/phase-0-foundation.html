@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Phase 0 — Platform Foundation</title>
+  <style>
+    :root { color-scheme: light; --ink:#172033; --muted:#5b6578; --line:#e3e8f0; --surface:#f5f7fb; --accent:#3157c8; --accent-soft:#edf2ff; --good:#16734a; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--surface); color:var(--ink); font:15px/1.65 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .page { max-width:1040px; margin:0 auto; padding:48px 24px 72px; }
+    .hero { padding:36px; border:1px solid var(--line); border-radius:20px; background:linear-gradient(135deg,#fff 0%,#f0f4ff 100%); }
+    .eyebrow { color:var(--accent); font-size:12px; font-weight:750; letter-spacing:.12em; text-transform:uppercase; }
+    h1 { margin:8px 0 10px; font-size:clamp(30px,5vw,46px); line-height:1.12; letter-spacing:-.035em; }
+    h2 { margin:34px 0 12px; font-size:22px; letter-spacing:-.02em; }
+    h3 { margin:0 0 6px; font-size:16px; }
+    p { margin:8px 0; }
+    .lead { max-width:760px; color:var(--muted); font-size:17px; }
+    .meta { display:flex; flex-wrap:wrap; gap:10px; margin-top:22px; }
+    .pill { padding:6px 11px; border:1px solid #d8e0f4; border-radius:999px; background:#fff; color:#34415c; font-size:12px; font-weight:650; }
+    .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
+    .card { padding:20px; border:1px solid var(--line); border-radius:14px; background:#fff; }
+    .card p, .muted { color:var(--muted); }
+    .number { display:inline-grid; place-items:center; width:28px; height:28px; margin-bottom:10px; border-radius:9px; background:var(--accent-soft); color:var(--accent); font-weight:750; }
+    ul { padding-left:21px; }
+    li { margin:6px 0; }
+    code { padding:2px 6px; border-radius:5px; background:#eef1f6; font: .92em ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .callout { margin:18px 0; padding:16px 18px; border-left:4px solid var(--accent); border-radius:8px; background:var(--accent-soft); }
+    .check { color:var(--good); font-weight:750; }
+    table { width:100%; border-collapse:collapse; background:#fff; border:1px solid var(--line); border-radius:12px; overflow:hidden; }
+    th,td { padding:12px 14px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; }
+    th { background:#f8f9fc; font-size:12px; letter-spacing:.04em; text-transform:uppercase; }
+    tr:last-child td { border-bottom:0; }
+    footer { margin-top:38px; padding-top:18px; border-top:1px solid var(--line); color:var(--muted); font-size:12px; }
+    @media (max-width:680px) { .page{padding:22px 14px 48px}.hero{padding:24px}.grid{grid-template-columns:1fr} th,td{padding:10px;font-size:13px} }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <div class="eyebrow">Delivery plan · Phase 0</div>
+      <h1>Platform Foundation</h1>
+      <p class="lead">Prepare the existing application for safe, testable feature delivery. This phase focuses on understanding and stabilising the current system before adding new trading, custody, or institutional capabilities.</p>
+      <div class="meta">
+        <span class="pill">Baseline: release/dev</span>
+        <span class="pill">Delivery: small reviewed tasks</span>
+        <span class="pill">Status: planned</span>
+      </div>
+    </header>
+
+    <h2>1. Phase objective</h2>
+    <p>Establish reliable foundations for wallet and transaction correctness, API consistency, access control, automated verification, and maintainable backend boundaries. Existing behaviour must be mapped before it is changed.</p>
+    <div class="callout"><strong>Safety rule:</strong> PostgreSQL remains the source of truth for financial records. Redis may support caching, rate limits, and event delivery, but must not become the authoritative balance store.</div>
+
+    <h2>2. Work areas</h2>
+    <section class="grid">
+      <article class="card"><span class="number">01</span><h3>Baseline and contract review</h3><p>Map current routes, request and response shapes, database schema, frontend calls, environment variables, and existing operational scripts.</p><p class="muted">Deliverable: verified route and schema inventory with documented mismatches.</p></article>
+      <article class="card"><span class="number">02</span><h3>Wallet and ledger safety</h3><p>Define the accounting model and transaction lifecycle. Identify the minimum safe migration path toward balanced, immutable ledger entries and idempotent financial operations.</p><p class="muted">Deliverable: ledger design, invariants, migration plan, and tests before production behaviour is changed.</p></article>
+      <article class="card"><span class="number">03</span><h3>API and access consistency</h3><p>Align frontend and backend contracts, verify authentication and role checks, and review API-key scopes, ownership checks, validation, and rate-limit failure behaviour.</p><p class="muted">Deliverable: documented API contracts and a prioritised security-fix list.</p></article>
+      <article class="card"><span class="number">04</span><h3>Test and delivery baseline</h3><p>Identify the existing test setup, add focused tests around critical paths, and establish repeatable validation commands. Add CI only after confirming the repository's current tooling.</p><p class="muted">Deliverable: test coverage for agreed critical paths and a reproducible verification guide.</p></article>
+      <article class="card"><span class="number">05</span><h3>Backend boundaries</h3><p>Define domain boundaries for wallet, execution, market data, risk, custody, compliance, and reporting. Move code incrementally; avoid a broad rewrite.</p><p class="muted">Deliverable: target module map and an incremental extraction sequence.</p></article>
+      <article class="card"><span class="number">06</span><h3>Documentation and operations</h3><p>Document local setup, environment configuration, migrations, API conventions, error handling, and the agreed development workflow.</p><p class="muted">Deliverable: developer-facing foundation guide.</p></article>
+    </section>
+
+    <h2>3. Delivery order and acceptance</h2>
+    <table>
+      <thead><tr><th>Order</th><th>Small task</th><th>Acceptance condition</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>Record the branch baseline and application inventory</td><td>Routes, key files, schema, scripts, and known gaps are traceable to the current branch.</td></tr>
+        <tr><td>2</td><td>Document wallet and transaction lifecycle</td><td>Deposit, withdrawal, transfer, and balance transitions have explicit states and invariants.</td></tr>
+        <tr><td>3</td><td>Specify ledger model and migration approach</td><td>Balanced entries, idempotency, auditability, and rollback considerations are documented.</td></tr>
+        <tr><td>4</td><td>Review API and security gaps</td><td>Each confirmed issue has a reproduction or source reference, impact, and proposed fix.</td></tr>
+        <tr><td>5</td><td>Add focused tests and verification commands</td><td>Critical paths have repeatable automated checks; results are recorded.</td></tr>
+        <tr><td>6</td><td>Define modular backend structure</td><td>Boundaries and migration sequence are documented without a big-bang rewrite.</td></tr>
+      </tbody>
+    </table>
+
+    <h2>4. Engineering rules</h2>
+    <ul>
+      <li>Every feature branch starts from the latest <code>release/dev</code> baseline unless a dependent branch is explicitly approved.</li>
+      <li>Keep each branch focused on one feature or bounded task. Use separate commits for small, reviewable goals.</li>
+      <li>Use plain commit messages that state the change, for example <code>Document wallet transaction flow</code>.</li>
+      <li>Do not add unrelated branding, assistant, tool, or platform references to application code or product documentation.</li>
+      <li>Do not introduce a new runtime, broker, database, or infrastructure platform without a documented need and approval.</li>
+      <li>Do not enable real-money execution, custody movement, or autonomous financial actions as part of foundation work.</li>
+      <li>For every code task, include relevant tests, migration notes, API changes, and a short feature document.</li>
+    </ul>
+
+    <h2>5. Out of scope</h2>
+    <ul>
+      <li>Live smart order routing or exchange order execution.</li>
+      <li>Production custody or multisignature fund movement.</li>
+      <li>Autonomous AI trading or external model-provider integration.</li>
+      <li>Claims of verified proof of reserves without independently verifiable asset evidence.</li>
+      <li>Large-scale rewrite or infrastructure replacement.</li>
+    </ul>
+
+    <h2>6. Phase completion checklist</h2>
+    <ul>
+      <li> <span class="check">□</span> Current application and API baseline documented.</li>
+      <li> <span class="check">□</span> Wallet and transaction invariants documented.</li>
+      <li> <span class="check">□</span> Ledger design and migration path reviewed.</li>
+      <li> <span class="check">□</span> Confirmed security and contract gaps prioritised.</li>
+      <li> <span class="check">□</span> Critical-path tests and verification instructions available.</li>
+      <li> <span class="check">□</span> Modularisation plan and Phase 1 entry criteria agreed.</li>
+    </ul>
+
+    <footer>NextGen Crypto · Engineering delivery document · Phase 0</footer>
+  </main>
+</body>
+</html>
