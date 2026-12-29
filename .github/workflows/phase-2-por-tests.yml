@@ -7,6 +7,8 @@ on:
     paths:
       - 'server/services/proofOfReserves/**'
       - 'server/database/migrations/103_proof_of_reserves_snapshots.js'
+      - 'server/database/migrations/104_margin_health_snapshots.js'
+      - 'server/services/transparency/**'
       - 'server/index.js'
       - 'scripts/verify-por-proof.js'
       - 'package.json'
@@ -42,9 +44,15 @@ jobs:
         run: |
           node --check server/index.js
           node --check server/database/migrations/103_proof_of_reserves_snapshots.js
+          node --check server/database/migrations/104_margin_health_snapshots.js
+          node --check server/services/transparency/liquidationSimulator.js
+          node --check server/services/transparency/liquidationSimulator.test.js
           node --check server/services/proofOfReserves/merkle.js
           node --check server/services/proofOfReserves/proofOfReservesService.js
           node --check scripts/verify-por-proof.js
 
       - name: Run Merkle verification tests
         run: npm run test:por
+
+      - name: Run transparency simulator tests
+        run: npm run test:transparency
