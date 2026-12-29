@@ -5280,7 +5280,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
       || Number(amountValue) <= 0) {
       return res.status(400).json({ status: 'error', message: { error: 'A valid asset and positive amount with up to 8 decimals are required' } });
     }
-    if (!destination || destination.length > 160 || /\\s/.test(destination)) {
+    if (!destination || destination.length > 160 || /\s/.test(destination)) {
       return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal destination is required' } });
     }
 
