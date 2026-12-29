@@ -50,7 +50,9 @@ export default function ProgressiveCustody() {
     }
   }, []);
 
-  useEffect(() => { fetchData(); }, [fetchData]);
+  useEffect(() => {
+    fetchData();
+  }, [fetchData]);
 
   const savePolicy = async (event) => {
     event.preventDefault();
@@ -60,9 +62,15 @@ export default function ProgressiveCustody() {
     try {
       await axios.patch('/api/v1/custody/profile', {
         smartWalletAddress: form.smartWalletAddress,
-        recoveryContacts: form.recoveryContacts.split(/[\n,]/).map((item) => item.trim()).filter(Boolean),
+        recoveryContacts: form.recoveryContacts
+          .split(/[\n,]/)
+          .map((item) => item.trim())
+          .filter(Boolean),
         recoveryThreshold: Number(form.recoveryThreshold),
-        withdrawalAllowlist: form.withdrawalAllowlist.split(/[\n,]/).map((item) => item.trim()).filter(Boolean),
+        withdrawalAllowlist: form.withdrawalAllowlist
+          .split(/[\n,]/)
+          .map((item) => item.trim())
+          .filter(Boolean),
         timelockSeconds: Number(form.timelockSeconds)
       });
       setSuccess('Custody policy saved. Verification flags remain controlled by verified integrations.');
@@ -84,37 +92,73 @@ export default function ProgressiveCustody() {
       await fetchData();
     } catch (err) {
       const missing = err.response?.data?.message?.missing;
-      setError(missing?.length ? `Stage requirements: ${missing.join('; ')}` : err.response?.data?.message?.error || err.message || 'Stage transition was blocked');
+      setError(
+        missing?.length
+          ? `Stage requirements: ${missing.join('; ')}`
+          : err.response?.data?.message?.error || err.message || 'Stage transition was blocked'
+      );
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <Page title="Progressive Custody" subtitle="Configure recovery and withdrawal policies while verification gates remain enforced by the server">
+    <Page
+      title="Progressive Custody"
+      subtitle="Configure recovery and withdrawal policies while verification gates remain enforced by the server"
+    >
       <Container maxWidth="lg">
-        {error && <Alert severity="warning" sx={{ mb: 2 }}>{error}</Alert>}
-        {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
+        {error && (
+          <Alert severity="warning" sx={{ mb: 2 }}>
+            {error}
+          </Alert>
+        )}
+        {success && (
+          <Alert severity="success" sx={{ mb: 2 }}>
+            {success}
+          </Alert>
+        )}
 
         <Card sx={{ mb: 3 }}>
-          <CardHeader title="Custody Readiness" subheader="A stage cannot advance until every required control is independently verified" />
+          <CardHeader
+            title="Custody Readiness"
+            subheader="A stage cannot advance until every required control is independently verified"
+          />
           <CardContent>
             {profile && (
               <>
                 <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', mb: 2 }}>
                   <Chip label={profile.stage} color="primary" />
-                  <Chip label={profile.passkey_verified ? 'Passkey verified' : 'Passkey not verified'} color={profile.passkey_verified ? 'success' : 'warning'} />
-                  <Chip label={profile.hardware_signer_registered ? 'Hardware signer registered' : 'Hardware signer not registered'} color={profile.hardware_signer_registered ? 'success' : 'warning'} />
+                  <Chip
+                    label={profile.passkey_verified ? 'Passkey verified' : 'Passkey not verified'}
+                    color={profile.passkey_verified ? 'success' : 'warning'}
+                  />
+                  <Chip
+                    label={
+                      profile.hardware_signer_registered
+                        ? 'Hardware signer registered'
+                        : 'Hardware signer not registered'
+                    }
+                    color={profile.hardware_signer_registered ? 'success' : 'warning'}
+                  />
                   <Chip label={`Policy v${profile.policy_version}`} />
                 </Box>
                 <Alert severity="info">
                   {profile.note || 'Passkey and hardware signer verification are controlled by trusted integrations.'}
                 </Alert>
                 <Box sx={{ display: 'flex', gap: 1, mt: 2, flexWrap: 'wrap' }}>
-                  <Button variant="outlined" disabled={loading || profile.stage !== 'PLATFORM_MANAGED'} onClick={() => requestStage('SELF_CUSTODY_READY')}>
+                  <Button
+                    variant="outlined"
+                    disabled={loading || profile.stage !== 'PLATFORM_MANAGED'}
+                    onClick={() => requestStage('SELF_CUSTODY_READY')}
+                  >
                     Request self-custody stage
                   </Button>
-                  <Button variant="outlined" disabled={loading || profile.stage !== 'SELF_CUSTODY_READY'} onClick={() => requestStage('INSTITUTIONAL')}>
+                  <Button
+                    variant="outlined"
+                    disabled={loading || profile.stage !== 'SELF_CUSTODY_READY'}
+                    onClick={() => requestStage('INSTITUTIONAL')}
+                  >
                     Request institutional stage
                   </Button>
                 </Box>
@@ -124,9 +168,16 @@ export default function ProgressiveCustody() {
         </Card>
 
         <Card sx={{ mb: 3 }}>
-          <CardHeader title="Recovery and Withdrawal Policy" subheader="These settings do not create or store private keys" />
+          <CardHeader
+            title="Recovery and Withdrawal Policy"
+            subheader="These settings do not create or store private keys"
+          />
           <CardContent>
-            <Box component="form" onSubmit={savePolicy} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 2 }}>
+            <Box
+              component="form"
+              onSubmit={savePolicy}
+              sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 2 }}
+            >
               <TextField
                 label="Smart Wallet Address"
                 value={form.smartWalletAddress}
@@ -169,7 +220,12 @@ export default function ProgressiveCustody() {
                 minRows={3}
                 sx={{ gridColumn: '1 / -1' }}
               />
-              <Button type="submit" variant="contained" disabled={loading} sx={{ gridColumn: '1 / -1', justifySelf: 'start' }}>
+              <Button
+                type="submit"
+                variant="contained"
+                disabled={loading}
+                sx={{ gridColumn: '1 / -1', justifySelf: 'start' }}
+              >
                 Save custody policy
               </Button>
             </Box>
@@ -181,7 +237,9 @@ export default function ProgressiveCustody() {
           <CardContent>
             {events.map((event) => (
               <Box key={event.id} sx={{ py: 1 }}>
-                <Typography variant="body2" fontWeight={600}>{event.event_type}</Typography>
+                <Typography variant="body2" fontWeight={600}>
+                  {event.event_type}
+                </Typography>
                 <Typography variant="caption" color="text.secondary">
                   {new Date(event.created_at).toLocaleString()} · {event.from_stage || '—'} → {event.to_stage || '—'}
                 </Typography>

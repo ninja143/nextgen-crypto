@@ -49,7 +49,9 @@ export default function StrategyAllocations() {
     }
   }, []);
 
-  useEffect(() => { fetchAllocations(); }, [fetchAllocations]);
+  useEffect(() => {
+    fetchAllocations();
+  }, [fetchAllocations]);
 
   const createAllocation = async (event) => {
     event.preventDefault();
@@ -89,24 +91,72 @@ export default function StrategyAllocations() {
   };
 
   return (
-    <Page title="Institutional Strategy Allocations" subtitle="Set exposure caps, drawdown limits and revocation controls for strategy allocations">
+    <Page
+      title="Institutional Strategy Allocations"
+      subtitle="Set exposure caps, drawdown limits and revocation controls for strategy allocations"
+    >
       <Container maxWidth="lg">
-        {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
-        {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
+        {error && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {error}
+          </Alert>
+        )}
+        {success && (
+          <Alert severity="success" sx={{ mb: 2 }}>
+            {success}
+          </Alert>
+        )}
         <Alert severity="warning" sx={{ mb: 3 }}>
-          Allocation controls are validated and recorded for a future allocator. They are not yet enforced by a live strategy execution engine. Verified strategy performance is not linked to legacy fill records, and no funds are automatically allocated by this screen.
+          Allocation controls are validated and recorded for a future allocator. They are not yet enforced by a live
+          strategy execution engine. Verified strategy performance is not linked to legacy fill records, and no funds
+          are automatically allocated by this screen.
         </Alert>
 
         <Card sx={{ mb: 3 }}>
           <CardHeader title="Create Allocation Policy" />
           <CardContent>
-            <Box component="form" onSubmit={createAllocation} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(3, 1fr)' }, gap: 1.5 }}>
-              <TextField size="small" label="Strategy ID" value={form.strategyId} onChange={(e) => setForm((v) => ({ ...v, strategyId: e.target.value }))} />
-              <TextField size="small" label="Allocation Amount" type="number" value={form.allocationAmount} onChange={(e) => setForm((v) => ({ ...v, allocationAmount: e.target.value }))} />
-              <TextField size="small" label="Maximum Exposure" type="number" value={form.maxExposure} onChange={(e) => setForm((v) => ({ ...v, maxExposure: e.target.value }))} />
-              <TextField size="small" label="Maximum Drawdown (%)" type="number" value={form.maxDrawdownPct} onChange={(e) => setForm((v) => ({ ...v, maxDrawdownPct: e.target.value }))} />
-              <TextField size="small" label="Maximum Correlation (-1 to 1)" type="number" value={form.maxCorrelation} onChange={(e) => setForm((v) => ({ ...v, maxCorrelation: e.target.value }))} />
-              <Button type="submit" variant="contained" disabled={loading}>Create policy</Button>
+            <Box
+              component="form"
+              onSubmit={createAllocation}
+              sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(3, 1fr)' }, gap: 1.5 }}
+            >
+              <TextField
+                size="small"
+                label="Strategy ID"
+                value={form.strategyId}
+                onChange={(e) => setForm((v) => ({ ...v, strategyId: e.target.value }))}
+              />
+              <TextField
+                size="small"
+                label="Allocation Amount"
+                type="number"
+                value={form.allocationAmount}
+                onChange={(e) => setForm((v) => ({ ...v, allocationAmount: e.target.value }))}
+              />
+              <TextField
+                size="small"
+                label="Maximum Exposure"
+                type="number"
+                value={form.maxExposure}
+                onChange={(e) => setForm((v) => ({ ...v, maxExposure: e.target.value }))}
+              />
+              <TextField
+                size="small"
+                label="Maximum Drawdown (%)"
+                type="number"
+                value={form.maxDrawdownPct}
+                onChange={(e) => setForm((v) => ({ ...v, maxDrawdownPct: e.target.value }))}
+              />
+              <TextField
+                size="small"
+                label="Maximum Correlation (-1 to 1)"
+                type="number"
+                value={form.maxCorrelation}
+                onChange={(e) => setForm((v) => ({ ...v, maxCorrelation: e.target.value }))}
+              />
+              <Button type="submit" variant="contained" disabled={loading}>
+                Create policy
+              </Button>
             </Box>
           </CardContent>
         </Card>
@@ -135,20 +185,37 @@ export default function StrategyAllocations() {
                       <TableCell>{item.max_exposure}</TableCell>
                       <TableCell>{item.max_drawdown_pct}%</TableCell>
                       <TableCell>{item.max_correlation}</TableCell>
-                      <TableCell><Chip size="small" label={item.status} color={allocationStatusColor(item.status)} /></TableCell>
+                      <TableCell>
+                        <Chip size="small" label={item.status} color={allocationStatusColor(item.status)} />
+                      </TableCell>
                       <TableCell>
                         {item.status !== 'REVOKED' && (
                           <Box sx={{ display: 'flex', gap: 0.5 }}>
-                            <Button size="small" onClick={() => updateStatus(item.id, item.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE')} disabled={loading}>
+                            <Button
+                              size="small"
+                              onClick={() => updateStatus(item.id, item.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE')}
+                              disabled={loading}
+                            >
                               {item.status === 'ACTIVE' ? 'Pause' : 'Resume'}
                             </Button>
-                            <Button size="small" color="error" onClick={() => updateStatus(item.id, 'REVOKED')} disabled={loading}>Revoke</Button>
+                            <Button
+                              size="small"
+                              color="error"
+                              onClick={() => updateStatus(item.id, 'REVOKED')}
+                              disabled={loading}
+                            >
+                              Revoke
+                            </Button>
                           </Box>
                         )}
                       </TableCell>
                     </TableRow>
                   ))}
-                  {!allocations.length && <TableRow><TableCell colSpan={7}>No allocation policies configured.</TableCell></TableRow>}
+                  {!allocations.length && (
+                    <TableRow>
+                      <TableCell colSpan={7}>No allocation policies configured.</TableCell>
+                    </TableRow>
+                  )}
                 </TableBody>
               </Table>
             </TableContainer>

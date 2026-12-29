@@ -63,7 +63,9 @@ export default function AgentExecution() {
     }
   }, []);
 
-  useEffect(() => { fetchData(); }, [fetchData]);
+  useEffect(() => {
+    fetchData();
+  }, [fetchData]);
 
   const createDefaultSubaccount = async () => {
     setLoading(true);
@@ -95,12 +97,16 @@ export default function AgentExecution() {
     setActiveIntent(null);
     try {
       const requestId = `agent-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const res = await axios.post('/api/v1/agent/intents/preview', {
-        subaccountId: Number(selectedSubaccount),
-        ...form
-      }, {
-        headers: { 'Idempotency-Key': requestId }
-      });
+      const res = await axios.post(
+        '/api/v1/agent/intents/preview',
+        {
+          subaccountId: Number(selectedSubaccount),
+          ...form
+        },
+        {
+          headers: { 'Idempotency-Key': requestId }
+        }
+      );
       setActiveIntent(res.data.data);
       setSuccess('Intent preview created. No order was submitted.');
       await fetchData();
@@ -154,7 +160,11 @@ export default function AgentExecution() {
         reason: enabled ? 'User activated agent kill switch' : 'User explicitly re-enabled agent proposals'
       });
       setKillSwitch(res.data.data);
-      setSuccess(enabled ? `Kill switch enabled. ${res.data.data.killed_intents || 0} pending proposals invalidated.` : 'Agent proposals re-enabled.');
+      setSuccess(
+        enabled
+          ? `Kill switch enabled. ${res.data.data.killed_intents || 0} pending proposals invalidated.`
+          : 'Agent proposals re-enabled.'
+      );
       setActiveIntent(null);
       await fetchData();
     } catch (err) {
@@ -167,13 +177,25 @@ export default function AgentExecution() {
   const selected = subaccounts.find((item) => String(item.id) === String(selectedSubaccount));
 
   return (
-    <Page title="AI Execution Agent" subtitle="Preview-only agent proposals with isolated limits, explicit approval and a kill switch">
+    <Page
+      title="AI Execution Agent"
+      subtitle="Preview-only agent proposals with isolated limits, explicit approval and a kill switch"
+    >
       <Container maxWidth="lg">
-        {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
-        {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
+        {error && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {error}
+          </Alert>
+        )}
+        {success && (
+          <Alert severity="success" sx={{ mb: 2 }}>
+            {success}
+          </Alert>
+        )}
 
         <Alert severity="warning" sx={{ mb: 3 }}>
-          The agent does not execute trades. Approval only records your authorization for a future adapter; no funds are moved and no exchange order is submitted.
+          The agent does not execute trades. Approval only records your authorization for a future adapter; no funds are
+          moved and no exchange order is submitted.
         </Alert>
 
         <Card sx={{ mb: 3 }}>
@@ -193,7 +215,10 @@ export default function AgentExecution() {
           />
           <CardContent>
             <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
-              <Chip label={killSwitch.enabled ? 'KILL SWITCH ON' : 'KILL SWITCH OFF'} color={killSwitch.enabled ? 'error' : 'success'} />
+              <Chip
+                label={killSwitch.enabled ? 'KILL SWITCH ON' : 'KILL SWITCH OFF'}
+                color={killSwitch.enabled ? 'error' : 'success'}
+              />
               <Chip label="Execution adapter: DISABLED" color="warning" />
               <Chip label="External AI provider: NOT CONNECTED" />
             </Box>
@@ -201,12 +226,19 @@ export default function AgentExecution() {
         </Card>
 
         <Card sx={{ mb: 3 }}>
-          <CardHeader title="Isolated Agent Subaccounts" subheader="Policy containers are separate from your main wallet; this phase does not fund them" />
+          <CardHeader
+            title="Isolated Agent Subaccounts"
+            subheader="Policy containers are separate from your main wallet; this phase does not fund them"
+          />
           <CardContent>
             {subaccounts.length === 0 ? (
               <Box>
-                <Typography color="text.secondary" sx={{ mb: 2 }}>No agent subaccount exists yet.</Typography>
-                <Button variant="contained" onClick={createDefaultSubaccount} disabled={loading}>Create default agent subaccount</Button>
+                <Typography color="text.secondary" sx={{ mb: 2 }}>
+                  No agent subaccount exists yet.
+                </Typography>
+                <Button variant="contained" onClick={createDefaultSubaccount} disabled={loading}>
+                  Create default agent subaccount
+                </Button>
               </Box>
             ) : (
               <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 2 }}>
@@ -217,7 +249,11 @@ export default function AgentExecution() {
                   onChange={(e) => setSelectedSubaccount(e.target.value)}
                   size="small"
                 >
-                  {subaccounts.map((item) => <MenuItem key={item.id} value={String(item.id)}>{item.label} · #{item.id}</MenuItem>)}
+                  {subaccounts.map((item) => (
+                    <MenuItem key={item.id} value={String(item.id)}>
+                      {item.label} · #{item.id}
+                    </MenuItem>
+                  ))}
                 </TextField>
                 {selected && (
                   <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -234,26 +270,73 @@ export default function AgentExecution() {
         </Card>
 
         <Card sx={{ mb: 3 }}>
-          <CardHeader title="Create Intent Preview" subheader="Every proposal requires a stop-loss and must pass server-side policy checks" />
+          <CardHeader
+            title="Create Intent Preview"
+            subheader="Every proposal requires a stop-loss and must pass server-side policy checks"
+          />
           <CardContent>
-            <Box component="form" onSubmit={previewIntent} sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(3, 1fr)' }, gap: 1.5 }}>
-              <TextField size="small" select label="Asset" value={form.symbol} onChange={(e) => setForm((v) => ({ ...v, symbol: e.target.value }))}>
-                {['BTC', 'ETH', 'BNB', 'SOL', 'USDT', 'USDC'].map((asset) => <MenuItem key={asset} value={asset}>{asset}</MenuItem>)}
+            <Box
+              component="form"
+              onSubmit={previewIntent}
+              sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(3, 1fr)' }, gap: 1.5 }}
+            >
+              <TextField
+                size="small"
+                select
+                label="Asset"
+                value={form.symbol}
+                onChange={(e) => setForm((v) => ({ ...v, symbol: e.target.value }))}
+              >
+                {['BTC', 'ETH', 'BNB', 'SOL', 'USDT', 'USDC'].map((asset) => (
+                  <MenuItem key={asset} value={asset}>
+                    {asset}
+                  </MenuItem>
+                ))}
               </TextField>
-              <TextField size="small" select label="Side" value={form.side} onChange={(e) => setForm((v) => ({ ...v, side: e.target.value }))}>
-                <MenuItem value="BUY">BUY</MenuItem><MenuItem value="SELL">SELL</MenuItem>
+              <TextField
+                size="small"
+                select
+                label="Side"
+                value={form.side}
+                onChange={(e) => setForm((v) => ({ ...v, side: e.target.value }))}
+              >
+                <MenuItem value="BUY">BUY</MenuItem>
+                <MenuItem value="SELL">SELL</MenuItem>
               </TextField>
-              <TextField size="small" label="Quantity" type="number" value={form.quantity} onChange={(e) => setForm((v) => ({ ...v, quantity: e.target.value }))} />
-              <TextField size="small" label="Limit Price" type="number" value={form.limitPrice} onChange={(e) => setForm((v) => ({ ...v, limitPrice: e.target.value }))} />
-              <TextField size="small" label="Stop-loss Price" type="number" value={form.stopLossPrice} onChange={(e) => setForm((v) => ({ ...v, stopLossPrice: e.target.value }))} />
-              <Button type="submit" variant="contained" disabled={loading || !selectedSubaccount || killSwitch.enabled}>Preview intent</Button>
+              <TextField
+                size="small"
+                label="Quantity"
+                type="number"
+                value={form.quantity}
+                onChange={(e) => setForm((v) => ({ ...v, quantity: e.target.value }))}
+              />
+              <TextField
+                size="small"
+                label="Limit Price"
+                type="number"
+                value={form.limitPrice}
+                onChange={(e) => setForm((v) => ({ ...v, limitPrice: e.target.value }))}
+              />
+              <TextField
+                size="small"
+                label="Stop-loss Price"
+                type="number"
+                value={form.stopLossPrice}
+                onChange={(e) => setForm((v) => ({ ...v, stopLossPrice: e.target.value }))}
+              />
+              <Button type="submit" variant="contained" disabled={loading || !selectedSubaccount || killSwitch.enabled}>
+                Preview intent
+              </Button>
             </Box>
           </CardContent>
         </Card>
 
         {activeIntent && (
           <Card sx={{ mb: 3 }}>
-            <CardHeader title={`Intent Preview #${activeIntent.id}`} action={<Chip label={activeIntent.status} color="info" />} />
+            <CardHeader
+              title={`Intent Preview #${activeIntent.id}`}
+              action={<Chip label={activeIntent.status} color="info" />}
+            />
             <CardContent>
               <Typography variant="body2" fontFamily="monospace" sx={{ whiteSpace: 'pre-wrap', mb: 2 }}>
                 {JSON.stringify(activeIntent.intent, null, 2)}
@@ -261,15 +344,27 @@ export default function AgentExecution() {
               <Typography variant="subtitle2">Risk and policy preview</Typography>
               <Typography variant="body2">Estimated notional: {activeIntent.preview?.estimatedNotional}</Typography>
               <Typography variant="body2">Estimated fee: {activeIntent.preview?.estimatedFeeAt10Bps}</Typography>
-              <Typography variant="body2">Estimated slippage: {activeIntent.preview?.estimatedSlippageAt20Bps}</Typography>
-              <Typography variant="body2">Estimated stop-loss amount: {activeIntent.preview?.estimatedStopLossAmount}</Typography>
-              <Typography variant="body2">Daily notional remaining: {activeIntent.preview?.dailyNotionalRemaining}</Typography>
+              <Typography variant="body2">
+                Estimated slippage: {activeIntent.preview?.estimatedSlippageAt20Bps}
+              </Typography>
+              <Typography variant="body2">
+                Estimated stop-loss amount: {activeIntent.preview?.estimatedStopLossAmount}
+              </Typography>
+              <Typography variant="body2">
+                Daily notional remaining: {activeIntent.preview?.dailyNotionalRemaining}
+              </Typography>
               <Typography variant="body2">Actions remaining: {activeIntent.preview?.actionsRemaining}</Typography>
-              <Typography variant="caption" color="text.secondary">{activeIntent.preview?.note}</Typography>
+              <Typography variant="caption" color="text.secondary">
+                {activeIntent.preview?.note}
+              </Typography>
               {activeIntent.status === 'PREVIEWED' && (
                 <Box sx={{ display: 'flex', gap: 1, mt: 2 }}>
-                  <Button variant="contained" onClick={approveIntent} disabled={loading || killSwitch.enabled}>Approve proposal</Button>
-                  <Button variant="outlined" color="error" onClick={rejectIntent} disabled={loading}>Reject</Button>
+                  <Button variant="contained" onClick={approveIntent} disabled={loading || killSwitch.enabled}>
+                    Approve proposal
+                  </Button>
+                  <Button variant="outlined" color="error" onClick={rejectIntent} disabled={loading}>
+                    Reject
+                  </Button>
                 </Box>
               )}
             </CardContent>
@@ -282,19 +377,33 @@ export default function AgentExecution() {
             <TableContainer>
               <Table size="small">
                 <TableHead>
-                  <TableRow><TableCell>ID</TableCell><TableCell>Intent</TableCell><TableCell>Status</TableCell><TableCell>Expires</TableCell><TableCell>Created</TableCell></TableRow>
+                  <TableRow>
+                    <TableCell>ID</TableCell>
+                    <TableCell>Intent</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell>Expires</TableCell>
+                    <TableCell>Created</TableCell>
+                  </TableRow>
                 </TableHead>
                 <TableBody>
                   {intents.map((item) => (
                     <TableRow key={item.id}>
                       <TableCell>#{item.id}</TableCell>
-                      <TableCell>{item.intent?.side} {item.intent?.quantity} {item.intent?.symbol}</TableCell>
-                      <TableCell><Chip size="small" label={item.status} color={agentIntentStatusColor(item.status)} /></TableCell>
+                      <TableCell>
+                        {item.intent?.side} {item.intent?.quantity} {item.intent?.symbol}
+                      </TableCell>
+                      <TableCell>
+                        <Chip size="small" label={item.status} color={agentIntentStatusColor(item.status)} />
+                      </TableCell>
                       <TableCell>{new Date(item.expires_at).toLocaleString()}</TableCell>
                       <TableCell>{new Date(item.created_at).toLocaleString()}</TableCell>
                     </TableRow>
                   ))}
-                  {!intents.length && <TableRow><TableCell colSpan={5}>No agent intents recorded.</TableCell></TableRow>}
+                  {!intents.length && (
+                    <TableRow>
+                      <TableCell colSpan={5}>No agent intents recorded.</TableCell>
+                    </TableRow>
+                  )}
                 </TableBody>
               </Table>
             </TableContainer>
