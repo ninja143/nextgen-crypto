@@ -255,6 +255,7 @@ export default function AgentExecution() {
               <Typography variant="subtitle2">Risk and policy preview</Typography>
               <Typography variant="body2">Estimated notional: {activeIntent.preview?.estimatedNotional}</Typography>
               <Typography variant="body2">Estimated fee: {activeIntent.preview?.estimatedFeeAt10Bps}</Typography>
+              <Typography variant="body2">Estimated slippage: {activeIntent.preview?.estimatedSlippageAt20Bps}</Typography>
               <Typography variant="body2">Estimated stop-loss amount: {activeIntent.preview?.estimatedStopLossAmount}</Typography>
               <Typography variant="body2">Daily notional remaining: {activeIntent.preview?.dailyNotionalRemaining}</Typography>
               <Typography variant="body2">Actions remaining: {activeIntent.preview?.actionsRemaining}</Typography>
