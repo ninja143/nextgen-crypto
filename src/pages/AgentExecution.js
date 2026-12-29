@@ -21,6 +21,12 @@ import {
 import axios from '../utils/axios';
 import Page from '../components/Page';
 
+const agentIntentStatusColor = (status) => {
+  if (status === 'APPROVED') return 'success';
+  if (status === 'KILLED') return 'error';
+  return 'default';
+};
+
 const initialIntent = {
   symbol: 'BTC',
   side: 'BUY',
@@ -283,7 +289,7 @@ export default function AgentExecution() {
                     <TableRow key={item.id}>
                       <TableCell>#{item.id}</TableCell>
                       <TableCell>{item.intent?.side} {item.intent?.quantity} {item.intent?.symbol}</TableCell>
-                      <TableCell><Chip size="small" label={item.status} color={item.status === 'APPROVED' ? 'success' : item.status === 'KILLED' ? 'error' : 'default'} /></TableCell>
+                      <TableCell><Chip size="small" label={item.status} color={agentIntentStatusColor(item.status)} /></TableCell>
                       <TableCell>{new Date(item.expires_at).toLocaleString()}</TableCell>
                       <TableCell>{new Date(item.created_at).toLocaleString()}</TableCell>
                     </TableRow>
