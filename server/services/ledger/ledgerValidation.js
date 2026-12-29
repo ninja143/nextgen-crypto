@@ -23,7 +23,11 @@ const toAtomicUnits = (value) => {
     throw new LedgerValidationError('Ledger amounts must be positive decimals with at most 18 decimal places');
   }
 
-  if (match[1].length > 20) {\n    throw new LedgerValidationError('Ledger amounts cannot exceed 20 whole-number digits');\n  }\n\n  const whole = BigInt(match[1]);
+  if (match[1].length > 20) {
+    throw new LedgerValidationError('Ledger amounts cannot exceed 20 whole-number digits');
+  }
+
+  const whole = BigInt(match[1]);
   const fraction = BigInt((match[2] || '').padEnd(18, '0') || '0');
   return whole * UNIT + fraction;
 };
