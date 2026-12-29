@@ -30,6 +30,7 @@ import { up as initializeInstitutional } from './database/migrations/011_institu
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
 import { up as initializeSmartOrderRouter } from './database/migrations/101_smart_order_router.js';
+import { up as initializeMultisigExecutionBoundary } from './database/migrations/102_multisig_execution_boundary.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -6197,6 +6198,7 @@ async function start() {
     await initializeAlgo();
     await initializeMobile();
     await initializeSmartOrderRouter();
+    await initializeMultisigExecutionBoundary();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
