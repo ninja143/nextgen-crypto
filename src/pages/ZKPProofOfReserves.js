@@ -40,8 +40,10 @@ export default function ZKPProofOfReserves() {
     try {
       const res = await axios.get('/api/v1/por/proof');
       setProof(res.data.data);
+      return res.data.data;
     } catch (err) {
       setError(err.message || 'Failed to load proof of reserves');
+      return null;
     } finally {
       setLoading(false);
     }
@@ -53,6 +55,7 @@ export default function ZKPProofOfReserves() {
     try {
       const res = await axios.get('/api/v1/por/my-commitment');
       setCommitment(res.data.data);
+      setVerification(null);
     } catch (err) {
       setError(err.message || 'Failed to load your commitment');
     } finally {
@@ -99,6 +102,23 @@ export default function ZKPProofOfReserves() {
     }
   }, [fetchMyCommitment, fetchHistory]);
 
+  const downloadPublicArtifact = async () => {
+    if (!proof?.snapshot_id) return;
+    try {
+      const res = await axios.get(`/api/v1/por/snapshots/${proof.snapshot_id}/artifact`, { responseType: 'blob' });
+      const url = window.URL.createObjectURL(res.data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `por-snapshot-${proof.snapshot_id}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err.message || 'Unable to download the public snapshot artifact');
+    }
+  };
+
   const downloadMyProof = () => {
     if (!commitment) return;
     const blob = new Blob([JSON.stringify(commitment, null, 2)], { type: 'application/json' });
@@ -113,15 +133,15 @@ export default function ZKPProofOfReserves() {
   };
 
   useEffect(() => {
-    fetchProof();
+    fetchProof().then((snapshot) => {
+      if (snapshot?.available) fetchMyCommitment();
+    });
     fetchHistory();
-  }, [fetchProof, fetchHistory]);
+  }, [fetchProof, fetchHistory, fetchMyCommitment]);
 
   return (
     <Page title="Proof of Reserves" subtitle="Verify liability inclusion proofs and inspect external reserve evidence">
       <Container maxWidth="lg">
-        {error && <Alert severity="error">{error}</Alert>}
-
         {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
         {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
 
@@ -209,9 +229,9 @@ export default function ZKPProofOfReserves() {
                   <Button
                     size="small"
                     variant="outlined"
-                    onClick={() => window.open(`/api/v1/por/snapshots/${proof.snapshot_id}/artifact`, '_blank', 'noopener,noreferrer')}
+                    onClick={downloadPublicArtifact}
                   >
-                    Open public JSON artifact
+                    Download public JSON artifact
                   </Button>
                 </Box>
               </>
@@ -295,7 +315,7 @@ export default function ZKPProofOfReserves() {
                 </TableHead>
                 <TableBody>
                   {(history || []).map((row) => (
-                    <TableRow key={row.id}>
+                    <TableRow key={row.snapshot_id}>
                       <TableCell>#{row.snapshot_id}</TableCell>
                       <TableCell sx={{ fontFamily: 'monospace' }}>{row.commitment}</TableCell>
                       <TableCell sx={{ fontFamily: 'monospace' }}>{row.merkle_root}</TableCell>
