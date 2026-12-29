@@ -927,7 +927,7 @@ app.get('/api/v1/wallets/getBalance', auth, async (req, res) => {
 app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
   const client = await pool.connect();
   try {
-    const senderId = req.user.id;
+    const senderId = Number(req.user.id);
     const { recipient, coin, amount } = req.body;
     const normalizedCoin = String(coin || '').trim().toUpperCase();
     const amountValue = String(amount ?? '').trim();
@@ -984,6 +984,7 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
         [`wallet-transfer:${senderId}`, idempotencyKey]
       );
 
+      if (!idempotency) throw new Error('Unable to reserve transfer idempotency key');
       if (idempotency.request_hash !== requestHash) {
         await client.query('ROLLBACK');
         return res.status(409).json({ status: 'error', message: { error: 'Idempotency-Key was already used for a different transfer' } });
