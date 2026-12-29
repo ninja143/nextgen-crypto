@@ -45,7 +45,7 @@ test('rejects invalid stop-loss direction and loss budget', () => {
     /BUY stop-loss/
   );
   assert.throws(
-    () => evaluateAgentIntent({ input: { symbol: 'BTC', side: 'BUY', quantity: 0.1, limitPrice: 1000, stopLossPrice: 800 }, policy }),
+    () => evaluateAgentIntent({ input: { symbol: 'BTC', side: 'BUY', quantity: 1, limitPrice: 1000, stopLossPrice: 800 }, policy }),
     /loss budget/
   );
 });
