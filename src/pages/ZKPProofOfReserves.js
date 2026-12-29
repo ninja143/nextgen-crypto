@@ -24,6 +24,12 @@ import axios from '../utils/axios';
 import Page from '../components/Page';
 import useAuth from '../hooks/useAuth';
 
+const solvencyStatusColor = (status) => {
+  if (status === 'SOLVENT') return 'success';
+  if (status === 'UNDERCOLLATERALIZED') return 'error';
+  return 'warning';
+};
+
 export default function ZKPProofOfReserves() {
   const { user } = useAuth();
   const [proof, setProof] = useState(null);
@@ -157,7 +163,7 @@ export default function ZKPProofOfReserves() {
               ) : (
                 <Chip
                   label={proof?.solvency_status || 'INCOMPLETE'}
-                  color={proof?.solvency_status === 'SOLVENT' ? 'success' : proof?.solvency_status === 'UNDERCOLLATERALIZED' ? 'error' : 'warning'}
+                  color={solvencyStatusColor(proof?.solvency_status)}
                   size="small"
                 />
               )
