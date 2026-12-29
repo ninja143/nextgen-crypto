@@ -4109,6 +4109,20 @@ app.post('/api/v1/derivatives/positions', auth, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const { rows: [tierPolicy] } = await client.query(
+      `SELECT u.compliance_tier, p.is_enabled, p.max_leverage, p.policy_version
+       FROM users u
+       LEFT JOIN kyc_tier_policies p ON p.tier = u.compliance_tier
+       WHERE u.id = $1 FOR UPDATE OF u`,
+      [userId]
+    );
+    if (!tierPolicy?.is_enabled || Number(tierPolicy.max_leverage) < lev) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        status: 'error',
+        message: { error: 'Your compliance tier does not permit this derivatives leverage. Contact compliance support.' }
+      });
+    }
     const { rows: [acct] } = await client.query(
       `SELECT * FROM derivatives_accounts WHERE user_id = $1 FOR UPDATE`,
       [userId]
