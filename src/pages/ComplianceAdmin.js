@@ -23,6 +23,12 @@ import Page from '../components/Page';
 
 const tiers = ['basic', 'verified', 'institutional'];
 
+const kycStatusColor = (status) => {
+  if (status === 'VERIFIED') return 'success';
+  if (status === 'REJECTED') return 'error';
+  return 'warning';
+};
+
 export default function ComplianceAdmin() {
   const [submissions, setSubmissions] = useState([]);
   const [policies, setPolicies] = useState([]);
@@ -177,7 +183,7 @@ export default function ComplianceAdmin() {
                       <TableCell>{item.user_name}<br /><Typography variant="caption" color="text.secondary">{item.user_email}</Typography></TableCell>
                       <TableCell>{item.requested_tier}</TableCell>
                       <TableCell>{(item.document_types || []).join(', ')}</TableCell>
-                      <TableCell><Chip size="small" label={item.status} color={item.status === 'VERIFIED' ? 'success' : item.status === 'REJECTED' ? 'error' : 'warning'} /></TableCell>
+                      <TableCell><Chip size="small" label={item.status} color={kycStatusColor(item.status)} /></TableCell>
                       <TableCell>{new Date(item.submitted_at).toLocaleString()}</TableCell>
                       <TableCell>
                         {['PENDING_REVIEW', 'NEEDS_REVIEW'].includes(item.status) && (
