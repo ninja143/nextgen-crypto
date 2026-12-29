@@ -22,6 +22,7 @@ import { up as initializeCopyTrading } from './database/migrations/005_copy_trad
 import { up as initializeReferralAffiliate } from './database/migrations/006_referral_affiliate.js';
 import { up as initializeOtcDesk } from './database/migrations/007_otc_desk.js';
 import { up as initializeDexAggregator } from './database/migrations/008_dex_aggregator.js';
+import { up as initializeGamification } from './database/migrations/009_gamification.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -2002,6 +2003,253 @@ app.put('/api/v1/admin/dex/pools/:id', auth, isAdmin, async (req, res) => {
   } catch (err) {
     console.error('admin dex pool toggle error:', err.message);
     res.status(500).json({ status: 'error', message: { error: 'Pool toggle failed' } });
+  }
+});
+
+// ── Gamified Trading Competitions & Badges (#21) ─────────────────────
+const BADGE_DEFS = [
+  { key: 'FIRST_TRADE', label: 'First Trade', description: 'Executed your first order', type: 'activity', test: (s) => s.orderCount >= 1 },
+  { key: 'VOLUME_1K', label: 'Kilo Trader', description: 'Reached 1,000 USDT lifetime volume', type: 'volume', test: (s) => s.volumeUsdt >= 1000 },
+  { key: 'VOLUME_10K', label: 'Volume Pro', description: 'Reached 10,000 USDT lifetime volume', type: 'volume', test: (s) => s.volumeUsdt >= 10000 },
+  { key: 'VOLUME_100K', label: 'Whale Hunter', description: 'Reached 100,000 USDT lifetime volume', type: 'volume', test: (s) => s.volumeUsdt >= 100000 },
+  { key: 'HIGH_FREQ', label: 'High Frequency', description: 'Executed 50+ orders', type: 'activity', test: (s) => s.orderCount >= 50 },
+  { key: 'COMPETITION_WINNER', label: 'Tournament Champion', description: 'Won a trading competition', type: 'achievement' }
+];
+
+async function userTradingStats(userId) {
+  const { rows } = await query(
+    `SELECT COUNT(*)::int AS order_count,
+            COALESCE(SUM(CASE WHEN status = 'FULLY_FILLED' THEN GREATEST(average_price,0) * filled_quantity ELSE 0 END), 0)::numeric(24,2) AS volume
+     FROM orders WHERE user_id = $1`,
+    [userId]
+  );
+  return { orderCount: Number(rows[0].order_count || 0), volumeUsdt: Number(rows[0].volume || 0) };
+}
+
+async function competitionVolume(userId, startAt, endAt) {
+  const { rows } = await query(
+    `SELECT COALESCE(SUM(GREATEST(average_price,0) * filled_quantity), 0)::numeric(24,2) AS volume
+     FROM orders
+     WHERE user_id = $1 AND status = 'FULLY_FILLED' AND created_at BETWEEN $2::timestamptz AND $3::timestamptz`,
+    [userId, startAt, endAt]
+  );
+  return Number(rows[0].volume || 0);
+}
+
+// GET /api/v1/gamification/competitions — list competitions + caller's live participation
+app.get('/api/v1/gamification/competitions', auth, async (req, res) => {
+  try {
+    const { rows: comps } = await query(
+      `SELECT * FROM competitions ORDER BY end_at DESC LIMIT 50`
+    );
+    const { rows: myEntries } = await query(
+      `SELECT ce.*, c.name AS competition_name FROM competition_entries ce
+       JOIN competitions c ON c.id = ce.competition_id WHERE ce.user_id = $1`,
+      [req.user.id]
+    );
+    const entryByComp = new Map(myEntries.map((e) => [e.competition_id, e]));
+    const competitions = await Promise.all(
+      comps.map(async (c) => {
+        let volume = 0;
+        if (c.status === 'OPEN') volume = await competitionVolume(req.user.id, c.start_at, c.end_at);
+        const entry = entryByComp.get(c.id);
+        return {
+          id: c.id,
+          name: c.name,
+          volumeTargetUsdt: Number(c.volume_target_usdt),
+          prizePoolUsdt: Number(c.prize_pool_usdt),
+          startAt: c.start_at,
+          endAt: c.end_at,
+          status: c.status,
+          myVolumeUsdt: entry ? Number(entry.volume_usdt) : volume,
+          joined: !!entry,
+          entryPoints: entry ? entry.points : 0
+        };
+      })
+    );
+    res.json({ status: 'success', data: { competitions } });
+  } catch (err) {
+    console.error('gamification competitions list error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to load competitions' } });
+  }
+});
+
+// POST /api/v1/gamification/competitions/:id/join — enter a competition
+app.post('/api/v1/gamification/competitions/:id/join', auth, async (req, res) => {
+  try {
+    const compId = Number(req.params.id);
+    const { rows: crows } = await query(`SELECT * FROM competitions WHERE id = $1`, [compId]);
+    const comp = crows[0];
+    if (!comp) return res.status(404).json({ status: 'error', message: { error: 'Competition not found' } });
+    if (comp.status !== 'OPEN') return res.status(400).json({ status: 'error', message: { error: 'Competition is not open' } });
+    const volume = await competitionVolume(req.user.id, comp.start_at, comp.end_at);
+    const { rows: entryRows } = await query(
+      `INSERT INTO competition_entries (competition_id, user_id, volume_usdt)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (competition_id, user_id) DO UPDATE SET volume_usdt = $3, updated_at = NOW()
+       RETURNING *`,
+      [compId, req.user.id, volume]
+    );
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'COMPETITION_JOIN', JSON.stringify({ competitionId: compId, name: comp.name, volume }), req.ip]
+    );
+    res.status(201).json({ status: 'success', data: { entry: entryRows[0] } });
+  } catch (err) {
+    console.error('competition join error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to join competition' } });
+  }
+});
+
+// GET /api/v1/gamification/competitions/:id/leaderboard — live ranking by window volume
+app.get('/api/v1/gamification/competitions/:id/leaderboard', auth, async (req, res) => {
+  try {
+    const compId = Number(req.params.id);
+    const { rows: crows } = await query(`SELECT * FROM competitions WHERE id = $1`, [compId]);
+    const comp = crows[0];
+    if (!comp) return res.status(404).json({ status: 'error', message: { error: 'Competition not found' } });
+    const { rows: board } = await query(
+      `SELECT o.user_id, u.name, u.email,
+              COALESCE(SUM(GREATEST(o.average_price,0) * o.filled_quantity),0)::numeric(24,2) AS volume,
+              COUNT(*)::int AS fills
+       FROM orders o JOIN users u ON u.id = o.user_id
+       WHERE o.status = 'FULLY_FILLED'
+         AND o.created_at BETWEEN $1::timestamptz AND $2::timestamptz
+       GROUP BY o.user_id, u.name, u.email
+       ORDER BY volume DESC
+       LIMIT 50`,
+      [comp.start_at, comp.end_at]
+    );
+    const leaderboard = board.map((r, i) => ({
+      rank: i + 1,
+      userId: r.user_id,
+      name: r.name,
+      email: r.email,
+      volumeUsdt: Number(r.volume || 0),
+      fills: Number(r.fills || 0)
+    }));
+    res.json({ status: 'success', data: { competition: { id: comp.id, name: comp.name, status: comp.status, volumeTargetUsdt: Number(comp.volume_target_usdt), prizePoolUsdt: Number(comp.prize_pool_usdt), endAt: comp.end_at }, leaderboard } });
+  } catch (err) {
+    console.error('competition leaderboard error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to load leaderboard' } });
+  }
+});
+
+// GET /api/v1/gamification/badges — user's earned badges
+app.get('/api/v1/gamification/badges', auth, async (req, res) => {
+  try {
+    const { rows } = await query(`SELECT badge_key, earned_at FROM user_badges WHERE user_id = $1 ORDER BY earned_at DESC`, [req.user.id]);
+    const badges = rows.map((r) => {
+      const def = BADGE_DEFS.find((d) => d.key === r.badge_key) || { key: r.badge_key, label: r.badge_key, description: '' };
+      return { key: def.key, label: def.label, description: def.description, earnedAt: r.earned_at };
+    });
+    res.json({ status: 'success', data: { badges } });
+  } catch (err) {
+    console.error('gamification badges error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to load badges' } });
+  }
+});
+
+// POST /api/v1/gamification/badges/evaluate — recompute auto badges & award any new ones
+app.post('/api/v1/gamification/badges/evaluate', auth, async (req, res) => {
+  try {
+    const stats = await userTradingStats(req.user.id);
+    const { rows: existing } = await query(`SELECT badge_key FROM user_badges WHERE user_id = $1`, [req.user.id]);
+    const owned = new Set(existing.map((r) => r.badge_key));
+    const newly = BADGE_DEFS.filter((d) => d.test && d.test(stats) && !owned.has(d.key)).map((d) => d.key);
+    for (const key of newly) {
+      await query(`INSERT INTO user_badges (user_id, badge_key) VALUES ($1, $2) ON CONFLICT (user_id, badge_key) DO NOTHING`, [req.user.id, key]);
+    }
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'BADGES_EVALUATE', JSON.stringify({ stats, newly }), req.ip]
+    );
+    res.json({ status: 'success', data: { stats, newlyEarned: newly } });
+  } catch (err) {
+    console.error('badge evaluate error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to evaluate badges' } });
+  }
+});
+
+// POST /api/v1/admin/gamification/competitions — admin: create a tournament
+app.post('/api/v1/admin/gamification/competitions', auth, isAdmin, async (req, res) => {
+  try {
+    const { name, volumeTargetUsdt, prizePoolUsdt, startAt, endAt } = req.body;
+    if (!name || !startAt || !endAt) return res.status(400).json({ status: 'error', message: { error: 'name, startAt and endAt are required' } });
+    const { rows } = await query(
+      `INSERT INTO competitions (name, volume_target_usdt, prize_pool_usdt, start_at, end_at, status, created_by, created_at, updated_at)
+       VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz, 'OPEN', $6, NOW(), NOW())
+       ON CONFLICT (name) DO NOTHING RETURNING *`,
+      [name, Number(volumeTargetUsdt || 0), Number(prizePoolUsdt || 0), startAt, endAt, req.user.id]
+    );
+    if (!rows[0]) return res.status(409).json({ status: 'error', message: { error: 'A competition with this name already exists' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'COMPETITION_CREATE', JSON.stringify({ id: rows[0].id, name }), req.ip]
+    );
+    res.status(201).json({ status: 'success', data: { competition: rows[0] } });
+  } catch (err) {
+    console.error('admin competition create error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to create competition' } });
+  }
+});
+
+// POST /api/v1/admin/gamification/competitions/:id/settle — admin: rank, award points/prizes, mark settled
+app.post('/api/v1/admin/gamification/competitions/:id/settle', auth, isAdmin, async (req, res) => {
+  try {
+    const compId = Number(req.params.id);
+    const { rows: crows } = await query(`SELECT * FROM competitions WHERE id = $1`, [compId]);
+    const comp = crows[0];
+    if (!comp) return res.status(404).json({ status: 'error', message: { error: 'Competition not found' } });
+    if (comp.status === 'SETTLED') return res.status(400).json({ status: 'error', message: { error: 'Competition is already settled' } });
+
+    const { rows: winners } = await query(
+      `SELECT o.user_id, COALESCE(SUM(GREATEST(o.average_price,0)*o.filled_quantity),0)::numeric(24,2) AS volume
+       FROM orders o
+       WHERE o.status = 'FULLY_FILLED'
+         AND o.created_at BETWEEN $1::timestamptz AND $2::timestamptz
+       GROUP BY o.user_id
+       ORDER BY volume DESC
+       LIMIT 3`,
+      [comp.start_at, comp.end_at]
+    );
+    const split = [0.5, 0.3, 0.2];
+    const points = [100, 60, 40];
+    const prizePool = Number(comp.prize_pool_usdt || 0);
+    const awarded = [];
+    for (let i = 0; i < winners.length; i++) {
+      const win = winners[i];
+      const prize = Number((prizePool * split[i]).toFixed(2));
+      const rank = i + 1;
+      await query(
+        `INSERT INTO competition_entries (competition_id, user_id, volume_usdt, rank, points, status)
+         VALUES ($1, $2, $3, $4, $5, 'AWARDED')
+         ON CONFLICT (competition_id, user_id) DO UPDATE SET rank = $4, points = $5, status = 'AWARDED', volume_usdt = $3, updated_at = NOW()`,
+        [compId, win.user_id, win.volume, rank, points[i]]
+      );
+      // Credit prize to USDT balance
+      const { rows: wrows } = await query(`SELECT * FROM wallets WHERE user_id = $1`, [win.user_id]);
+      if (wrows[0]) {
+        const w = wrows[0];
+        const balances = typeof w.balances === 'object' ? w.balances : JSON.parse(w.balances || '{}');
+        balances.USDT = Number((Number(balances.USDT || 0) + prize).toFixed(2));
+        await query(`UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`, [JSON.stringify(balances), win.user_id]);
+      }
+      if (rank === 1) {
+        await query(`INSERT INTO user_badges (user_id, badge_key) VALUES ($1, 'COMPETITION_WINNER') ON CONFLICT (user_id, badge_key) DO NOTHING`, [win.user_id]);
+      }
+      awarded.push({ rank, userId: win.user_id, volumeUsdt: Number(win.volume), prizeUsdt: prize, points: points[i] });
+    }
+
+    await query(`UPDATE competitions SET status = 'SETTLED', updated_at = NOW() WHERE id = $1`, [compId]);
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
+      [req.user.id, 'COMPETITION_SETTLE', JSON.stringify({ competitionId: compId, name: comp.name, awarded }), req.ip]
+    );
+    res.json({ status: 'success', data: { competition: { id: comp.id, name: comp.name, status: 'SETTLED' }, awarded } });
+  } catch (err) {
+    console.error('admin competition settle error:', err.message);
+    res.status(500).json({ status: 'error', message: { error: 'Failed to settle competition' } });
   }
 });
 
@@ -4740,6 +4988,7 @@ async function start() {
     await initializeReferralAffiliate();
     await initializeOtcDesk();
     await initializeDexAggregator();
+    await initializeGamification();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);

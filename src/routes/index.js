@@ -107,6 +107,7 @@ export default function Router() {
         { path: 'referral-affiliate', element: <ReferralAffiliate /> },
         { path: 'otc-desk', element: <OtcDesk /> },
         { path: 'dex-aggregator', element: <DexAggregator /> },
+        { path: 'gamification', element: <Gamification /> },
         { path: 'Contact-us', element: <ContactUs /> }
       ]
     },
@@ -155,6 +156,7 @@ const CopyTrading = Loadable(lazy(() => import('../pages/CopyTrading')));
 const ReferralAffiliate = Loadable(lazy(() => import('../pages/ReferralAffiliate')));
 const OtcDesk = Loadable(lazy(() => import('../pages/OtcDesk')));
 const DexAggregator = Loadable(lazy(() => import('../pages/DexAggregator')));
+const Gamification = Loadable(lazy(() => import('../pages/Gamification')));
 const ContactUs = Loadable(lazy(() => import('../pages/ContactUs')));
 const UpdatePassword = Loadable(lazy(() => import('../pages/UpdatePassword')));
 const UpdateTransactionKey = Loadable(lazy(() => import('../pages/UpdateTransactionKey')));
