@@ -4880,38 +4880,70 @@ app.get('/api/v1/withdrawals', auth, async (req, res) => {
 // POST /api/v1/withdrawals — submit a withdrawal request
 app.post('/api/v1/withdrawals', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { coin, amount, address } = req.body;
+    const userId = Number(req.user.id);
+    const coin = String(req.body?.coin || '').trim().toUpperCase();
+    const amount = String(req.body?.amount ?? '').trim();
+    const address = typeof req.body?.address === 'string' ? req.body.address.trim() : '';
 
-    if (!coin || !amount || amount <= 0) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'coin and positive amount are required' },
-      });
+    if (!/^[A-Z0-9]{2,10}$/.test(coin) || !/^(0|[1-9]\\d{0,21})(\\.\\d{1,8})?$/.test(amount) || Number(amount) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid asset and positive amount with up to 8 decimals are required' } });
+    }
+    if (!address || address.length > 255 || /\\s/.test(address)) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal address is required' } });
     }
 
-    if (!address) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'address is required' },
-      });
-    }
-
-    // Mock withdrawal: create pending record
-    const { rows } = await query(
-      `INSERT INTO transactions (user_id, coin, amount, address, status)
-       VALUES ($1,$2,$3,$4,'pending')
-       RETURNING id, user_id, coin, amount, address, status, created_at`,
-      [userId, coin, amount, address]
+    const { rows: [policy] } = await query(
+      `SELECT u.compliance_tier, p.daily_withdrawal_limits, p.is_enabled, p.policy_version
+       FROM users u
+       LEFT JOIN kyc_tier_policies p ON p.tier = u.compliance_tier
+       WHERE u.id = $1`,
+      [userId]
     );
+    if (!policy?.is_enabled) {
+      return res.status(403).json({ status: 'error', message: { error: 'Your compliance tier is not enabled for withdrawals. Complete KYC and contact support.' } });
+    }
+    const dailyLimit = Number(policy.daily_withdrawal_limits?.[coin] || 0);
+    if (!Number.isFinite(dailyLimit) || dailyLimit <= 0) {
+      return res.status(403).json({ status: 'error', message: { error: `Withdrawals are not enabled for ${coin} on your compliance tier` } });
+    }
 
-    res.status(200).json({
+    const { rows: [usage] } = await query(
+      `SELECT COALESCE(SUM(amount), 0)::numeric + $3::numeric > $4::numeric AS exceeds_limit
+       FROM transactions
+       WHERE user_id = $1 AND coin = $2 AND type = 'WITHDRAWAL'
+         AND status IN ('PENDING', 'COMPLETED')
+         AND created_at >= NOW() - INTERVAL '24 hours'`,
+      [userId, coin, amount, dailyLimit]
+    );
+    if (usage.exceeds_limit) {
+      return res.status(403).json({ status: 'error', message: { error: 'Daily withdrawal limit exceeded for this asset' } });
+    }
+
+    const { rows: [transaction] } = await query(
+      `INSERT INTO transactions
+         (user_id, type, coin, amount, address, status, metadata)
+       VALUES ($1, 'WITHDRAWAL', $2, $3, $4, 'PENDING', $5::jsonb)
+       RETURNING id, user_id, type, coin, amount, address, status, created_at`,
+      [
+        userId,
+        coin,
+        amount,
+        address,
+        JSON.stringify({ funds_reserved: false, compliance_tier: policy.compliance_tier, policy_version: policy.policy_version })
+      ]
+    );
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'WITHDRAWAL_REQUESTED', $2::json, $3)`,
+      [userId, JSON.stringify({ transaction_id: transaction.id, coin, amount, compliance_tier: policy.compliance_tier, policy_version: policy.policy_version }), req.ip]
+    );
+    return res.status(202).json({
       status: 'success',
-      data: { id: rows[0].id, coin: rows[0].coin, amount: rows[0].amount, address: rows[0].address, status: rows[0].status, created_at: rows[0].created_at },
+      data: { ...transaction, funds_reserved: false, message: 'Request recorded; settlement is disabled until the ledger reservation workflow is enabled.' }
     });
   } catch (err) {
     console.error('create withdrawal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create withdrawal record' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create withdrawal record' } });
   }
 });
 
