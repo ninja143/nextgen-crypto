@@ -4720,7 +4720,7 @@ app.post('/api/v1/deposits', auth, async (req, res) => {
 
     if (
       !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
-      || !/^(0|[1-9]\\d*)(\\.\\d{1,8})?$/.test(amountValue)
+      || !/^(0|[1-9]\d*)(\.\d{1,8})?$/.test(amountValue)
       || Number(amountValue) <= 0
     ) {
       return res.status(400).json({
@@ -4815,7 +4815,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
 
     if (
       !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
-      || !/^(0|[1-9]\\d*)(\\.\\d{1,8})?$/.test(amountValue)
+      || !/^(0|[1-9]\d*)(\.\d{1,8})?$/.test(amountValue)
       || Number(amountValue) <= 0
     ) {
       return res.status(400).json({
