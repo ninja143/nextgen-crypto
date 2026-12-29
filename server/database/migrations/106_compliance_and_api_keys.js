@@ -20,6 +20,15 @@ export const up = async (poolArg) => {
         CHECK (rate_limit_per_minute BETWEEN 1 AND 10000)
     `);
 
+    // Remove legacy plaintext secrets and disable those keys until the owner rotates them.
+    await client.query(`
+      UPDATE api_keys
+      SET secret_key = NULL,
+          is_active = CASE WHEN secret_key_hash IS NULL THEN FALSE ELSE is_active END,
+          revoked_at = CASE WHEN secret_key_hash IS NULL THEN COALESCE(revoked_at, NOW()) ELSE revoked_at END
+      WHERE secret_key IS NOT NULL
+    `);
+
     await client.query(`
       CREATE INDEX IF NOT EXISTS idx_api_keys_user_active
       ON api_keys (user_id, is_active, created_at DESC)
