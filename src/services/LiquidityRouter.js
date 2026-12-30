@@ -313,7 +313,7 @@ class LiquidityRouter {
     };
   }
 
-  getRiskRecommendation(var99, exposure) {
+  static getRiskRecommendation(var99, exposure) {
     if (var99 > exposure * 0.3) return 'RED';
     if (var99 > exposure * 0.2) return 'YELLOW';
     return 'GREEN';
@@ -349,7 +349,7 @@ class LiquidityRouter {
       var99,
       marketRisk,
       riskScore: (var99 / exposure) * 100, // percentage
-      recommendation: this.getRiskRecommendation(var99, exposure),
+      recommendation: LiquidityRouter.getRiskRecommendation(var99, exposure),
       lastUpdated: Date.now()
     };
   }
