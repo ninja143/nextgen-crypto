@@ -33,6 +33,7 @@ export const PATH_DASHBOARD = {
     faq: path(ROOTS_DASHBOARD, '/faq'),
     aiCopilot: path(ROOTS_DASHBOARD, '/ai-copilot'),
     proofOfReserves: path(ROOTS_DASHBOARD, '/proof-of-reserves'),
+    executionTransparency: path(ROOTS_DASHBOARD, '/execution-transparency'),
     portfolioMargin: path(ROOTS_DASHBOARD, '/portfolio-margin'),
     multiSigCustody: path(ROOTS_DASHBOARD, '/multi-sig-custody'),
     kycCompliance: path(ROOTS_DASHBOARD, '/kyc-compliance'),
@@ -48,6 +49,9 @@ export const PATH_DASHBOARD = {
     insuranceFund: path(ROOTS_DASHBOARD, '/insurance-fund'),
     institutional: path(ROOTS_DASHBOARD, '/institutional'),
     algoTrading: path(ROOTS_DASHBOARD, '/algo-trading'),
+    progressiveCustody: path(ROOTS_DASHBOARD, '/progressive-custody'),
+    aiExecutionAgent: path(ROOTS_DASHBOARD, '/ai-execution-agent'),
+    strategyAllocations: path(ROOTS_DASHBOARD, '/strategy-allocations'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {
