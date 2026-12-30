@@ -4,12 +4,14 @@ import crypto from 'node:crypto';
 import pool from '../../database/connections/database.js';
 import { initializeDatabase } from '../../database/migrations/001_init.js';
 import { up as initializeKycCompliance } from '../../database/migrations/003_kyc_compliance.js';
+import { up as initializeInstitutional } from '../../database/migrations/011_institutional.js';
 import { up as initializeLedger } from '../../database/migrations/014_ledger_foundation.js';
 import { up as initializeLifecycle } from '../../database/migrations/015_transaction_lifecycle_hardening.js';
 import { up as initializeCustodyGuardrails } from '../../database/migrations/105_custody_and_agent_guardrails.js';
 import { up as initializeCompliance } from '../../database/migrations/106_compliance_and_api_keys.js';
 import {
   ensureUserLedgerAccount,
+  ensureInstitutionalSubAccountLedgerAccount,
   postLedgerTransactionInTransaction,
   postWalletBalanceDeltaInTransaction
 } from './ledgerService.js';
@@ -18,6 +20,7 @@ test('PostgreSQL migrations, atomic ledger posting, idempotency and immutability
   try {
     await initializeDatabase(pool);
     await initializeKycCompliance(pool);
+    await initializeInstitutional(pool);
     await initializeCompliance(pool);
     await initializeCustodyGuardrails(pool);
     await initializeLedger(pool);
@@ -226,6 +229,55 @@ test('PostgreSQL migrations, atomic ledger posting, idempotency and immutability
     } finally {
       negativeClient.release();
     }
+
+
+    // Institutional sub-account opening balances are seeded once and subsequent
+    // transfers must keep the ledger balance aligned with the JSONB balance.
+    const institutionalOwnerId = (await pool.query(
+      `INSERT INTO users (name, email, password)
+       VALUES ('Institutional Ledger Integration', $1, 'test-password') RETURNING id`,
+      [`institutional-ledger-${crypto.randomUUID()}@example.test`]
+    )).rows[0].id;
+    const { rows: [desk] } = await pool.query(
+      `INSERT INTO institutional_desks (user_id, name) VALUES ($1, 'Ledger Test Desk') RETURNING id`,
+      [institutionalOwnerId]
+    );
+    const { rows: [sub] } = await pool.query(
+      `INSERT INTO institutional_sub_accounts (desk_id, code, balances) VALUES ($1, 'LEDGER1', '{"USDT":40}'::jsonb) RETURNING id`,
+      [desk.id]
+    );
+    const institutionalClient = await pool.connect();
+    try {
+      await institutionalClient.query('BEGIN');
+      const subLedger = await ensureInstitutionalSubAccountLedgerAccount(institutionalClient, {
+        deskId: desk.id, subAccountId: sub.id, assetCode: 'USDT', openingBalance: '40', createdBy: institutionalOwnerId
+      });
+      await postLedgerTransactionInTransaction(institutionalClient, {
+        transactionRef: `institutional-integration-transfer:${crypto.randomUUID()}`,
+        transactionType: 'INSTITUTIONAL_TRANSFER',
+        scope: `institutional-integration:${desk.id}`,
+        idempotencyKey: `institutional-integration:${crypto.randomUUID()}`,
+        createdBy: institutionalOwnerId,
+        entries: [
+          { accountId: subLedger.id, side: 'DEBIT', assetCode: 'USDT', amount: '7.5' },
+          { accountId: firstAccount.id, side: 'CREDIT', assetCode: 'USDT', amount: '7.5' }
+        ]
+      });
+      await institutionalClient.query('COMMIT');
+    } catch (err) {
+      try { await institutionalClient.query('ROLLBACK'); } catch { /* preserve original failure */ }
+      throw err;
+    } finally {
+      institutionalClient.release();
+    }
+    const { rows: [institutionalLedgerBalance] } = await pool.query(
+      `SELECT SUM(CASE WHEN e.entry_side = 'CREDIT' THEN e.amount ELSE -e.amount END)::text AS balance
+       FROM ledger_entries e WHERE e.ledger_account_id = (
+         SELECT id FROM ledger_accounts WHERE account_code = $1 AND asset_code = 'USDT'
+       )`,
+      [`institutional:desk:${desk.id}:sub:${sub.id}`]
+    );
+    assert.equal(institutionalLedgerBalance.balance, '32.500000000000000000');
 
     const triggerClient = await pool.connect();
     try {
