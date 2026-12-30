@@ -1,0 +1,30 @@
+name: Phase 6 Matching Engine Tests
+
+on:
+  pull_request:
+    branches: [release/dev]
+    paths:
+      - 'server/services/execution/matchingEngine.js'
+      - 'server/services/execution/matchingEngine.test.js'
+      - 'package.json'
+      - '.github/workflows/phase-6-matching-tests.yml'
+  push:
+    branches: [feature/phase-6-platform-completion]
+    paths:
+      - 'server/services/execution/matchingEngine.js'
+      - 'server/services/execution/matchingEngine.test.js'
+      - 'package.json'
+      - '.github/workflows/phase-6-matching-tests.yml'
+
+jobs:
+  matching-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run matching engine tests
+        run: npm run test:matching
