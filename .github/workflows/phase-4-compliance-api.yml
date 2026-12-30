@@ -67,20 +67,8 @@ jobs:
       - name: Run compliance and API security tests
         run: npm run test:compliance
 
-      - name: Format frontend files
-        run: npx eslint --fix src/pages/KycCompliance.js src/pages/InstitutionalApiKeys.js src/pages/ComplianceAdmin.js src/routes/index.js src/routes/paths.js src/layouts/dashboard/SidebarConfig.js
-
-      - name: Upload formatted frontend files
-        uses: actions/upload-artifact@v4
-        with:
-          name: formatted-ui-${{ github.run_id }}
-          path: |
-            src/pages/KycCompliance.js
-            src/pages/InstitutionalApiKeys.js
-            src/pages/ComplianceAdmin.js
-            src/routes/index.js
-            src/routes/paths.js
-            src/layouts/dashboard/SidebarConfig.js
+      - name: Lint frontend files
+        run: npx eslint src/pages/KycCompliance.js src/pages/InstitutionalApiKeys.js src/pages/ComplianceAdmin.js src/routes/index.js src/routes/paths.js src/layouts/dashboard/SidebarConfig.js
 
       - name: Build frontend
         run: npm run build
