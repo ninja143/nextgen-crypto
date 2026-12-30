@@ -48,7 +48,7 @@ class LiquidityRouter {
 
     // Score routes based on institutional criteria
     const scoredRoutes = validQuotes.map((quote) => {
-      const score = this.scoreRoute(quote, symbol, quantityUsd, useCase);
+      const score = LiquidityRouter.scoreRoute(quote, symbol, quantityUsd);
       return { ...quote, score };
     });
 
@@ -57,7 +57,7 @@ class LiquidityRouter {
     const bestRoute = scoredRoutes[0];
 
     // Calculate execution details
-    const execution = await this.calculateExecution(bestRoute, symbol, quantity);
+    const execution = LiquidityRouter.calculateExecution(bestRoute, symbol, quantity);
 
     return {
       symbol,
@@ -79,15 +79,15 @@ class LiquidityRouter {
   // Get quote from a specific provider
   async getQuote(provider, symbol, side, quantity, referencePrice) {
     // Simulate API call to exchange
-    const baseFee = this.calculateBaseFee(provider, quantity, referencePrice);
-    const impact = this.calculateMarketImpact(symbol, quantity, side);
-    const slippage = this.calculateSlippage(symbol, quantity, side, impact);
+    const baseFee = LiquidityRouter.calculateBaseFee(provider, quantity, referencePrice);
+    const impact = this.calculateMarketImpact(symbol, quantity);
+    const slippage = LiquidityRouter.calculateSlippage(impact);
 
     const effectivePrice = side === 'BUY' ? referencePrice * (1 + slippage) : referencePrice * (1 - slippage);
 
     const filledQuantity = quantity * (1 - impact);
     const feeCost =
-      baseFee + filledQuantity * effectivePrice * this.getTieredFeeRate(provider, filledQuantity * effectivePrice);
+      baseFee + filledQuantity * effectivePrice * LiquidityRouter.getTieredFeeRate(provider, filledQuantity * effectivePrice);
 
     return {
       provider: provider.name,
@@ -104,7 +104,7 @@ class LiquidityRouter {
   }
 
   // Score a route based on institutional criteria
-  scoreRoute(route, symbol, quantityUsd, useCase) {
+  static scoreRoute(route, symbol, quantityUsd) {
     let score = 0;
 
     // Fee optimization (40% weight)
@@ -127,7 +127,7 @@ class LiquidityRouter {
   }
 
   // Calculate actual execution details
-  async calculateExecution(route, symbol, originalQuantity) {
+  static calculateExecution(route, symbol, originalQuantity) {
     // Simulate execution with slippage
     const slippageMultiplier = 1 + route.slippage * 1.2; // 20% buffer for execution risk
     const executedQuantity = originalQuantity * (1 - route.impact) * slippageMultiplier;
@@ -192,7 +192,7 @@ class LiquidityRouter {
   }
 
   // Calculate market impact
-  calculateMarketImpact(symbol, quantity, side) {
+  calculateMarketImpact(symbol, quantity) {
     const priceInfo = this.priceCache.get(symbol);
     if (!priceInfo) return 0.01; // default 1% impact
 
@@ -202,21 +202,21 @@ class LiquidityRouter {
   }
 
   // Calculate slippage based on impact
-  calculateSlippage(symbol, quantity, side, impact) {
+  static calculateSlippage(impact) {
     const baseSlippage = impact * 2;
     const timeSlippage = Math.random() * 0.001; // random market movement
     return baseSlippage + timeSlippage;
   }
 
   // Calculate base fee for provider
-  calculateBaseFee(provider, quantity, price) {
+  static calculateBaseFee(provider, quantity, price) {
     const volume = quantity * price;
     const feeRate = provider.baseFeeRate || 0.001; // default 0.1%
     return volume * feeRate;
   }
 
   // Get tiered fee rate based on volume
-  getTieredFeeRate(provider, volume) {
+  static getTieredFeeRate(provider, volume) {
     const tiers = provider.feeTiers || [
       { volume: 0, rate: 0.003 }, // 0.3%
       { volume: 10000, rate: 0.002 }, // 0.2%
@@ -224,12 +224,8 @@ class LiquidityRouter {
       { volume: 100000, rate: 0.001 } // 0.1%
     ];
 
-    for (let i = tiers.length - 1; i >= 0; i--) {
-      if (volume >= tiers[i].volume) {
-        return tiers[i].rate;
-      }
-    }
-    return tiers[0].rate;
+    const matchingTier = [...tiers].reverse().find((tier) => volume >= tier.volume);
+    return (matchingTier || tiers[0]).rate;
   }
 
   // Get fee tier label
@@ -243,28 +239,29 @@ class LiquidityRouter {
 
   // Health check for all providers
   async healthCheck() {
-    const results = {};
-    for (const [name, provider] of this.providers) {
-      try {
-        const start = Date.now();
-        const quote = await this.getQuote(provider, 'BTC', 'BUY', 0.001, 50000);
-        results[name] = {
-          status: 'healthy',
-          latencyMs: Date.now() - start,
-          lastQuote: quote,
-          uptime: Date.now() - provider.lastHealthCheck
-        };
-        provider.lastHealthCheck = Date.now();
-      } catch (err) {
-        results[name] = {
-          status: 'unhealthy',
-          error: err.message,
-          lastHealthCheck: Date.now()
-        };
-        provider.isActive = false;
-      }
-    }
-    return results;
+    const healthEntries = await Promise.all(
+      Array.from(this.providers.entries()).map(async ([name, provider]) => {
+        try {
+          const start = Date.now();
+          const quote = await this.getQuote(provider, 'BTC', 'BUY', 0.001, 50000);
+          provider.lastHealthCheck = Date.now();
+          return [name, {
+            status: 'healthy',
+            latencyMs: Date.now() - start,
+            lastQuote: quote,
+            uptime: Date.now() - provider.lastHealthCheck
+          }];
+        } catch (err) {
+          provider.isActive = false;
+          return [name, {
+            status: 'unhealthy',
+            error: err.message,
+            lastHealthCheck: Date.now()
+          }];
+        }
+      })
+    );
+    return Object.fromEntries(healthEntries);
   }
 
   // Batch execute multiple orders (institutional feature)
@@ -279,31 +276,27 @@ class LiquidityRouter {
       bySymbol[order.symbol].push(order);
     });
 
-    // Execute each symbol batch
-    const results = {};
-    for (const [symbol, symbolOrders] of Object.entries(bySymbol)) {
-      // Aggregate quantities for better pricing
-      const totalQuantity = symbolOrders.reduce((sum, order) => sum + order.quantity, 0);
-      const avgSide =
-        symbolOrders.some((o) => o.side === 'BUY') && symbolOrders.some((o) => o.side === 'SELL')
-          ? 'BUY'
-          : symbolOrders[0].side;
-
-      // Find optimal route for aggregated order
-      const route = await this.findOptimalRoute(symbol, avgSide, totalQuantity, 'batch');
-
-      // Execute batch
-      results[symbol] = {
-        route,
-        individualOrders: symbolOrders.map((order) => ({
-          ...order,
-          status: 'pending',
-          executedQuantity: 0,
-          averagePrice: route.execution.averagePrice,
-          fee: order.quantity * route.execution.averagePrice * 0.0002 // simplified fee
-        }))
-      };
-    }
+    // Route symbol batches concurrently while preserving per-symbol order aggregation.
+    const resultEntries = await Promise.all(
+      Object.entries(bySymbol).map(async ([symbol, symbolOrders]) => {
+        const totalQuantity = symbolOrders.reduce((sum, order) => sum + order.quantity, 0);
+        const hasBuy = symbolOrders.some((order) => order.side === 'BUY');
+        const hasSell = symbolOrders.some((order) => order.side === 'SELL');
+        const avgSide = hasBuy && hasSell ? 'BUY' : symbolOrders[0].side;
+        const route = await this.findOptimalRoute(symbol, avgSide, totalQuantity, 'batch');
+        return [symbol, {
+          route,
+          individualOrders: symbolOrders.map((order) => ({
+            ...order,
+            status: 'pending',
+            executedQuantity: 0,
+            averagePrice: route.execution.averagePrice,
+            fee: order.quantity * route.execution.averagePrice * 0.0002
+          }))
+        }];
+      })
+    );
+    const results = Object.fromEntries(resultEntries);
 
     return {
       batchId,
