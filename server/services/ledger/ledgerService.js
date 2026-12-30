@@ -268,6 +268,16 @@ export const postWalletBalanceDeltaInTransaction = async (client, {
     openingBalance: currentText,
     createdBy
   });
+  const { rows: [ledgerBalance] } = await client.query(
+    `SELECT COALESCE(SUM(CASE WHEN e.entry_side = 'CREDIT' THEN e.amount ELSE -e.amount END), 0)::text AS balance
+     FROM ledger_entries e
+     WHERE e.ledger_account_id = $1 AND e.asset_code = $2`,
+    [userAccount.id, asset]
+  );
+  if (ledgerInternals.toAtomicUnits(String(ledgerBalance.balance)) !== currentUnits) {
+    throw new Error(`Wallet/ledger mismatch for user ${userId} and ${asset}; reconcile before posting another balance change`);
+  }
+
   const clearingAccount = await ensureLedgerAccount(client, {
     accountCode: 'platform:wallet-clearing',
     assetCode: asset,
