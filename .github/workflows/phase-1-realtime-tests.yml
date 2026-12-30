@@ -58,16 +58,8 @@ jobs:
       - name: Run multisig policy tests
         run: npm run test:multisig
 
-      - name: Format frontend files
-        run: npx eslint --fix src/pages/LiquidityRouter.js src/pages/MultiSigCustody.js
-
-      - name: Upload formatted frontend files
-        uses: actions/upload-artifact@v4
-        with:
-          name: formatted-ui-${{ github.run_id }}
-          path: |
-            src/pages/LiquidityRouter.js
-            src/pages/MultiSigCustody.js
+      - name: Lint frontend files
+        run: npx eslint src/pages/LiquidityRouter.js src/pages/MultiSigCustody.js
 
       - name: Build frontend
         run: npm run build
