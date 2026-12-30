@@ -26,7 +26,8 @@
     "test:por": "node --test server/services/proofOfReserves/merkle.test.js",
     "verify:por": "node scripts/verify-por-proof.js",
     "test:transparency": "node --test server/services/transparency/liquidationSimulator.test.js",
-    "test:agent": "node --test server/services/agents/intentPolicy.test.js"
+    "test:agent": "node --test server/services/agents/intentPolicy.test.js",
+    "test:compliance": "node --test server/middleware/apiKeyAuth.test.js server/services/compliance/transactionMonitoring.test.js server/services/compliance/kycProvider.test.js"
   },
   "config-overrides-path": "./config-overrides.cjs",
   "dependencies": {

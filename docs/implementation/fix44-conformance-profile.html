@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FIX 4.4 Conformance Profile</title>
+<style>
+:root{--ink:#172033;--muted:#64748b;--line:#e2e8f0;--surface:#f8fafc;--blue:#2855c7;--amber:#9b5a12}
+*{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:var(--ink);font:15px/1.65 Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1050px;margin:38px auto;padding:0 22px}.hero{padding:34px;border-radius:18px;color:#fff;background:linear-gradient(135deg,#101b35,#294c80)}
+.eyebrow{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:#c9d8ff;font-weight:700}.hero h1{font-size:30px;line-height:1.2;margin:10px 0}.hero p{max-width:780px;color:#e2eaff;margin:0}
+section,aside{background:#fff;border:1px solid var(--line);border-radius:14px;padding:24px;margin-top:18px}h2{font-size:20px;margin:0 0 12px}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;vertical-align:top;padding:10px;border-bottom:1px solid var(--line)}th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+code{font-family:ui-monospace,monospace;background:#eef2f7;padding:2px 5px;border-radius:4px}.pill{display:inline-block;padding:3px 9px;border-radius:99px;background:#eaf0ff;color:#214db5;font-size:12px;font-weight:700}.warning{border-left:4px solid var(--amber);background:#fffaf2}
+ul{padding-left:21px;margin-bottom:0}.muted{color:var(--muted)}.footer{font-size:12px;color:var(--muted);margin:22px 4px}
+</style>
+</head>
+<body><main>
+<header class="hero">
+<div class="eyebrow">Institutional connectivity · FIX 4.4</div>
+<h1>Session and message conformance profile</h1>
+<p>A bounded interoperability profile for future institutional connectivity. It documents the message subset and acceptance tests without claiming that a production FIX engine is enabled.</p>
+</header>
+<section>
+<span class="pill">Profile version 1.0</span>
+<h2>Session behaviour</h2>
+<table><thead><tr><th>Area</th><th>Expected behaviour</th></tr></thead><tbody>
+<tr><td>Transport</td><td>Authenticated TLS TCP session; client certificate or approved network control is required for production.</td></tr>
+<tr><td>Session identity</td><td>Configured SenderCompID / TargetCompID pair; unknown identifiers are rejected.</td></tr>
+<tr><td>Sequence numbers</td><td>Monotonic inbound/outbound sequence numbers persisted per session; gap detection and resend policy required.</td></tr>
+<tr><td>Heartbeat</td><td>Heartbeat interval is configured per counterparty; TestRequest receives a matching Heartbeat.</td></tr>
+<tr><td>Logon / Logout</td><td>Logon validates FIX version and session credentials; Logout closes the session cleanly.</td></tr>
+<tr><td>Recovery</td><td>ResendRequest / SequenceReset handling must be tested before production certification.</td></tr>
+</tbody></table>
+</section>
+<section>
+<h2>Supported message subset</h2>
+<table><thead><tr><th>MsgType</th><th>Message</th><th>Profile expectation</th></tr></thead><tbody>
+<tr><td><code>A</code></td><td>Logon</td><td>BeginString FIX.4.4, sender/target IDs, sequence number, EncryptMethod and HeartBtInt.</td></tr>
+<tr><td><code>0</code></td><td>Heartbeat</td><td>Session liveness; TestReqID echoed when responding to TestRequest.</td></tr>
+<tr><td><code>1</code></td><td>TestRequest</td><td>Requires TestReqID and a timely Heartbeat response.</td></tr>
+<tr><td><code>D</code></td><td>NewOrderSingle</td><td>Requires ClOrdID, Symbol, Side, TransactTime, OrderQty and OrdType; Price required for limit orders.</td></tr>
+<tr><td><code>F</code></td><td>OrderCancelRequest</td><td>Requires OrigClOrdID, ClOrdID, Symbol, Side and TransactTime.</td></tr>
+<tr><td><code>8</code></td><td>ExecutionReport</td><td>Requires OrderID, ExecID, ExecType, OrdStatus, Symbol, Side, CumQty, LeavesQty and AvgPx as applicable.</td></tr>
+</tbody></table>
+</section>
+<section>
+<h2>Validation and rejection rules</h2>
+<ul>
+<li>Reject unsupported BeginString, MsgType, SenderCompID or TargetCompID.</li>
+<li>Reject duplicate or out-of-sequence messages unless a documented recovery flow applies.</li>
+<li>Reject missing required tags and invalid enumerated values with a session/application reject.</li>
+<li>ClOrdID is unique within the session and must be idempotent for order submission retries.</li>
+<li>Order preview and order execution are separate permissions; FIX credentials cannot bypass compliance or risk controls.</li>
+<li>Every accepted/rejected message and execution report must be traceable to the session and client order ID.</li>
+</ul>
+</section>
+<aside class="warning">
+<h2>Implementation status</h2>
+<p>This repository currently publishes the profile only. There is no production FIX acceptor, session store, sequence persistence, resend engine, order routing or execution-report publisher enabled by this document. A production implementation requires counterparty certification, session security review, conformance tests and explicit approval.</p>
+</aside>
+<div class="footer">Engineering conformance note · NextGen Crypto · FIX 4.4</div>
+</main></body></html>

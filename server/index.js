@@ -12,6 +12,10 @@ import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const LiquidityRouter = require('../src/services/LiquidityRouter.js');
 import jwt from 'jsonwebtoken';
+import net from 'node:net';
+import { authenticateApiKeyCredentials, createApiKeyAuth, hasApiPermission, requireApiKeyPermission } from './middleware/apiKeyAuth.js';
+import { createKycProvider } from './services/compliance/kycProvider.js';
+import { runInternalTransactionMonitoring } from './services/compliance/transactionMonitoring.js';
 import bcrypt from 'bcryptjs';
 import { evaluateAgentIntent } from './services/agents/intentPolicy.js';
 import { buildAndPersistPorSnapshot, getLatestPorSnapshot, getUserPorProof, getPorHistoryForUser, getPorPublicArtifact } from './services/proofOfReserves/proofOfReservesService.js';
@@ -31,6 +35,7 @@ import { up as initializeDexAggregator } from './database/migrations/008_dex_agg
 import { up as initializeGamification } from './database/migrations/009_gamification.js';
 import { up as initializeInsuranceFund } from './database/migrations/010_insurance_fund.js';
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
+import { up as initializePhase4Compliance } from './database/migrations/106_compliance_and_api_keys.js';
 import { up as initializeCustodyAgentGuardrails } from './database/migrations/105_custody_and_agent_guardrails.js';
 import { up as initializeProofOfReserves } from './database/migrations/103_proof_of_reserves_snapshots.js';
 import { up as initializeMarginHealthSnapshots } from './database/migrations/104_margin_health_snapshots.js';
@@ -78,6 +83,8 @@ redis.on('error', (err) => {
 });
 
 // ── PostgreSQL init ────────────────────────────────────────────────
+const apiKeyAuth = createApiKeyAuth(pool);
+const kycProvider = createKycProvider();
 let executionNamespace = null;
 const app = express();
 
@@ -4054,6 +4061,22 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
       return res.status(400).json({ status: 'error', message: { error: 'Deposit already processed' } });
     }
 
+    let depositAssetLimit = 0;
+    if (newStatus === 'COMPLETED') {
+      const { rows: [tierPolicy] } = await client.query(
+        `SELECT u.compliance_tier, p.max_asset_values, p.is_enabled, p.policy_version
+         FROM users u
+         LEFT JOIN kyc_tier_policies p ON p.tier = u.compliance_tier
+         WHERE u.id = $1 FOR UPDATE OF u`,
+        [deposit.user_id]
+      );
+      depositAssetLimit = Number(tierPolicy?.max_asset_values?.[deposit.coin] || 0);
+      if (!tierPolicy?.is_enabled || !Number.isFinite(depositAssetLimit) || depositAssetLimit <= 0) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ status: 'error', message: { error: `Deposits for ${deposit.coin} are not enabled by the user's compliance tier policy` } });
+      }
+    }
+
     await client.query(
       `UPDATE transactions SET status = $1, updated_at = NOW() WHERE id = $2`,
       [newStatus, depositId]
@@ -4061,12 +4084,19 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
 
     if (newStatus === 'COMPLETED') {
       const { rows: [wallet] } = await client.query(
-        `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
-        [deposit.user_id, deposit.coin]
+        `SELECT *,
+                COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance,
+                COALESCE((balances->>$2)::numeric, 0) + $3::numeric > $4::numeric AS exceeds_asset_limit
+         FROM wallets WHERE user_id = $1 FOR UPDATE`,
+        [deposit.user_id, deposit.coin, String(deposit.amount), depositAssetLimit]
       );
       if (!wallet) {
         await client.query('ROLLBACK');
         return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+      }
+      if (wallet.exceeds_asset_limit) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ status: 'error', message: { error: `Deposit would exceed the configured ${deposit.coin} asset limit` } });
       }
       const userLedgerAccount = await ensureUserLedgerAccount(client, {
         userId: deposit.user_id,
@@ -4548,316 +4578,469 @@ app.delete('/api/v1/orders/:id', auth, async (req, res) => {
 
 // ── KYC/AML endpoints ─────────────────────────────────────────────
 // GET /api/v1/kyc — current user's KYC status
+// ── Vendor-neutral KYC, internal AML monitoring and Travel Rule ─────
+const KYC_DOC_TYPES = ['id_document', 'selfie', 'proof_of_address'];
+const KYC_TIERS = ['basic', 'verified', 'institutional'];
+
+const submitKycApplication = async ({ userId, requestedTier = 'basic', documentTypes, filePath = null, metadata = {} }) => {
+  if (!KYC_TIERS.includes(requestedTier)) throw new Error('Requested KYC tier is invalid');
+  const docs = [...new Set(documentTypes || [])];
+  if (!docs.length || docs.some((docType) => !KYC_DOC_TYPES.includes(docType))) {
+    throw new Error(`Document types must be selected from: ${KYC_DOC_TYPES.join(', ')}`);
+  }
+
+  const providerResult = await kycProvider.submitApplication({ userId, requestedTier, documentTypes: docs });
+  const { rows: [submission] } = await query(
+    `INSERT INTO kyc_submissions
+       (user_id, provider, external_reference, requested_tier, status, document_types, provider_payload)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+     RETURNING id, user_id, provider, external_reference, requested_tier, status, document_types, submitted_at`,
+    [
+      userId,
+      providerResult.provider,
+      providerResult.externalReference,
+      requestedTier,
+      providerResult.status,
+      docs,
+      JSON.stringify({ result: providerResult.result, metadata: { ...providerResult.metadata, ...metadata } })
+    ]
+  );
+
+  const documents = [];
+  for (const docType of docs) {
+    const { rows: [document] } = await query(
+      `INSERT INTO kyc_documents (user_id, submission_id, doc_type, status, file_path, metadata)
+       VALUES ($1, $2, $3, 'pending', $4, $5::jsonb)
+       RETURNING id, submission_id, doc_type, status, file_path, created_at`,
+      [userId, submission.id, docType, filePath, JSON.stringify({ provider: providerResult.provider })]
+    );
+    documents.push(document);
+  }
+
+  await query(
+    `UPDATE users
+     SET kyc_status = jsonb_build_object(
+       'submission_id', $1,
+       'provider', $2,
+       'status', 'pending_review',
+       'requested_tier', $3,
+       'submitted_at', NOW()
+     )
+     WHERE id = $4`,
+    [submission.id, providerResult.provider, requestedTier, userId]
+  );
+  await query(
+    `INSERT INTO kyc_verification_logs (user_id, action, result, details)
+     VALUES ($1, 'provider_submission', 'pending_review', $2::jsonb)`,
+    [userId, JSON.stringify({ submission_id: submission.id, provider: providerResult.provider, automated_decision: false })]
+  );
+  await query(
+    `INSERT INTO audit_logs (user_id, action, details, ip_address)
+     VALUES ($1, 'kyc_application_submitted', $2::json, $3)`,
+    [userId, JSON.stringify({ submission_id: submission.id, requested_tier: requestedTier, provider: providerResult.provider }), metadata.ip || null]
+  );
+
+  return { submission, documents, providerResult };
+};
+
+// GET /api/v1/kyc — current KYC and compliance tier status
 app.get('/api/v1/kyc', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
     const { rows: [user] } = await query(
-      `SELECT kyc_level, kyc_status FROM users WHERE id = $1`,
-      [userId]
+      `SELECT kyc_level, compliance_tier, kyc_status FROM users WHERE id = $1`,
+      [req.user.id]
     );
-    if (!user) {
-      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
-    }
-    res.status(200).json({
+    if (!user) return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    const { rows: [submission] } = await query(
+      `SELECT id, provider, requested_tier, status, submitted_at, reviewed_at
+       FROM kyc_submissions WHERE user_id = $1 ORDER BY submitted_at DESC LIMIT 1`,
+      [req.user.id]
+    );
+    const { rows: [policy] } = await query(
+      'SELECT tier, daily_withdrawal_limits, max_asset_values, max_leverage, is_enabled, policy_version FROM kyc_tier_policies WHERE tier = $1',
+      [user.compliance_tier]
+    );
+    return res.status(200).json({
       status: 'success',
       data: {
         kyc_level: user.kyc_level,
+        compliance_tier: user.compliance_tier,
         kyc_status: user.kyc_status || {},
-      },
+        latest_submission: submission || null,
+        tier_policy: policy || null,
+        provider_mode: 'MOCK_MANUAL_REVIEW'
+      }
     });
   } catch (err) {
     console.error('kyc status error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC status' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC status' } });
   }
 });
 
-// POST /api/v1/kyc — submit KYC documents
+// POST /api/v1/kyc — submit an application; no client-side or automatic verification
 app.post('/api/v1/kyc', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { documentType, documentData, countryCode, dateOfBirth } = req.body;
-
+    const { documentType, documentData, countryCode, requestedTier = 'basic' } = req.body || {};
     if (!documentType || !documentData) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'documentType and documentData are required' },
-      });
+      return res.status(400).json({ status: 'error', message: { error: 'documentType and a secure document reference are required' } });
     }
-
-    // Persist KYC submission and update kyc_level to 'verified' (mock flow)
-    await query(
-      `UPDATE users SET kyc_level = 'verified',
-       kyc_status = jsonb_build_object(
-         'documentType', $1,
-         'countryCode', $2,
-         'dateOfBirth', $3,
-         'verifiedAt', NOW()
-       )
-       WHERE id = $4`,
-      [documentType, countryCode || null, dateOfBirth || null, userId]
-    );
-
-    const { rows: [updated] } = await query(
-      `SELECT kyc_level, kyc_status FROM users WHERE id = $1`,
-      [userId]
-    );
-
-    res.status(200).json({
-      status: 'success',
-      data: updated,
+    const result = await submitKycApplication({
+      userId: req.user.id,
+      requestedTier,
+      documentTypes: [documentType],
+      filePath: typeof documentData === 'string' && documentData.length <= 255 ? documentData : null,
+      metadata: { countryCode: String(countryCode || '').slice(0, 2).toUpperCase(), ip: req.ip }
     });
-  } catch (err) {
-    console.error('kyc submit error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to submit KYC' } });
-  }
-});
-
-// ── Automated KYC/AML pipeline (Roadmap #4) ─────────────────────────
-const KYC_DOC_TYPES = ['id_document', 'selfie', 'proof_of_address'];
-const KYC_PIPELINE_THRESHOLD = 80;
-
-const documentVerificationScore = (userId, docType) => {
-  const seed = `${userId}:${docType}`;
-  let hash = 0;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
-  }
-  return 60 + (hash % 40);
-};
-
-const AML_WATCHLIST = ['acme shell corp', 'test sanctioned entity', 'dark pool holdings'];
-
-const amlScreening = (name, email) => {
-  const haystack = `${name || ''} ${email || ''}`.toLowerCase();
-  const match = AML_WATCHLIST.find((entry) => haystack.includes(entry)) || null;
-  const riskScore = 5 + (documentVerificationScore(email || 'user', 'aml') % 25);
-  return { passed: !match && riskScore < 30, match, riskScore };
-};
-
-const resyncKycLevel = async (userId) => {
-  const { rows: [counts] } = await query(
-    `SELECT COUNT(*) FILTER (WHERE status = 'approved')::int AS approved,
-            COUNT(*) FILTER (WHERE status = 'rejected')::int AS rejected
-     FROM kyc_documents WHERE user_id = $1`,
-    [userId]
-  );
-  const { rows: [user] } = await query(`SELECT kyc_level FROM users WHERE id = $1`, [userId]);
-  if (!user) return;
-  if (counts.rejected > 0 && user.kyc_level !== 'verified') {
-    await query(
-      `UPDATE users SET kyc_level = 'rejected',
-       kyc_status = jsonb_build_object('decision', 'rejected', 'reason', 'document_rejected', 'at', NOW())
-       WHERE id = $1`,
-      [userId]
-    );
-  } else if (counts.approved >= KYC_DOC_TYPES.length) {
-    await query(
-      `UPDATE users SET kyc_level = 'verified',
-       kyc_status = jsonb_build_object('decision', 'approved', 'documents', $2, 'at', NOW())
-       WHERE id = $1`,
-      [userId, KYC_DOC_TYPES.length]
-    );
-  } else if (user.kyc_level !== 'verified') {
-    await query(`UPDATE users SET kyc_level = 'pending' WHERE id = $1`, [userId]);
-  }
-};
-
-// POST /api/v1/kyc/documents — submit a document through the automated verification pipeline
-app.post('/api/v1/kyc/documents', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { docType, filePath, metadata } = req.body;
-
-    if (!KYC_DOC_TYPES.includes(docType)) {
-      return res
-        .status(400)
-        .json({ status: 'error', message: { error: `docType must be one of: ${KYC_DOC_TYPES.join(', ')}` } });
-    }
-
-    const { rows: [user] } = await query(`SELECT name, email FROM users WHERE id = $1`, [userId]);
-    if (!user) {
-      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
-    }
-
-    const { rows: [doc] } = await query(
-      `INSERT INTO kyc_documents (user_id, doc_type, file_path, metadata)
-       VALUES ($1, $2, $3, $4) RETURNING *`,
-      [userId, docType, filePath || null, JSON.stringify(metadata || {})]
-    );
-
-    const score = documentVerificationScore(userId, docType);
-    const aml = amlScreening(user.name, user.email);
-    const autoApproved = aml.passed && score >= KYC_PIPELINE_THRESHOLD;
-
-    await query(
-      `INSERT INTO kyc_verification_logs (user_id, action, result, score, details)
-       VALUES ($1, 'document_verification', $2, $3, $4),
-              ($1, 'aml_screening', $5, $6, $7)`,
-      [
-        userId,
-        autoApproved ? 'approved' : 'pending_review',
-        score,
-        JSON.stringify({ docType, provider: 'simulated-sumsub' }),
-        aml.passed ? 'cleared' : 'flagged',
-        aml.riskScore,
-        JSON.stringify({ match: aml.match, watchlist: 'simulated-ofac' }),
-      ]
-    );
-
-    if (autoApproved) {
-      await query(`UPDATE kyc_documents SET status = 'approved', verified_at = NOW() WHERE id = $1`, [doc.id]);
-      await resyncKycLevel(userId);
-    }
-
-    await query(`INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`, [
-      userId,
-      'kyc_document_submitted',
-      JSON.stringify({ docId: doc.id, docType, autoApproved }),
-      req.ip,
-    ]);
-
-    res.status(201).json({
+    return res.status(202).json({
       status: 'success',
       data: {
-        document: autoApproved ? { ...doc, status: 'approved', verified_at: new Date().toISOString() } : doc,
-        pipeline: { verificationScore: score, aml, autoApproved },
-      },
+        submission: result.submission,
+        documents: result.documents,
+        provider: result.providerResult.provider,
+        automated_verification: false,
+        message: 'Application received for manual review. Identity and sanctions checks have not been completed.'
+      }
     });
   } catch (err) {
-    console.error('kyc document submit error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to submit KYC document' } });
+    const status = /must be selected|tier is invalid/.test(err.message) ? 400 : 500;
+    console.error('kyc submit error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 400 ? err.message : 'Failed to submit KYC application' } });
   }
 });
 
-// GET /api/v1/kyc/documents — current user's submitted documents
+// POST /api/v1/kyc/documents — add a document to a mock-provider application
+app.post('/api/v1/kyc/documents', auth, async (req, res) => {
+  try {
+    const { docType, filePath, requestedTier = 'basic' } = req.body || {};
+    const result = await submitKycApplication({
+      userId: req.user.id,
+      requestedTier,
+      documentTypes: [docType],
+      filePath: typeof filePath === 'string' && filePath.length <= 255 ? filePath : null,
+      metadata: { ip: req.ip }
+    });
+    return res.status(202).json({
+      status: 'success',
+      data: {
+        submission: result.submission,
+        document: result.documents[0],
+        provider: result.providerResult.provider,
+        autoApproved: false,
+        message: 'Document recorded for manual review; no automatic identity verification was performed.'
+      }
+    });
+  } catch (err) {
+    const status = /must be selected|tier is invalid/.test(err.message) ? 400 : 500;
+    console.error('kyc document submit error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 400 ? err.message : 'Failed to submit KYC document' } });
+  }
+});
+
 app.get('/api/v1/kyc/documents', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
     const { rows: documents } = await query(
-      `SELECT * FROM kyc_documents WHERE user_id = $1 ORDER BY created_at DESC`,
-      [userId]
+      `SELECT id, submission_id, doc_type, status, file_path, verified_at, created_at
+       FROM kyc_documents WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
     );
-    res.status(200).json({ status: 'success', data: { documents } });
+    return res.status(200).json({ status: 'success', data: { documents } });
   } catch (err) {
     console.error('kyc documents error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC documents' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC documents' } });
   }
 });
 
-// GET /api/v1/kyc/verification-logs — current user's verification/AML history
 app.get('/api/v1/kyc/verification-logs', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
     const { rows: logs } = await query(
-      `SELECT * FROM kyc_verification_logs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
-      [userId]
+      `SELECT id, action, result, score, details, created_at
+       FROM kyc_verification_logs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
     );
-    res.status(200).json({ status: 'success', data: { logs } });
+    return res.status(200).json({ status: 'success', data: { logs } });
   } catch (err) {
     console.error('kyc verification logs error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch verification logs' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch verification logs' } });
   }
 });
 
-// POST /api/v1/kyc/aml-check — run a fresh automated AML screening pass
+// POST /api/v1/kyc/aml-check — internal transaction rules only; no sanctions screening
 app.post('/api/v1/kyc/aml-check', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { rows: [user] } = await query(`SELECT name, email, kyc_level FROM users WHERE id = $1`, [userId]);
-    if (!user) {
-      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
-    }
-
-    const aml = amlScreening(user.name, user.email);
-    await query(`INSERT INTO kyc_verification_logs (user_id, action, result, score, details) VALUES ($1, $2, $3, $4, $5)`, [
-      userId,
-      'aml_screening',
-      aml.passed ? 'cleared' : 'flagged',
-      aml.riskScore,
-      JSON.stringify({ match: aml.match, watchlist: 'simulated-ofac', manual: true }),
-    ]);
-    await query(`INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`, [
-      userId,
-      'kyc_aml_check',
-      JSON.stringify({ passed: aml.passed, riskScore: aml.riskScore }),
-      req.ip,
-    ]);
-
-    res.status(200).json({ status: 'success', data: { aml, kyc_level: user.kyc_level } });
+    const aml = await runInternalTransactionMonitoring(pool, Number(req.user.id));
+    return res.status(200).json({ status: 'success', data: { aml } });
   } catch (err) {
-    console.error('kyc aml check error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to run AML check' } });
+    console.error('internal AML monitoring error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to run internal transaction monitoring' } });
   }
 });
 
-// GET /api/v1/admin/kyc/documents — review queue for admins
-app.get('/api/v1/admin/kyc/documents', auth, isAdmin, async (req, res) => {
+app.get('/api/v1/kyc/aml-cases', auth, async (req, res) => {
   try {
-    const { user_id: userIdFilter, status: statusFilter } = req.query;
-    const params = [];
-    let q = `SELECT d.*, u.name AS user_name, u.email AS user_email
-             FROM kyc_documents d JOIN users u ON u.id = d.user_id WHERE 1=1`;
-    if (userIdFilter) {
-      params.push(userIdFilter);
-      q += ` AND d.user_id = $${params.length}`;
-    }
-    if (statusFilter) {
-      params.push(statusFilter);
-      q += ` AND d.status = $${params.length}`;
-    }
-    q += ` ORDER BY d.created_at DESC LIMIT 100`;
-    const { rows: documents } = await query(q, params);
-    res.status(200).json({ status: 'success', data: { documents } });
+    const { rows: cases } = await query(
+      `SELECT id, risk_level, reason_codes, status, details, created_at, updated_at
+       FROM aml_cases WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { cases } });
   } catch (err) {
-    console.error('admin kyc documents error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC documents' } });
+    console.error('user AML cases error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch AML cases' } });
   }
 });
 
-// PUT /api/v1/admin/kyc/documents/:id/decision — manually approve/reject a document
-app.put('/api/v1/admin/kyc/documents/:id/decision', auth, isAdmin, async (req, res) => {
+// Admin: KYC review queue and decisions
+app.get('/api/v1/admin/compliance/kyc-submissions', auth, isAdmin, async (req, res) => {
   try {
-    const docId = Number(req.params.id);
-    const { decision, reason } = req.body;
-    if (decision !== 'approved' && decision !== 'rejected') {
-      return res
-        .status(400)
-        .json({ status: 'error', message: { error: "decision must be 'approved' or 'rejected'" } });
-    }
-
-    const { rows: [doc] } = await query(`SELECT * FROM kyc_documents WHERE id = $1`, [docId]);
-    if (!doc) {
-      return res.status(404).json({ status: 'error', message: { error: 'Document not found' } });
-    }
-    if (doc.status !== 'pending') {
-      return res.status(400).json({ status: 'error', message: { error: 'Document has already been decided' } });
-    }
-
-    await query(
-      `UPDATE kyc_documents SET status = $1, verified_at = NOW(), metadata = jsonb_set(metadata, '{review}', jsonb_build_object('reviewer', $2, 'reason', $3, 'at', NOW())) WHERE id = $4`,
-      [decision, req.user.id, reason || null, docId]
+    const status = req.query.status ? String(req.query.status).toUpperCase() : null;
+    const params = status ? [status] : [];
+    const where = status ? 'WHERE s.status = $1' : '';
+    const { rows } = await query(
+      `SELECT s.*, u.name AS user_name, u.email AS user_email, u.kyc_level, u.compliance_tier
+       FROM kyc_submissions s JOIN users u ON u.id = s.user_id
+       ${where}
+       ORDER BY s.submitted_at DESC LIMIT 100`,
+      params
     );
-    await query(
-      `INSERT INTO kyc_verification_logs (user_id, action, result, details) VALUES ($1, $2, $3, $4)`,
-      [
-        doc.user_id,
-        'manual_review',
-        decision,
-        JSON.stringify({ reviewer: req.user.id, reason: reason || null, docId }),
-      ]
-    );
-    await resyncKycLevel(doc.user_id);
-    await query(`INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`, [
-      req.user.id,
-      `kyc_document_${decision}`,
-      JSON.stringify({ docId, userId: doc.user_id, reason: reason || null }),
-      req.ip,
-    ]);
-
-    res.status(200).json({ status: 'success', data: { docId, decision } });
+    return res.status(200).json({ status: 'success', data: { submissions: rows } });
   } catch (err) {
-    console.error('admin kyc decision error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to decide KYC document' } });
+    console.error('admin KYC queue error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC review queue' } });
+  }
+});
+
+app.post('/api/v1/admin/compliance/kyc-submissions/:id/review', auth, isAdmin, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const submissionId = Number(req.params.id);
+    const decision = String(req.body?.decision || '').toUpperCase();
+    const tier = String(req.body?.tier || 'basic').toLowerCase();
+    const note = String(req.body?.note || '').slice(0, 1000);
+    if (!Number.isSafeInteger(submissionId) || submissionId <= 0
+      || !['VERIFIED', 'REJECTED', 'NEEDS_REVIEW'].includes(decision)
+      || (decision === 'VERIFIED' && !KYC_TIERS.includes(tier))) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid submission id, decision and tier are required' } });
+    }
+
+    await client.query('BEGIN');
+    const { rows: [submission] } = await client.query(
+      'SELECT * FROM kyc_submissions WHERE id = $1 FOR UPDATE',
+      [submissionId]
+    );
+    if (!submission || !['PENDING_REVIEW', 'NEEDS_REVIEW'].includes(submission.status)) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Reviewable KYC submission not found' } });
+    }
+    if (decision === 'VERIFIED') {
+      const { rows: [policy] } = await client.query(
+        'SELECT is_enabled FROM kyc_tier_policies WHERE tier = $1',
+        [tier]
+      );
+      if (!policy?.is_enabled) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Enable and configure this compliance tier policy before approving users' } });
+      }
+    }
+
+    const newStatus = decision;
+    await client.query(
+      `UPDATE kyc_submissions
+       SET status = $1, requested_tier = $2, reviewer_user_id = $3,
+           review_note = $4, reviewed_at = NOW(), updated_at = NOW()
+       WHERE id = $5`,
+      [newStatus, tier, req.user.id, note || null, submissionId]
+    );
+
+    if (decision === 'VERIFIED') {
+      await client.query(
+        `UPDATE users
+         SET kyc_level = 'verified', compliance_tier = $1,
+             kyc_status = jsonb_build_object('submission_id', $2, 'status', 'verified', 'tier', $1, 'reviewed_at', NOW())
+         WHERE id = $3`,
+        [tier, submissionId, submission.user_id]
+      );
+      await client.query(
+        `UPDATE kyc_documents SET status = 'approved', verified_at = NOW() WHERE submission_id = $1`,
+        [submissionId]
+      );
+    } else if (decision === 'REJECTED') {
+      await client.query(
+        `UPDATE users
+         SET kyc_level = 'rejected', compliance_tier = 'pending',
+             kyc_status = jsonb_build_object('submission_id', $1, 'status', 'rejected', 'reviewed_at', NOW())
+         WHERE id = $2`,
+        [submissionId, submission.user_id]
+      );
+      await client.query(
+        `UPDATE kyc_documents SET status = 'rejected', verified_at = NOW() WHERE submission_id = $1`,
+        [submissionId]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO kyc_verification_logs (user_id, action, result, details)
+       VALUES ($1, 'manual_kyc_review', $2, $3::jsonb)`,
+      [submission.user_id, decision.toLowerCase(), JSON.stringify({ submission_id: submissionId, reviewer_id: req.user.id, tier, note })]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'kyc_submission_reviewed', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ submission_id: submissionId, applicant_id: submission.user_id, decision, tier, note }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', data: { submission_id: submissionId, decision, tier } });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('admin KYC review error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to review KYC submission' } });
+  } finally {
+    client.release();
+  }
+});
+
+// Admin: compliance tier policy configuration; all tiers are disabled until explicitly configured
+app.get('/api/v1/admin/compliance/tier-policies', auth, isAdmin, async (_req, res) => {
+  try {
+    const { rows } = await query('SELECT * FROM kyc_tier_policies ORDER BY tier');
+    return res.status(200).json({ status: 'success', data: { policies: rows } });
+  } catch (err) {
+    console.error('tier policy list error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch tier policies' } });
+  }
+});
+
+app.patch('/api/v1/admin/compliance/tier-policies/:tier', auth, isAdmin, async (req, res) => {
+  try {
+    const tier = String(req.params.tier || '').toLowerCase();
+    const { dailyWithdrawalLimits, maxAssetValues, maxLeverage, isEnabled } = req.body || {};
+    const validMap = (value) => value && typeof value === 'object' && !Array.isArray(value)
+      && Object.entries(value).every(([asset, amount]) => /^[A-Z0-9]{2,10}$/.test(asset) && Number.isFinite(Number(amount)) && Number(amount) >= 0);
+    const leverage = Number(maxLeverage);
+    if (!KYC_TIERS.includes(tier) || !validMap(dailyWithdrawalLimits) || !validMap(maxAssetValues)
+      || !Number.isFinite(leverage) || leverage < 0 || leverage > 100 || typeof isEnabled !== 'boolean') {
+      return res.status(400).json({ status: 'error', message: { error: 'Tier policy values are invalid' } });
+    }
+    const { rows: [policy] } = await query(
+      `UPDATE kyc_tier_policies
+       SET daily_withdrawal_limits = $1::jsonb, max_asset_values = $2::jsonb,
+           max_leverage = $3, is_enabled = $4, policy_version = policy_version + 1,
+           updated_by = $5, updated_at = NOW()
+       WHERE tier = $6
+       RETURNING *`,
+      [JSON.stringify(dailyWithdrawalLimits), JSON.stringify(maxAssetValues), leverage, isEnabled, req.user.id, tier]
+    );
+    if (!policy) return res.status(404).json({ status: 'error', message: { error: 'Tier policy not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'compliance_tier_policy_updated', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ tier, policy_version: policy.policy_version, is_enabled: isEnabled }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: policy });
+  } catch (err) {
+    console.error('tier policy update error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update tier policy' } });
+  }
+});
+
+// Admin: AML case review; internal rules create cases but never auto-freeze accounts
+app.get('/api/v1/admin/compliance/aml-cases', auth, isAdmin, async (req, res) => {
+  try {
+    const status = req.query.status ? String(req.query.status).toUpperCase() : null;
+    const params = status ? [status] : [];
+    const where = status ? 'WHERE c.status = $1' : '';
+    const { rows } = await query(
+      `SELECT c.*, u.name AS user_name, u.email AS user_email
+       FROM aml_cases c JOIN users u ON u.id = c.user_id
+       ${where}
+       ORDER BY c.created_at DESC LIMIT 100`,
+      params
+    );
+    return res.status(200).json({ status: 'success', data: { cases: rows } });
+  } catch (err) {
+    console.error('admin AML cases error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch AML cases' } });
+  }
+});
+
+app.patch('/api/v1/admin/compliance/aml-cases/:id', auth, isAdmin, async (req, res) => {
+  try {
+    const caseId = Number(req.params.id);
+    const status = String(req.body?.status || '').toUpperCase();
+    const note = String(req.body?.resolutionNote || '').slice(0, 1000);
+    if (!Number.isSafeInteger(caseId) || caseId <= 0 || !['UNDER_REVIEW', 'CLOSED', 'ESCALATED'].includes(status)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid case id and review status are required' } });
+    }
+    const { rows: [caseRow] } = await query(
+      `UPDATE aml_cases
+       SET status = $1, assigned_to = $2, resolution_note = $3, updated_at = NOW(),
+           closed_at = CASE WHEN $1 = 'CLOSED' THEN NOW() ELSE closed_at END
+       WHERE id = $4 RETURNING *`,
+      [status, req.user.id, note || null, caseId]
+    );
+    if (!caseRow) return res.status(404).json({ status: 'error', message: { error: 'AML case not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'aml_case_reviewed', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ case_id: caseId, status, note }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: caseRow });
+  } catch (err) {
+    console.error('admin AML case review error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update AML case' } });
+  }
+});
+
+// Travel Rule record preparation only; this endpoint never transmits data to a third party.
+app.post('/api/v1/admin/compliance/travel-rule/:transactionId', auth, isAdmin, async (req, res) => {
+  try {
+    const transactionId = Number(req.params.transactionId);
+    const { originator, beneficiary, jurisdiction } = req.body || {};
+    if (!Number.isSafeInteger(transactionId) || transactionId <= 0
+      || !originator?.name || !originator?.address || !beneficiary?.name || !beneficiary?.address) {
+      return res.status(400).json({ status: 'error', message: { error: 'Transaction id and originator/beneficiary name and address are required' } });
+    }
+    const { rows: [transaction] } = await query(
+      'SELECT id, type, user_id, status FROM transactions WHERE id = $1',
+      [transactionId]
+    );
+    if (!transaction || !['DEPOSIT', 'WITHDRAWAL', 'TRANSFER'].includes(transaction.type)) {
+      return res.status(404).json({ status: 'error', message: { error: 'Transfer transaction not found' } });
+    }
+    const { rows: [message] } = await query(
+      `INSERT INTO travel_rule_messages
+         (transaction_id, provider, jurisdiction, status, originator, beneficiary, payload, created_by)
+       VALUES ($1, 'manual', $2, 'READY', $3::jsonb, $4::jsonb, $5::jsonb, $6)
+       ON CONFLICT (transaction_id) DO UPDATE
+       SET jurisdiction = EXCLUDED.jurisdiction, originator = EXCLUDED.originator,
+           beneficiary = EXCLUDED.beneficiary, payload = EXCLUDED.payload,
+           status = 'READY', updated_at = NOW()
+       RETURNING *`,
+      [transactionId, jurisdiction ? String(jurisdiction).toUpperCase().slice(0, 8) : null,
+        JSON.stringify(originator), JSON.stringify(beneficiary),
+        JSON.stringify({ transmission: 'DISABLED', transaction_status: transaction.status }), req.user.id]
+    );
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'travel_rule_record_prepared', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ transaction_id: transactionId, travel_rule_message_id: message.id, transmitted: false }), req.ip]
+    );
+    return res.status(201).json({ status: 'success', data: { ...message, transmission_enabled: false } });
+  } catch (err) {
+    console.error('Travel Rule preparation error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to prepare Travel Rule record' } });
+  }
+});
+
+app.get('/api/v1/admin/compliance/travel-rule', auth, isAdmin, async (_req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, transaction_id, provider, jurisdiction, status, provider_reference, created_at, updated_at
+       FROM travel_rule_messages ORDER BY created_at DESC LIMIT 100`
+    );
+    return res.status(200).json({ status: 'success', data: { messages: rows, transmission_enabled: false } });
+  } catch (err) {
+    console.error('Travel Rule list error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch Travel Rule records' } });
   }
 });
 
@@ -4981,6 +5164,20 @@ app.post('/api/v1/derivatives/positions', auth, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const { rows: [tierPolicy] } = await client.query(
+      `SELECT u.compliance_tier, p.is_enabled, p.max_leverage, p.policy_version
+       FROM users u
+       LEFT JOIN kyc_tier_policies p ON p.tier = u.compliance_tier
+       WHERE u.id = $1 FOR UPDATE OF u`,
+      [userId]
+    );
+    if (!tierPolicy?.is_enabled || Number(tierPolicy.max_leverage) < lev) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        status: 'error',
+        message: { error: 'Your compliance tier does not permit this derivatives leverage. Contact compliance support.' }
+      });
+    }
     const { rows: [acct] } = await client.query(
       `SELECT * FROM derivatives_accounts WHERE user_id = $1 FOR UPDATE`,
       [userId]
@@ -6014,6 +6211,37 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
 
     await client.query('BEGIN');
 
+    const { rows: [compliancePolicy] } = await client.query(
+      `SELECT u.compliance_tier, p.daily_withdrawal_limits, p.is_enabled, p.policy_version
+       FROM users u
+       LEFT JOIN kyc_tier_policies p ON p.tier = u.compliance_tier
+       WHERE u.id = $1 FOR UPDATE OF u`,
+      [userId]
+    );
+    if (!compliancePolicy?.is_enabled) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', message: { error: 'Your compliance tier is not enabled for withdrawals. Complete KYC and contact support.' } });
+    }
+    const dailyLimit = Number(compliancePolicy.daily_withdrawal_limits?.[normalizedCoin] || 0);
+    if (!Number.isFinite(dailyLimit) || dailyLimit <= 0) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', message: { error: `Withdrawals are not enabled for ${normalizedCoin} on your compliance tier` } });
+    }
+    const { rows: [usage] } = await client.query(
+      `SELECT COALESCE(SUM(amount), 0)::numeric + $3::numeric > $4::numeric AS exceeds_limit
+       FROM transactions
+       WHERE user_id = $1 AND coin = $2 AND type = 'WITHDRAWAL'
+         AND status IN ('PENDING', 'COMPLETED')
+         AND created_at >= NOW() - INTERVAL '24 hours'`,
+      [userId, normalizedCoin, amountValue, dailyLimit]
+    );
+    if (usage.exceeds_limit) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', message: { error: 'Daily withdrawal limit exceeded for this asset' } });
+    }
+    policySnapshot.compliance_tier = compliancePolicy.compliance_tier;
+    policySnapshot.compliance_policy_version = compliancePolicy.policy_version;
+
     const { rows: insertedRows } = await client.query(
       `INSERT INTO transactions
          (user_id, type, coin, amount, address, status, idempotency_key, request_hash, metadata, available_at, withdrawal_policy_snapshot)
@@ -6021,7 +6249,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
        ON CONFLICT (user_id, type, idempotency_key)
          WHERE idempotency_key IS NOT NULL DO NOTHING
        RETURNING id, user_id, coin, amount, address, status, available_at, withdrawal_policy_snapshot, created_at`,
-      [userId, normalizedCoin, amountValue, address.trim(), idempotencyKey, requestHash, JSON.stringify({ funds_reserved: true, custody_policy_version: profile.policy_version }), availableAt, JSON.stringify(policySnapshot)]
+      [userId, normalizedCoin, amountValue, address.trim(), idempotencyKey, requestHash, JSON.stringify({ funds_reserved: true, custody_policy_version: profile.policy_version, compliance_tier: compliancePolicy.compliance_tier, compliance_policy_version: compliancePolicy.policy_version }), availableAt, JSON.stringify(policySnapshot)]
     );
 
     let withdrawal = insertedRows[0];
@@ -6104,7 +6332,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     await client.query(
       `INSERT INTO audit_logs (user_id, action, details, created_at)
        VALUES ($1, 'WITHDRAWAL_RESERVED', $2, NOW())`,
-      [userId, JSON.stringify({ withdrawal_id: withdrawal.id, coin: normalizedCoin, amount: amountValue, available_at: availableAt.toISOString(), policy_version: profile.policy_version, allowlist_enforced: allowlist.length > 0 })]
+      [userId, JSON.stringify({ withdrawal_id: withdrawal.id, coin: normalizedCoin, amount: amountValue, available_at: availableAt.toISOString(), policy_version: profile.policy_version, allowlist_enforced: allowlist.length > 0, compliance_tier: compliancePolicy.compliance_tier, compliance_policy_version: compliancePolicy.policy_version })]
     );
 
     await client.query('COMMIT');
@@ -6123,106 +6351,216 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
 
 // ── API Key Management endpoints ──────────────────────────────────
 // POST /api/v1/api-keys — create a new API key
+const API_KEY_SCOPES = ['account:read', 'orders:read', 'orders:preview', 'fix:read'];
+
+const createInstitutionalApiKeySecret = () => {
+  const keyId = `ngc_${crypto.randomBytes(12).toString('hex')}`;
+  const secret = `ngc_secret_${crypto.randomBytes(32).toString('hex')}`;
+  return { keyId, secret, secretHash: crypto.createHash('sha256').update(secret).digest('hex'), secretPrefix: secret.slice(0, 18) };
+};
+
+// POST /api/v1/api-keys — create a key; the raw secret is returned only once
 app.post('/api/v1/api-keys', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { name, ip_whitelist = [], permissions = ['read'] } = req.body;
+    const name = String(req.body?.name || '').trim();
+    const ipWhitelist = req.body?.ip_whitelist === undefined ? [] : req.body.ip_whitelist;
+    const permissions = req.body?.permissions === undefined ? ['account:read', 'orders:read'] : req.body.permissions;
+    const rateLimit = Number(req.body?.rate_limit_per_minute ?? 60);
+    const expiresAt = req.body?.expires_at ? new Date(req.body.expires_at) : null;
 
-    if (!name) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'name is required' },
-      });
+    if (!name || name.length > 100) {
+      return res.status(400).json({ status: 'error', message: { error: 'Name must contain 1-100 characters' } });
+    }
+    if (!Array.isArray(ipWhitelist) || ipWhitelist.length > 20 || ipWhitelist.some((ip) => typeof ip !== 'string' || net.isIP(ip) === 0)) {
+      return res.status(400).json({ status: 'error', message: { error: 'IP allowlist must contain up to 20 valid IP addresses' } });
+    }
+    if (!Array.isArray(permissions) || !permissions.length || permissions.some((scope) => !API_KEY_SCOPES.includes(scope))) {
+      return res.status(400).json({ status: 'error', message: { error: `Permissions must be selected from: ${API_KEY_SCOPES.join(', ')}` } });
+    }
+    if (!Number.isSafeInteger(rateLimit) || rateLimit < 1 || rateLimit > 10000) {
+      return res.status(400).json({ status: 'error', message: { error: 'Rate limit must be between 1 and 10000 requests per minute' } });
+    }
+    if (expiresAt && (Number.isNaN(expiresAt.getTime()) || expiresAt <= new Date())) {
+      return res.status(400).json({ status: 'error', message: { error: 'Expiry must be a valid future date' } });
     }
 
-    // Generate API key pair
-    const keyId = crypto.randomBytes(32).toString('hex');
-    const secretKey = crypto.randomBytes(64).toString('hex');
-
-    // Store API key
+    const generated = createInstitutionalApiKeySecret();
     const { rows: [apiKey] } = await query(
-      `INSERT INTO api_keys (user_id, key_id, secret_key, name, ip_whitelist, permissions)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, key_id, name, ip_whitelist, permissions, is_active, created_at`,
-      [userId, keyId, secretKey, name, ip_whitelist, permissions]
+      `INSERT INTO api_keys
+         (user_id, key_id, secret_key, secret_key_hash, secret_prefix, name, ip_whitelist,
+          permissions, rate_limit_per_minute, expires_at)
+       VALUES ($1, $2, NULL, $3, $4, $5, $6, $7::jsonb, $8, $9)
+       RETURNING id, key_id, secret_prefix, name, ip_whitelist, permissions,
+                 rate_limit_per_minute, expires_at, created_at`,
+      [
+        req.user.id,
+        generated.keyId,
+        generated.secretHash,
+        generated.secretPrefix,
+        name,
+        ipWhitelist,
+        JSON.stringify([...new Set(permissions)]),
+        rateLimit,
+        expiresAt
+      ]
     );
-
-    // Only return key_id and secret_key once
-    res.status(201).json({
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'INSTITUTIONAL_API_KEY_CREATED', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ api_key_id: apiKey.id, key_id: apiKey.key_id, permissions: apiKey.permissions }), req.ip]
+    );
+    return res.status(201).json({
       status: 'success',
-      data: {
-        key_id: apiKey.key_id,
-        secret_key: secretKey,
-        name: apiKey.name,
-        permissions: apiKey.permissions,
-        created_at: apiKey.created_at,
-      },
+      data: { ...apiKey, secret_key: generated.secret, warning: 'Copy this secret now. It cannot be retrieved again.' }
     });
   } catch (err) {
     console.error('create API key error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create API key' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create API key' } });
   }
 });
 
-// GET /api/v1/api-keys — list user's API keys
+// GET /api/v1/api-keys — list user's keys without secrets
 app.get('/api/v1/api-keys', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
     const { rows } = await query(
-      `SELECT id, key_id, name, ip_whitelist, permissions, last_used, is_active, created_at
-       FROM api_keys
-       WHERE user_id = $1
-       ORDER BY created_at DESC`,
-      [userId]
+      `SELECT id, key_id, secret_prefix, name, ip_whitelist, permissions, last_used,
+              last_used_ip, is_active, expires_at, revoked_at, last_rotated_at,
+              rate_limit_per_minute, (secret_key_hash IS NULL) AS requires_rotation, created_at
+       FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
     );
-
-    // Remove secret key from response
-    const safeKeys = rows.map(key => ({
-      id: key.id,
-      key_id: key.key_id,
-      name: key.name,
-      ip_whitelist: key.ip_whitelist,
-      permissions: key.permissions,
-      last_used: key.last_used,
-      is_active: key.is_active,
-      created_at: key.created_at,
-    }));
-
-    res.status(200).json({
-      status: 'success',
-      data: { api_keys: safeKeys },
-    });
+    return res.status(200).json({ status: 'success', data: { api_keys: rows } });
   } catch (err) {
     console.error('list API keys error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch API keys' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch API keys' } });
   }
 });
 
-// DELETE /api/v1/api-keys/:id — delete an API key
-app.delete('/api/v1/api-keys/:id', auth, async (req, res) => {
+// POST /api/v1/api-keys/:id/rotate — revoke the previous secret immediately
+app.post('/api/v1/api-keys/:id/rotate', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { id } = req.params;
-
+    const keyId = Number(req.params.id);
+    const generated = createInstitutionalApiKeySecret();
     const { rows: [apiKey] } = await query(
-      `SELECT id FROM api_keys WHERE id = $1 AND user_id = $2`,
-      [id, userId]
+      `UPDATE api_keys
+       SET secret_key = NULL, secret_key_hash = $1, secret_prefix = $2,
+           last_rotated_at = NOW(), is_active = TRUE, revoked_at = NULL
+       WHERE id = $3 AND user_id = $4
+       RETURNING id, key_id, name, permissions, secret_prefix, last_rotated_at`,
+      [generated.secretHash, generated.secretPrefix, keyId, req.user.id]
     );
-
-    if (!apiKey) {
-      return res.status(404).json({ status: 'error', message: { error: 'API key not found' } });
-    }
-
-    await query(`DELETE FROM api_keys WHERE id = $1`, [id]);
-
-    res.status(200).json({
+    if (!apiKey) return res.status(404).json({ status: 'error', message: { error: 'API key not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'INSTITUTIONAL_API_KEY_ROTATED', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ api_key_id: keyId, key_id: apiKey.key_id }), req.ip]
+    );
+    return res.status(200).json({
       status: 'success',
-      data: { id, deleted: true },
+      data: { ...apiKey, secret_key: generated.secret, warning: 'Copy this secret now. The previous secret is invalid.' }
     });
   } catch (err) {
-    console.error('delete API key error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to delete API key' } });
+    console.error('rotate API key error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to rotate API key' } });
   }
+});
+
+// DELETE /api/v1/api-keys/:id — revoke instead of deleting audit history
+app.delete('/api/v1/api-keys/:id', auth, async (req, res) => {
+  try {
+    const keyId = Number(req.params.id);
+    const { rows: [apiKey] } = await query(
+      `UPDATE api_keys SET is_active = FALSE, revoked_at = NOW()
+       WHERE id = $1 AND user_id = $2 AND is_active = TRUE
+       RETURNING id, key_id, revoked_at`,
+      [keyId, req.user.id]
+    );
+    if (!apiKey) return res.status(404).json({ status: 'error', message: { error: 'Active API key not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'INSTITUTIONAL_API_KEY_REVOKED', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ api_key_id: keyId, key_id: apiKey.key_id }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: { ...apiKey, revoked: true } });
+  } catch (err) {
+    console.error('revoke API key error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to revoke API key' } });
+  }
+});
+
+// API-key protected institutional read and preview endpoints. No live order route is exposed.
+app.get('/api/v1/institutional/api/account', apiKeyAuth, requireApiKeyPermission('account:read'), async (req, res) => {
+  try {
+    const { rows: [user] } = await query(
+      `SELECT id, name, email, kyc_level, created_at FROM users WHERE id = $1`,
+      [req.apiKey.userId]
+    );
+    if (!user) return res.status(404).json({ status: 'error', message: { error: 'API key owner not found' } });
+    return res.status(200).json({ status: 'success', data: { user, api_key_id: req.apiKey.keyId } });
+  } catch (err) {
+    console.error('institutional API account error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch institutional account' } });
+  }
+});
+
+app.get('/api/v1/institutional/api/orders', apiKeyAuth, requireApiKeyPermission('orders:read'), async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, symbol, side, order_type, price, original_quantity, filled_quantity,
+              average_price, status, created_at, updated_at
+       FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+      [req.apiKey.userId]
+    );
+    return res.status(200).json({ status: 'success', data: { orders: rows } });
+  } catch (err) {
+    console.error('institutional API orders error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch institutional orders' } });
+  }
+});
+
+app.post('/api/v1/institutional/api/orders/preview', apiKeyAuth, requireApiKeyPermission('orders:preview'), async (req, res) => {
+  try {
+    const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+    const side = String(req.body?.side || '').trim().toUpperCase();
+    const quantity = Number(req.body?.quantity);
+    const price = Number(req.body?.price);
+    if (!/^[A-Z0-9._/-]{2,20}$/.test(symbol) || !['BUY', 'SELL'].includes(side)
+      || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(price) || price <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid symbol, side, positive quantity and price are required' } });
+    }
+    const notional = quantity * price;
+    if (!Number.isFinite(notional) || notional > 1000000) {
+      return res.status(400).json({ status: 'error', message: { error: 'Preview notional exceeds the institutional API limit' } });
+    }
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        symbol, side, quantity, price,
+        estimated_notional: Number(notional.toFixed(8)),
+        requires_separate_authorization: true,
+        execution_enabled: false,
+        message: 'Preview only. No exchange order was submitted.'
+      }
+    });
+  } catch (err) {
+    console.error('institutional API order preview error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to preview institutional order' } });
+  }
+});
+
+app.get('/api/v1/institutional/fix/conformance', apiKeyAuth, requireApiKeyPermission('fix:read'), async (_req, res) => {
+  return res.status(200).json({
+    status: 'success',
+    data: {
+      protocol: 'FIX.4.4',
+      profile_version: '1.0',
+      production_session_enabled: false,
+      supported_message_types: ['A', '0', '1', 'D', 'F', '8'],
+      required_sessions: ['Logon', 'Heartbeat', 'TestRequest', 'Logout'],
+      order_flow: ['NewOrderSingle', 'ExecutionReport', 'OrderCancelRequest'],
+      limitations: ['No production FIX engine is enabled.', 'This endpoint publishes the conformance profile only.']
+    }
+  });
 });
 
 // ── API Key authentication middleware (already defined above)
@@ -7433,6 +7771,7 @@ async function start() {
     await initializeGamification();
     await initializeInsuranceFund();
     await initializeInstitutional();
+    await initializePhase4Compliance();
     await initializeCustodyAgentGuardrails();
     await initializeProofOfReserves();
     await initializeMarginHealthSnapshots();
@@ -7836,6 +8175,69 @@ async function start() {
       console.error('algo scheduler error:', err.message);
     }
   }, 5000);
+
+  // Institutional API-key namespace: read-only order snapshots with per-event key revalidation.
+  const institutionalNsp = io.of('/institutional');
+  institutionalNsp.use(async (socket, next) => {
+    try {
+      const credentials = socket.handshake.auth || {};
+      const apiKey = await authenticateApiKeyCredentials({
+        pool,
+        keyId: credentials.apiKeyId,
+        secret: credentials.apiKeySecret,
+        ipAddress: socket.handshake.address
+      });
+      if (!hasApiPermission(apiKey.permissions, 'orders:read')) {
+        return next(new Error('Institutional WebSocket requires orders:read permission'));
+      }
+      socket.apiKey = apiKey;
+      socket.apiKeyCredentials = {
+        keyId: credentials.apiKeyId,
+        secret: credentials.apiKeySecret
+      };
+      socket.userId = apiKey.userId;
+      socket.authType = 'API_KEY';
+      return next();
+    } catch (err) {
+      return next(new Error(err.message || 'Invalid or expired credentials'));
+    }
+  });
+
+  institutionalNsp.on('connection', (socket) => {
+    socket.emit('ready', {
+      channel: 'institutional',
+      authType: socket.authType,
+      permissions: socket.apiKey?.permissions || []
+    });
+
+    socket.on('subscribe-orders', async () => {
+      try {
+        const verified = await authenticateApiKeyCredentials({
+          pool,
+          ...socket.apiKeyCredentials,
+          ipAddress: socket.handshake.address
+        });
+        if (!hasApiPermission(verified.permissions, 'orders:read')) {
+          socket.emit('institutional-error', { code: 'INSUFFICIENT_SCOPE', message: 'orders:read permission is required' });
+          return;
+        }
+        const { rows } = await query(
+          `SELECT id, symbol, side, order_type, price, original_quantity, filled_quantity,
+                  average_price, status, created_at, updated_at
+           FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+          [verified.userId]
+        );
+        socket.emit('orders-snapshot', { orders: rows, generated_at: new Date().toISOString() });
+      } catch (err) {
+        socket.emit('institutional-error', { code: err.statusCode === 429 ? 'RATE_LIMITED' : 'AUTH_FAILED', message: err.message });
+        if (err.statusCode === 401 || err.statusCode === 403) socket.disconnect(true);
+      }
+    });
+
+    socket.on('disconnect', () => {
+      socket.apiKeyCredentials = null;
+    });
+  });
 
   server.listen(port, () => {
     console.log(`🚀 NextGen server running on port ${port}`);

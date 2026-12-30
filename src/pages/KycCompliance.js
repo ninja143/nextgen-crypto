@@ -1,5 +1,4 @@
-// Automated KYC/AML Compliance Engine — documents, verification pipeline,
-// and AML screening history.
+// Mock-first KYC submissions, internal transaction monitoring and review history.
 
 import { useEffect, useState, useCallback } from 'react';
 import {
@@ -94,9 +93,7 @@ export default function KycCompliance() {
       const res = await axios.post('/api/v1/kyc/documents', { docType, filePath });
       setSubmitOpen(false);
       setFilePath('');
-      flash(
-        res.data.data.autoApproved ? 'Document auto-approved by verification pipeline' : 'Document submitted for review'
-      );
+      flash(res.data.data.message || 'Document submitted for manual review');
       await Promise.all([fetchStatus(), fetchDocuments()]);
     } catch (err) {
       setError(err.response?.data?.message?.error || 'Failed to submit document');
@@ -111,7 +108,11 @@ export default function KycCompliance() {
     try {
       const res = await axios.post('/api/v1/kyc/aml-check');
       setLastAml(res.data.data.aml || null);
-      flash(res.data.data.aml.passed ? 'AML screening cleared' : 'AML screening flagged your account');
+      flash(
+        res.data.data.aml.status === 'FLAGGED_FOR_REVIEW'
+          ? 'Internal transaction rules created a review case'
+          : 'No internal transaction-monitoring rule matched'
+      );
       await Promise.all([fetchStatus(), fetchDocuments()]);
     } catch (err) {
       setError(err.response?.data?.message?.error || 'Failed to run AML check');
@@ -122,10 +123,19 @@ export default function KycCompliance() {
 
   const docChipColor = { approved: 'success', pending: 'warning', rejected: 'error' };
   const kycChipColor = { verified: 'success', pending: 'warning', rejected: 'error' };
-  const resultChipColor = { cleared: 'success', approved: 'success', flagged: 'error', rejected: 'error' };
+  const resultChipColor = {
+    cleared: 'success',
+    approved: 'success',
+    flagged: 'warning',
+    rejected: 'error',
+    pending_review: 'warning'
+  };
 
   return (
-    <Page title="KYC & AML Compliance" subtitle="Automated identity verification and anti-money-laundering screening">
+    <Page
+      title="KYC & AML Compliance"
+      subtitle="Mock-provider KYC submissions and internal transaction monitoring with human review"
+    >
       <Box sx={{ mt: 4, mx: 'auto' }}>
         {error && (
           <Alert severity="error" sx={{ mb: 2 }}>
@@ -167,13 +177,18 @@ export default function KycCompliance() {
                 label={(kyc && kyc.kyc_level) || 'pending'}
                 color={kycChipColor[(kyc && kyc.kyc_level) || 'pending']}
               />
+              <Chip label={`Tier: ${kyc?.compliance_tier || 'pending'}`} />
               {lastAml && (
-                <Chip label={`AML risk score ${lastAml.riskScore}`} color={lastAml.passed ? 'success' : 'error'} />
+                <Chip
+                  label={lastAml.status || 'AML review'}
+                  color={lastAml.status === 'FLAGGED_FOR_REVIEW' ? 'warning' : 'success'}
+                />
               )}
             </Box>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-              Automated pipeline: documents are scored by the verification provider and screened against watchlists; all
-              three document types auto-approved upgrades your account to verified.
+              The current provider is a mock adapter: submissions remain pending until an administrator reviews them.
+              Identity verification and sanctions screening are not performed. Internal AML rules only flag withdrawal
+              velocity for human review; they do not freeze accounts.
             </Typography>
           </CardContent>
         </Card>
@@ -269,12 +284,13 @@ export default function KycCompliance() {
                 ))}
               </TextField>
               <TextField
-                label="File path / reference (optional)"
+                label="Secure document reference (optional)"
                 value={filePath}
                 onChange={(e) => setFilePath(e.target.value)}
               />
               <Typography variant="body2" color="text.secondary">
-                The document runs through automated verification and AML screening on submission.
+                Only a reference is stored here. The mock provider does not inspect document contents or verify
+                identity.
               </Typography>
             </Box>
           </DialogContent>
