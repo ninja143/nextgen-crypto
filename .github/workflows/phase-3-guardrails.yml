@@ -1,4 +1,5 @@
 name: Phase 3 Custody and Agent Guardrails
+# Revalidated after prior phase integration
 
 on:
   pull_request:
