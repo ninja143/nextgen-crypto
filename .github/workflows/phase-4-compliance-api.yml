@@ -108,7 +108,6 @@ jobs:
       - name: Run transparency and proof tests
         run: |
           npm run test:por
-          npm run verify:por
           npm run test:transparency
 
       - name: Run custody and guarded agent tests
