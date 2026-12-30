@@ -21,7 +21,13 @@ const ICONS = {
   contactUS: <Icon icon="healthicons:contact-support" style={{ fontSize: '25px' }} />,
   apiKeys: <Icon icon="carbon:api" style={{ fontSize: '25px' }} />,
   compliance: <Icon icon="carbon:security" style={{ fontSize: '25px' }} />,
-  complianceAdmin: <Icon icon="carbon:rule" style={{ fontSize: '25px' }} />
+  complianceAdmin: <Icon icon="carbon:rule" style={{ fontSize: '25px' }} />,
+  custody: <Icon icon="carbon:wallet" style={{ fontSize: '25px' }} />,
+  agent: <Icon icon="carbon:bot" style={{ fontSize: '25px' }} />,
+  strategies: <Icon icon="carbon:chart-multitype" style={{ fontSize: '25px' }} />,
+  executionTransparency: <Icon icon="carbon:chart-line-data" style={{ fontSize: '25px' }} />,
+  proofOfReserves: <Icon icon="carbon:security" style={{ fontSize: '25px' }} />,
+  liquidityRouter: <Icon icon="carbon:route" style={{ fontSize: '25px' }} />
 };
 
 const sidebarConfig = [
@@ -38,6 +44,30 @@ const sidebarConfig = [
     ]
   },
 
+  // MANAGEMENT
+  // ----------------------------------------------------------------------
+  {
+    subheader: 'Trading & Verification',
+    items: [
+      { title: 'Liquidity Router', path: PATH_DASHBOARD.general.liquidityRouter, icon: ICONS.liquidityRouter },
+      {
+        title: 'Execution Transparency',
+        path: PATH_DASHBOARD.general.executionTransparency,
+        icon: ICONS.executionTransparency
+      },
+      { title: 'Proof of Reserves', path: PATH_DASHBOARD.general.proofOfReserves, icon: ICONS.proofOfReserves }
+    ]
+  },
+
+  {
+    subheader: 'Custody & Automation',
+    items: [
+      { title: 'Progressive Custody', path: PATH_DASHBOARD.general.progressiveCustody, icon: ICONS.custody },
+      { title: 'AI Execution Agent', path: PATH_DASHBOARD.general.aiExecutionAgent, icon: ICONS.agent },
+      { title: 'Strategy Allocations', path: PATH_DASHBOARD.general.strategyAllocations, icon: ICONS.strategies }
+    ]
+  },
+
   {
     subheader: 'Institutional & Compliance',
     items: [
@@ -47,8 +77,6 @@ const sidebarConfig = [
     ]
   },
 
-  // MANAGEMENT
-  // ----------------------------------------------------------------------
   {
     subheader: 'Support',
     items: [
