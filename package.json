@@ -18,6 +18,8 @@
     "test": "react-app-rewired test",
     "lint": "eslint --ext .js,.jsx ./src",
     "lint:fix": "eslint --fix --ext .js,.jsx ./src",
+    "test:ledger": "node --test server/services/ledger/ledgerService.test.js",
+    "test:ledger:integration": "node --test server/services/ledger/ledgerIntegration.test.js",
     "test:realtime": "node --test server/realtime/socketSecurity.test.js",
     "test:router": "node --test server/services/execution/smartOrderRouter.test.js",
     "test:multisig": "node --test server/services/custody/multisigPolicy.test.js"
