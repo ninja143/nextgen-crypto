@@ -36,7 +36,7 @@ export const submitSpotOrderInTransaction = async (client, {
   if (typeof clientOrderId !== 'string' || !clientOrderId.trim() || clientOrderId.length > 128) {
     throw new Error('clientOrderId must be a non-empty string of at most 128 characters');
   }
-  if (!/^[A-Z0-9][A-Z0-9_-]{1,29}$/.test(request.pair)) {
+  if (!/^[A-Z0-9]{2,12}\/[A-Z0-9]{2,12}$/.test(request.pair)) {
     throw new Error('Pair must be a normalized symbol such as BTC/USDT');
   }
 
