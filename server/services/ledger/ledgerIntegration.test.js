@@ -5,6 +5,8 @@ import pool from '../../database/connections/database.js';
 import { initializeDatabase } from '../../database/migrations/001_init.js';
 import { up as initializeLedger } from '../../database/migrations/014_ledger_foundation.js';
 import { up as initializeLifecycle } from '../../database/migrations/015_transaction_lifecycle_hardening.js';
+import { up as initializeCustodyGuardrails } from '../../database/migrations/105_custody_and_agent_guardrails.js';
+import { up as initializeCompliance } from '../../database/migrations/106_compliance_and_api_keys.js';
 import {
   ensureUserLedgerAccount,
   postLedgerTransactionInTransaction
@@ -13,8 +15,32 @@ import {
 test('PostgreSQL migrations, atomic ledger posting, idempotency and immutability', async () => {
   try {
     await initializeDatabase(pool);
+    await initializeCompliance(pool);
+    await initializeCustodyGuardrails(pool);
     await initializeLedger(pool);
     await initializeLifecycle(pool);
+
+    // These schema migrations must be safe to re-run after a partial deployment/restart.
+    await initializeCompliance(pool);
+    await initializeCustodyGuardrails(pool);
+
+    const { rows: [policyCount] } = await pool.query(
+      "SELECT COUNT(*)::int AS count FROM kyc_tier_policies WHERE tier IN ('pending', 'basic', 'verified', 'institutional')"
+    );
+    assert.equal(policyCount.count, 4);
+    const { rows: [migrationTables] } = await pool.query(
+      `SELECT
+         to_regclass('public.custody_profiles') IS NOT NULL AS custody_profiles,
+         to_regclass('public.agent_intents') IS NOT NULL AS agent_intents,
+         to_regclass('public.aml_cases') IS NOT NULL AS aml_cases,
+         to_regclass('public.api_key_usage_windows') IS NOT NULL AS api_key_usage_windows`
+    );
+    assert.deepEqual(migrationTables, {
+      custody_profiles: true,
+      agent_intents: true,
+      aml_cases: true,
+      api_key_usage_windows: true
+    });
 
     const client = await pool.connect();
     let firstUserId;
