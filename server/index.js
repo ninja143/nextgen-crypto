@@ -4061,6 +4061,22 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
       return res.status(400).json({ status: 'error', message: { error: 'Deposit already processed' } });
     }
 
+    let depositAssetLimit = 0;
+    if (newStatus === 'COMPLETED') {
+      const { rows: [tierPolicy] } = await client.query(
+        `SELECT u.compliance_tier, p.max_asset_values, p.is_enabled, p.policy_version
+         FROM users u
+         LEFT JOIN kyc_tier_policies p ON p.tier = u.compliance_tier
+         WHERE u.id = $1 FOR UPDATE OF u`,
+        [deposit.user_id]
+      );
+      depositAssetLimit = Number(tierPolicy?.max_asset_values?.[deposit.coin] || 0);
+      if (!tierPolicy?.is_enabled || !Number.isFinite(depositAssetLimit) || depositAssetLimit <= 0) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ status: 'error', message: { error: `Deposits for ${deposit.coin} are not enabled by the user's compliance tier policy` } });
+      }
+    }
+
     await client.query(
       `UPDATE transactions SET status = $1, updated_at = NOW() WHERE id = $2`,
       [newStatus, depositId]
@@ -4068,12 +4084,19 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
 
     if (newStatus === 'COMPLETED') {
       const { rows: [wallet] } = await client.query(
-        `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
-        [deposit.user_id, deposit.coin]
+        `SELECT *,
+                COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance,
+                COALESCE((balances->>$2)::numeric, 0) + $3::numeric > $4::numeric AS exceeds_asset_limit
+         FROM wallets WHERE user_id = $1 FOR UPDATE`,
+        [deposit.user_id, deposit.coin, String(deposit.amount), depositAssetLimit]
       );
       if (!wallet) {
         await client.query('ROLLBACK');
         return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+      }
+      if (wallet.exceeds_asset_limit) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ status: 'error', message: { error: `Deposit would exceed the configured ${deposit.coin} asset limit` } });
       }
       const userLedgerAccount = await ensureUserLedgerAccount(client, {
         userId: deposit.user_id,
@@ -6188,6 +6211,37 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
 
     await client.query('BEGIN');
 
+    const { rows: [compliancePolicy] } = await client.query(
+      `SELECT u.compliance_tier, p.daily_withdrawal_limits, p.is_enabled, p.policy_version
+       FROM users u
+       LEFT JOIN kyc_tier_policies p ON p.tier = u.compliance_tier
+       WHERE u.id = $1 FOR UPDATE OF u`,
+      [userId]
+    );
+    if (!compliancePolicy?.is_enabled) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', message: { error: 'Your compliance tier is not enabled for withdrawals. Complete KYC and contact support.' } });
+    }
+    const dailyLimit = Number(compliancePolicy.daily_withdrawal_limits?.[normalizedCoin] || 0);
+    if (!Number.isFinite(dailyLimit) || dailyLimit <= 0) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', message: { error: `Withdrawals are not enabled for ${normalizedCoin} on your compliance tier` } });
+    }
+    const { rows: [usage] } = await client.query(
+      `SELECT COALESCE(SUM(amount), 0)::numeric + $3::numeric > $4::numeric AS exceeds_limit
+       FROM transactions
+       WHERE user_id = $1 AND coin = $2 AND type = 'WITHDRAWAL'
+         AND status IN ('PENDING', 'COMPLETED')
+         AND created_at >= NOW() - INTERVAL '24 hours'`,
+      [userId, normalizedCoin, amountValue, dailyLimit]
+    );
+    if (usage.exceeds_limit) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', message: { error: 'Daily withdrawal limit exceeded for this asset' } });
+    }
+    policySnapshot.compliance_tier = compliancePolicy.compliance_tier;
+    policySnapshot.compliance_policy_version = compliancePolicy.policy_version;
+
     const { rows: insertedRows } = await client.query(
       `INSERT INTO transactions
          (user_id, type, coin, amount, address, status, idempotency_key, request_hash, metadata, available_at, withdrawal_policy_snapshot)
@@ -6195,7 +6249,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
        ON CONFLICT (user_id, type, idempotency_key)
          WHERE idempotency_key IS NOT NULL DO NOTHING
        RETURNING id, user_id, coin, amount, address, status, available_at, withdrawal_policy_snapshot, created_at`,
-      [userId, normalizedCoin, amountValue, address.trim(), idempotencyKey, requestHash, JSON.stringify({ funds_reserved: true, custody_policy_version: profile.policy_version }), availableAt, JSON.stringify(policySnapshot)]
+      [userId, normalizedCoin, amountValue, address.trim(), idempotencyKey, requestHash, JSON.stringify({ funds_reserved: true, custody_policy_version: profile.policy_version, compliance_tier: compliancePolicy.compliance_tier, compliance_policy_version: compliancePolicy.policy_version }), availableAt, JSON.stringify(policySnapshot)]
     );
 
     let withdrawal = insertedRows[0];
@@ -6278,7 +6332,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     await client.query(
       `INSERT INTO audit_logs (user_id, action, details, created_at)
        VALUES ($1, 'WITHDRAWAL_RESERVED', $2, NOW())`,
-      [userId, JSON.stringify({ withdrawal_id: withdrawal.id, coin: normalizedCoin, amount: amountValue, available_at: availableAt.toISOString(), policy_version: profile.policy_version, allowlist_enforced: allowlist.length > 0 })]
+      [userId, JSON.stringify({ withdrawal_id: withdrawal.id, coin: normalizedCoin, amount: amountValue, available_at: availableAt.toISOString(), policy_version: profile.policy_version, allowlist_enforced: allowlist.length > 0, compliance_tier: compliancePolicy.compliance_tier, compliance_policy_version: compliancePolicy.policy_version })]
     );
 
     await client.query('COMMIT');
