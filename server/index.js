@@ -7490,52 +7490,112 @@ function distributeStrategyQuantities(strategy, totalQuantity, sliceCount) {
 async function settleAlgoSlice(order, slice, price) {
   const notionalUsdt = Number((Number(slice.quantity) * price).toFixed(2));
   const feeUsdt = Number((notionalUsdt * ALGO_FEE_RATE).toFixed(2));
-  const coin = order.pair.split('/')[0].toLowerCase();
+  const coin = order.pair.split('/')[0].toUpperCase();
+  const client = await pool.connect();
+  let settled = false;
 
-  const markSliceFailed = (note) =>
-    query(`UPDATE algo_slices SET status = 'FAILED', execution_price = $2, notional_usdt = $3, fee_usdt = $4, note = $5, filled_at = NOW() WHERE id = $1`, [slice.id, price, notionalUsdt, feeUsdt, note]);
-
-  const { rows: [wallet] } = await query('SELECT * FROM wallets WHERE user_id = $1', [order.user_id]);
-  if (!wallet) {
-    await markSliceFailed('Wallet not found');
-    return;
-  }
-
-  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-  if (order.side === 'BUY') {
-    const totalCost = notionalUsdt + feeUsdt;
-    if (Number(balances.USDT || 0) < totalCost) {
-      await markSliceFailed('Insufficient USDT balance');
+  try {
+    await client.query('BEGIN');
+    const { rows: [lockedSlice] } = await client.query(
+      'SELECT id, status, quantity FROM algo_slices WHERE id = $1 FOR UPDATE',
+      [slice.id]
+    );
+    if (!lockedSlice || lockedSlice.status !== 'PENDING') {
+      await client.query('ROLLBACK');
       return;
     }
-    await query(
-      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-      [JSON.stringify({ ...balances, USDT: Number((Number(balances.USDT || 0) - totalCost).toFixed(8)), [coin]: Number((Number(balances[coin] || 0) + Number(slice.quantity)).toFixed(8)) }), order.user_id]
+    const { rows: [lockedOrder] } = await client.query(
+      'SELECT id, user_id, pair, side, filled_quantity, total_quantity, avg_price FROM algo_orders WHERE id = $1 FOR UPDATE',
+      [order.id]
     );
-  } else {
-    if (Number(balances[coin] || 0) < Number(slice.quantity)) {
-      await markSliceFailed(`Insufficient ${coin.toUpperCase()} balance`);
+    if (!lockedOrder || lockedOrder.status !== 'RUNNING') {
+      await client.query('ROLLBACK');
       return;
     }
-    await query(
-      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-      [JSON.stringify({ ...balances, [coin]: Number((Number(balances[coin] || 0) - Number(slice.quantity)).toFixed(8)), USDT: Number((Number(balances.USDT || 0) + notionalUsdt - feeUsdt).toFixed(8)) }), order.user_id]
+
+    const quantityText = Number(lockedSlice.quantity).toFixed(8);
+    if (lockedOrder.side === 'BUY') {
+      const totalCost = (notionalUsdt + feeUsdt).toFixed(8);
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: lockedOrder.user_id,
+        assetCode: 'USDT',
+        delta: `-${totalCost}`,
+        transactionRef: `algo-slice:${lockedSlice.id}:USDT`,
+        transactionType: 'ALGO_SLICE_SETTLEMENT',
+        description: 'TWAP/VWAP buy slice quote-asset debit',
+        metadata: { orderId: lockedOrder.id, sliceId: lockedSlice.id, pair: lockedOrder.pair }
+      });
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: lockedOrder.user_id,
+        assetCode: coin,
+        delta: quantityText,
+        transactionRef: `algo-slice:${lockedSlice.id}:${coin}`,
+        transactionType: 'ALGO_SLICE_SETTLEMENT',
+        description: 'TWAP/VWAP buy slice base-asset credit',
+        metadata: { orderId: lockedOrder.id, sliceId: lockedSlice.id, pair: lockedOrder.pair }
+      });
+    } else {
+      const netProceeds = (notionalUsdt - feeUsdt).toFixed(8);
+      if (Number(netProceeds) <= 0) throw new Error('ALGO fee must be lower than slice notional');
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: lockedOrder.user_id,
+        assetCode: coin,
+        delta: `-${quantityText}`,
+        transactionRef: `algo-slice:${lockedSlice.id}:${coin}`,
+        transactionType: 'ALGO_SLICE_SETTLEMENT',
+        description: 'TWAP/VWAP sell slice base-asset debit',
+        metadata: { orderId: lockedOrder.id, sliceId: lockedSlice.id, pair: lockedOrder.pair }
+      });
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: lockedOrder.user_id,
+        assetCode: 'USDT',
+        delta: netProceeds,
+        transactionRef: `algo-slice:${lockedSlice.id}:USDT`,
+        transactionType: 'ALGO_SLICE_SETTLEMENT',
+        description: 'TWAP/VWAP sell slice quote-asset credit',
+        metadata: { orderId: lockedOrder.id, sliceId: lockedSlice.id, pair: lockedOrder.pair }
+      });
+    }
+
+    await client.query(
+      `UPDATE algo_slices
+       SET status = 'FILLED', execution_price = $2, notional_usdt = $3, fee_usdt = $4, filled_at = NOW()
+       WHERE id = $1`,
+      [lockedSlice.id, price, notionalUsdt, feeUsdt]
     );
+    const newFilled = Number(lockedOrder.filled_quantity) + Number(lockedSlice.quantity);
+    const newAvg = Number(lockedOrder.avg_price || 0) > 0
+      ? Number(((Number(lockedOrder.avg_price) * Number(lockedOrder.filled_quantity) + price * Number(lockedSlice.quantity)) / newFilled).toFixed(8))
+      : price;
+    await client.query(
+      `UPDATE algo_orders
+       SET filled_quantity = $2, total_notional = total_notional + $3, total_fee = total_fee + $4,
+           avg_price = $5, last_slice_at = NOW(), updated_at = NOW()
+       WHERE id = $1`,
+      [lockedOrder.id, newFilled, notionalUsdt, feeUsdt, newAvg]
+    );
+    await client.query('COMMIT');
+    settled = true;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve original error */ }
+    if (/Insufficient .* wallet balance/.test(err.message)) {
+      await query(
+        `UPDATE algo_slices
+         SET status = 'FAILED', execution_price = $2, notional_usdt = $3, fee_usdt = $4,
+             note = $5, filled_at = NOW()
+         WHERE id = $1 AND status = 'PENDING'`,
+        [slice.id, price, notionalUsdt, feeUsdt, err.message]
+      );
+      return;
+    }
+    throw err;
+  } finally {
+    client.release();
   }
 
-  await query(
-    `UPDATE algo_slices SET status = 'FILLED', execution_price = $2, notional_usdt = $3, fee_usdt = $4, filled_at = NOW() WHERE id = $1`,
-    [slice.id, price, notionalUsdt, feeUsdt]
-  );
-  const newFilled = Number(order.filled_quantity) + Number(slice.quantity);
-  const newAvg = Number(order.avg_price || 0) > 0
-    ? Number(((Number(order.avg_price) * Number(order.filled_quantity) + price * Number(slice.quantity)) / newFilled).toFixed(8))
-    : price;
-  await query(
-    `UPDATE algo_orders SET filled_quantity = $2, total_notional = total_notional + $3, total_fee = total_fee + $4, avg_price = $5, last_slice_at = NOW(), updated_at = NOW() WHERE id = $1`,
-    [order.id, newFilled, notionalUsdt, feeUsdt, newAvg]
-  );
-  await creditReferralCommission(order.user_id, order.pair, price, Number(slice.quantity), true);
+  if (settled) {
+    await creditReferralCommission(order.user_id, order.pair, price, Number(slice.quantity), true);
+  }
 }
 
 // POST /api/v1/algo/orders — create a TWAP/VWAP execution plan
