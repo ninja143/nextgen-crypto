@@ -13,6 +13,8 @@ const require = createRequire(import.meta.url);
 const LiquidityRouter = require('../src/services/LiquidityRouter.js');
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
+import { buildAndPersistPorSnapshot, getLatestPorSnapshot, getUserPorProof, getPorHistoryForUser, getPorPublicArtifact } from './services/proofOfReserves/proofOfReservesService.js';
+import { simulateLiquidation } from './services/transparency/liquidationSimulator.js';
 import crypto from 'crypto';
 import pool, { query } from './database/connections/database.js';
 import { SmartOrderRouter } from './services/execution/smartOrderRouter.js';
@@ -28,6 +30,8 @@ import { up as initializeDexAggregator } from './database/migrations/008_dex_agg
 import { up as initializeGamification } from './database/migrations/009_gamification.js';
 import { up as initializeInsuranceFund } from './database/migrations/010_insurance_fund.js';
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
+import { up as initializeProofOfReserves } from './database/migrations/103_proof_of_reserves_snapshots.js';
+import { up as initializeMarginHealthSnapshots } from './database/migrations/104_margin_health_snapshots.js';
 import { up as initializeSmartOrderRouter } from './database/migrations/101_smart_order_router.js';
 import { up as initializeMultisigExecutionBoundary } from './database/migrations/102_multisig_execution_boundary.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
@@ -1692,276 +1696,356 @@ app.get('/api/v1/ai/history', auth, async (req, res) => {
   }
 });
 
-// ── ZKP Proof of Reserves (PoR 2.0) ─────────────────────────────────
-// Merkle tree of per-user balance commitments with HMAC-SHA256 salts,
-// enabling users to verify 1:1 asset backing without exposing balances.
+// ── Execution transparency and margin scenarios ────────────────────
+const csvCell = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
 
-const POR_SALT_TTL_MS = 6 * 60 * 60 * 1000; // 6-hour salt rotation
-const porSaltCache = new Map(); // userId -> { salt, committedAt }
-
-// Deterministic commitment: sha256(salt || userId || totalBalance)
-const balanceCommitment = (salt, userId, balance) =>
-  crypto.createHash('sha256').update(`${salt}:${userId}:${balance}`).digest('hex');
-
-// Compute Merkle root from a list of leaves (hex strings).
-// Pads with last leaf if odd count; single-leaf trees return the leaf.
-const computeMerkleRoot = (leaves) => {
-  if (leaves.length === 0) return null;
-  let level = leaves.map((l) => Buffer.from(l, 'hex'));
-  while (level.length > 1) {
-    const next = [];
-    for (let i = 0; i < level.length; i += 2) {
-      const a = level[i];
-      const b = i + 1 < level.length ? level[i + 1] : level[i];
-      next.push(crypto.createHash('sha256').update(Buffer.concat([a, b])).digest());
-    }
-    level = next;
-  }
-  return level[0].toString('hex');
-};
-
-// Generate a Merkle inclusion proof (list of { hash, side }) for a leaf.
-const computeMerklePath = (leaves, leafHex) => {
-  if (leaves.length <= 1) return [];
-  let level = leaves.map((l) => Buffer.from(l, 'hex'));
-  let target = leafHex;
-  const path = [];
-  while (level.length > 1) {
-    const next = [];
-    for (let i = 0; i < level.length; i += 2) {
-      const a = level[i];
-      const b = i + 1 < level.length ? level[i + 1] : level[i];
-      const combined = crypto.createHash('sha256').update(Buffer.concat([a, b])).digest();
-      next.push(combined);
-      if (Buffer.compare(a, Buffer.from(target, 'hex')) === 0) {
-        path.push({ hash: b.toString('hex'), side: i % 2 === 0 ? 'left' : 'right' });
-      } else if (Buffer.compare(b, Buffer.from(target, 'hex')) === 0) {
-        path.push({ hash: a.toString('hex'), side: i % 2 === 0 ? 'left' : 'right' });
-      }
-    }
-    level = next;
-    target = next[0];
-  }
-  return path;
-};
-
-// Reconstruct root from leaf + path to verify a proof.
-const verifyMerkleProof = (leafHex, path, expectedRoot) => {
-  let node = leafHex;
-  for (const { hash, side } of path) {
-    node =
-      side === 'left'
-        ? crypto.createHash('sha256').update(Buffer.concat([Buffer.from(hash, 'hex'), Buffer.from(node, 'hex')])).digest('hex')
-        : crypto.createHash('sha256').update(Buffer.concat([Buffer.from(node, 'hex'), Buffer.from(hash, 'hex')])).digest('hex');
-  }
-  return node === expectedRoot;
-};
-
-// Build a fresh PoR snapshot: per-user commitments, Merkle root, aggregate totals.
-const buildPorSnapshot = async () => {
-  const { rows: balances } = await query(
-    `SELECT u.id AS user_id,
-            COALESCE(SUM((each.value)::numeric), 0) AS total_balance
-     FROM users u
-     LEFT JOIN wallets w ON w.user_id = u.id
-     LEFT JOIN LATERAL jsonb_each_text(w.balances) AS each ON true
-     GROUP BY u.id
-     ORDER BY u.id`
-  );
-  const { rows: reserves } = await query(
-    `SELECT COALESCE(SUM((each.value)::numeric), 0) AS total_assets
-     FROM wallets w
-     LEFT JOIN LATERAL jsonb_each_text(w.balances) AS each ON true
-     WHERE w.is_active = true`
-  );
-  const { rows: liabilities } = await query(
-    `SELECT COALESCE(SUM(CASE WHEN amount::numeric > 0 THEN amount::numeric ELSE 0 END), 0) AS total_liabilities
-     FROM user_stakes WHERE status = 'active'`
-  );
-
-  const totalAssets = reserves[0]?.total_assets ? Number(reserves[0].total_assets) : 0;
-  const totalLiabilities = liabilities[0]?.total_liabilities ? Number(liabilities[0].total_liabilities) : 0;
-
-  const now = Date.now();
-  const leaves = balances.map(({ user_id, total_balance }) => {
-    let entry = porSaltCache.get(user_id);
-    if (!entry || now - entry.committedAt > POR_SALT_TTL_MS) {
-      entry = { salt: crypto.randomBytes(32).toString('hex'), committedAt: now };
-      porSaltCache.set(user_id, entry);
-    }
-    return { userId: user_id, balance: Number(total_balance), salt: entry.salt, commitment: balanceCommitment(entry.salt, user_id, Number(total_balance)) };
-  });
-
-  const merkleRoot = computeMerkleRoot(leaves.map((l) => l.commitment));
-  const solvencyRatio = totalLiabilities > 0 ? totalAssets / totalLiabilities : 1;
-
-  return {
-    merkleRoot,
-    leaves,
-    totalAssets,
-    totalLiabilities,
-    solvencyRatio: Number(solvencyRatio.toFixed(4)),
-    isSolvent: totalAssets >= totalLiabilities,
-    generatedAt: new Date(),
+const fetchExecutionHistory = async ({ userId, symbol, status, from, to, limit, offset }) => {
+  const params = [userId];
+  const conditions = ['o.user_id = $1'];
+  const addFilter = (sql, value) => {
+    params.push(value);
+    conditions.push(sql.replace('?', `${params.length}`));
   };
+
+  if (symbol) addFilter('o.symbol = ?', symbol);
+  if (status) addFilter('o.status = ?', status);
+  if (from) addFilter('o.created_at >= ?::timestamptz', from);
+  if (to) addFilter('o.created_at <= ?::timestamptz', to);
+
+  const where = conditions.join(' AND ');
+  const countResult = await query(
+    `SELECT COUNT(*)::int AS total FROM orders o WHERE ${where}`,
+    params
+  );
+
+  const pageParams = [...params, limit, offset];
+  const { rows } = await query(
+    `SELECT o.id, o.symbol, o.side, o.order_type, o.price, o.original_quantity,
+            o.remaining_quantity, o.filled_quantity, o.average_price, o.status,
+            o.created_at, o.updated_at,
+            COALESCE(
+              json_agg(json_build_object(
+                'trade_id', t.id,
+                'price', t.price,
+                'amount', t.amount,
+                'created_at', t.created_at
+              )) FILTER (WHERE t.id IS NOT NULL),
+              '[]'::json
+            ) AS fills,
+            (
+              SELECT a.details FROM audit_logs a
+              WHERE a.user_id = o.user_id
+                AND a.action = 'ORDER_ROUTING_DECISION'
+                AND a.details->>'order_id' = o.id::text
+              ORDER BY a.created_at DESC
+              LIMIT 1
+            ) AS routing_decision
+     FROM orders o
+     LEFT JOIN trades t ON t.buy_order_id = o.id OR t.sell_order_id = o.id
+     WHERE ${where}
+     GROUP BY o.id
+     ORDER BY o.created_at DESC, o.id DESC
+     LIMIT ${pageParams.length - 1} OFFSET ${pageParams.length}`,
+    pageParams
+  );
+
+  return { rows, total: countResult.rows[0]?.total || 0 };
 };
 
-// GET /api/v1/por/proof — current PoR snapshot (public)
-app.get('/api/v1/por/proof', async (req, res) => {
+// GET /api/v1/transparency/executions — user-scoped execution history
+app.get('/api/v1/transparency/executions', auth, async (req, res) => {
   try {
-    const snapshot = await buildPorSnapshot();
-    const data = {
-      merkle_root: snapshot.merkleRoot,
-      total_assets: snapshot.totalAssets,
-      total_liabilities: snapshot.totalLiabilities,
-      solvency_ratio: snapshot.solvencyRatio,
-      is_solvent: snapshot.isSolvent,
-      user_count: snapshot.leaves.length,
-      generated_at: snapshot.generatedAt,
-    };
-    return res.status(200).json({ status: 'success', data });
-  } catch (err) {
-    console.error('por proof error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch proof of reserves' } });
-  }
-});
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+    const symbol = req.query.symbol ? String(req.query.symbol).trim().toUpperCase() : null;
+    const status = req.query.status ? String(req.query.status).trim().toUpperCase() : null;
+    const from = req.query.from ? new Date(req.query.from) : null;
+    const to = req.query.to ? new Date(req.query.to) : null;
+    const allowedStatuses = ['PENDING', 'NEW', 'PARTIALLY_FILLED', 'FULLY_FILLED', 'CANCELLED', 'REJECTED', 'EXPIRED'];
 
-// POST /api/v1/por/verify — user verifies their inclusion in the Merkle tree
-app.post('/api/v1/por/verify', auth, async (req, res) => {
-  try {
-    const { commitment } = req.body;
-    if (!commitment) {
-      return res.status(400).json({ status: 'error', message: { error: 'commitment is required' } });
+    if (symbol && !/^[A-Z0-9._/-]{2,20}$/.test(symbol)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid symbol filter' } });
     }
-    const snapshot = await buildPorSnapshot();
-    const myLeaf = snapshot.leaves.find((l) => l.userId === req.user.id);
-    if (!myLeaf) {
-      return res.status(404).json({ status: 'error', message: { error: 'No commitment found for this user' } });
+    if (status && !allowedStatuses.includes(status)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid order status filter' } });
     }
-    const path = computeMerklePath(snapshot.leaves.map((l) => l.commitment), myLeaf.commitment);
-    const valid = commitment === myLeaf.commitment && verifyMerkleProof(commitment, path, snapshot.merkleRoot);
+    if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime())) || (from && to && from > to)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid date range' } });
+    }
+
+    const result = await fetchExecutionHistory({
+      userId: req.user.id,
+      symbol,
+      status,
+      from: from?.toISOString() || null,
+      to: to?.toISOString() || null,
+      limit,
+      offset: (page - 1) * limit
+    });
     return res.status(200).json({
       status: 'success',
       data: {
-        user_id: req.user.id,
-        valid,
-        commitment: myLeaf.commitment,
-        merkle_root: snapshot.merkleRoot,
-        proof: path,
-        total_assets: snapshot.totalAssets,
-        is_solvent: snapshot.isSolvent,
-      },
+        executions: result.rows,
+        pagination: { page, limit, total: result.total, totalPages: Math.ceil(result.total / limit) }
+      }
     });
   } catch (err) {
-    console.error('por verify error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to verify proof' } });
+    console.error('execution transparency history error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch execution history' } });
   }
 });
 
-// GET /api/v1/por/my-commitment — user's own commitment + path (auth)
-app.get('/api/v1/por/my-commitment', auth, async (req, res) => {
+// GET /api/v1/transparency/executions/export — CSV export of filtered history
+app.get('/api/v1/transparency/executions/export', auth, async (req, res) => {
   try {
-    const snapshot = await buildPorSnapshot();
-    const myLeaf = snapshot.leaves.find((l) => l.userId === req.user.id);
-    if (!myLeaf) {
-      return res.status(404).json({ status: 'error', message: { error: 'No commitment found for this user' } });
+    const symbol = req.query.symbol ? String(req.query.symbol).trim().toUpperCase() : null;
+    const status = req.query.status ? String(req.query.status).trim().toUpperCase() : null;
+    const from = req.query.from ? new Date(req.query.from) : null;
+    const to = req.query.to ? new Date(req.query.to) : null;
+    const allowedStatuses = ['PENDING', 'NEW', 'PARTIALLY_FILLED', 'FULLY_FILLED', 'CANCELLED', 'REJECTED', 'EXPIRED'];
+
+    if (symbol && !/^[A-Z0-9._/-]{2,20}$/.test(symbol)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid symbol filter' } });
     }
-    const path = computeMerklePath(snapshot.leaves.map((l) => l.commitment), myLeaf.commitment);
-    await query(
-      `INSERT INTO por_commitments (user_id, merkle_root, balance_commitment, salt)
-       VALUES ($1,$2,$3,$4)
-       ON CONFLICT (user_id) DO UPDATE SET
-         merkle_root = EXCLUDED.merkle_root,
-         balance_commitment = EXCLUDED.balance_commitment,
-         salt = EXCLUDED.salt,
-         created_at = NOW()`,
-      [req.user.id, snapshot.merkleRoot, myLeaf.commitment, myLeaf.salt]
+    if (status && !allowedStatuses.includes(status)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid order status filter' } });
+    }
+    if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime())) || (from && to && from > to)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid date range' } });
+    }
+
+    const result = await fetchExecutionHistory({
+      userId: req.user.id,
+      symbol,
+      status,
+      from: from?.toISOString() || null,
+      to: to?.toISOString() || null,
+      limit: 5000,
+      offset: 0
+    });
+    const headers = ['order_id', 'symbol', 'side', 'order_type', 'price', 'quantity', 'filled_quantity', 'average_price', 'status', 'created_at'];
+    const lines = result.rows.map((order) => [
+      order.id, order.symbol, order.side, order.order_type, order.price,
+      order.original_quantity, order.filled_quantity, order.average_price,
+      order.status, order.created_at
+    ].map(csvCell).join(','));
+    return res
+      .set('Content-Type', 'text/csv; charset=utf-8')
+      .set('Content-Disposition', 'attachment; filename="execution-history.csv"')
+      .status(200)
+      .send([headers.join(','), ...lines].join('\n'));
+  } catch (err) {
+    console.error('execution transparency export error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to export execution history' } });
+  }
+});
+
+// POST /api/v1/transparency/liquidation-simulator — scenario only; no orders or positions are changed
+app.post('/api/v1/transparency/liquidation-simulator', auth, async (req, res) => {
+  try {
+    const result = simulateLiquidation(req.body || {});
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (err) {
+    const status = err.statusCode || 500;
+    return res.status(status).json({ status: 'error', message: { error: err.message } });
+  }
+});
+
+// GET /api/v1/transparency/margin-health — current stored margin account state (not a live valuation)
+app.get('/api/v1/transparency/margin-health', auth, async (req, res) => {
+  try {
+    const { rows: [account] } = await query(
+      'SELECT id, collateral_balances, max_leverage, margin_level, is_active, updated_at FROM margin_accounts WHERE user_id = $1',
+      [req.user.id]
+    );
+    if (!account) return res.status(200).json({ status: 'success', data: { available: false, valuation_status: 'UNVALUED' } });
+    const { rows: positions } = await query(
+      `SELECT id, symbol, side, entry_price, quantity, maintenance_margin_req, created_at, updated_at
+       FROM cross_collateral_positions
+       WHERE margin_account_id = $1
+       ORDER BY created_at DESC`,
+      [account.id]
     );
     return res.status(200).json({
       status: 'success',
       data: {
-        user_id: req.user.id,
-        commitment: myLeaf.commitment,
-        merkle_root: snapshot.merkleRoot,
-        proof: path,
-        is_solvent: snapshot.isSolvent,
-      },
+        available: true,
+        account,
+        positions,
+        valuation_status: 'UNVALUED',
+        note: 'Stored collateral and entry data are shown without a live mark-price valuation.'
+      }
     });
   } catch (err) {
-    console.error('por my-commitment error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch commitment' } });
+    console.error('margin health fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch margin health' } });
   }
 });
 
-// GET /api/v1/por/history — past PoR commitment snapshots for a user
-app.get('/api/v1/por/history', auth, async (req, res) => {
+// POST /api/v1/transparency/margin-health/snapshots — persist the current unvalued margin state
+app.post('/api/v1/transparency/margin-health/snapshots', auth, async (req, res) => {
+  try {
+    const { rows: [account] } = await query(
+      'SELECT id, collateral_balances, margin_level FROM margin_accounts WHERE user_id = $1',
+      [req.user.id]
+    );
+    if (!account) return res.status(404).json({ status: 'error', message: { error: 'Margin account not found' } });
+    const { rows: positions } = await query(
+      `SELECT id, symbol, side, entry_price, quantity, maintenance_margin_req, created_at
+       FROM cross_collateral_positions WHERE margin_account_id = $1 ORDER BY id`,
+      [account.id]
+    );
+    const { rows: [snapshot] } = await query(
+      `INSERT INTO margin_health_snapshots
+         (user_id, margin_account_id, margin_level, collateral_balances, positions, valuation_status, source_metadata)
+       VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, 'UNVALUED', $6::jsonb)
+       RETURNING id, margin_level, collateral_balances, positions, valuation_status, created_at`,
+      [
+        req.user.id,
+        account.id,
+        account.margin_level,
+        JSON.stringify(account.collateral_balances || {}),
+        JSON.stringify(positions),
+        JSON.stringify({ source: 'stored_margin_account', valuation: 'not_marked_to_market' })
+      ]
+    );
+    return res.status(201).json({ status: 'success', data: snapshot });
+  } catch (err) {
+    console.error('margin health snapshot error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to save margin health snapshot' } });
+  }
+});
+
+// GET /api/v1/transparency/margin-health/history — user-scoped stored snapshots
+app.get('/api/v1/transparency/margin-health/history', auth, async (req, res) => {
   try {
     const { rows } = await query(
-      `SELECT id, merkle_root, balance_commitment, created_at
-       FROM por_commitments WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      `SELECT id, margin_level, collateral_balances, positions, valuation_status, created_at
+       FROM margin_health_snapshots WHERE user_id = $1
+       ORDER BY created_at DESC LIMIT 50`,
       [req.user.id]
     );
     return res.status(200).json({ status: 'success', data: { history: rows } });
   } catch (err) {
-    console.error('por history error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch PoR history' } });
+    console.error('margin health history error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch margin health history' } });
   }
 });
 
-// ── Admin & Compliance Dashboard (#15) ──────────────────────────────
-// Role gate: only users with role 'admin' may access these routes
-const isAdmin = (req, res, next) => {
-  if (req.user.role !== 'admin') {
-    return res.status(403).json({ status: 'error', message: { error: 'Admin access required' } });
+// ── Persisted Proof of Reserves and Liabilities ─────────────────────
+// Merkle inclusion proves a liability leaf is included in a snapshot.
+// It does not, by itself, prove control of sufficient external reserves.
+
+// POST /api/v1/admin/por/snapshots — publish a new internal liability snapshot
+app.post('/api/v1/admin/por/snapshots', auth, isAdmin, async (req, res) => {
+  try {
+    const snapshot = await buildAndPersistPorSnapshot(pool, Number(req.user.id));
+    return res.status(201).json({
+      status: 'success',
+      data: getPorPublicArtifact(snapshot)
+    });
+  } catch (err) {
+    console.error('create PoR snapshot error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create proof snapshot' } });
   }
-  next();
+});
+
+// GET /api/v1/por/proof — latest public snapshot summary
+app.get('/api/v1/por/proof', async (_req, res) => {
+  try {
+    const snapshot = await getLatestPorSnapshot(pool);
+    if (!snapshot) {
+      return res.status(200).json({
+        status: 'success',
+        data: {
+          available: false,
+          reserve_status: 'UNVERIFIED',
+          solvency_status: 'INCOMPLETE',
+          coverage_note: 'No proof snapshot has been published yet.'
+        }
+      });
+    }
+    return res.status(200).json({
+      status: 'success',
+      data: { available: true, ...getPorPublicArtifact(snapshot) }
+    });
+  } catch (err) {
+    console.error('public PoR snapshot error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch proof snapshot' } });
+  }
+});
+
+// GET /api/v1/por/snapshots/:id/artifact — public, reproducible JSON artifact
+app.get('/api/v1/por/snapshots/:id/artifact', async (req, res) => {
+  try {
+    const snapshotId = Number(req.params.id);
+    if (!Number.isSafeInteger(snapshotId) || snapshotId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid snapshot id' } });
+    }
+    const snapshot = await getLatestPorSnapshot(pool, snapshotId);
+    if (!snapshot) return res.status(404).json({ status: 'error', message: { error: 'Snapshot not found' } });
+    return res.status(200).json(getPorPublicArtifact(snapshot));
+  } catch (err) {
+    console.error('PoR artifact error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch proof artifact' } });
+  }
+});
+
+// GET /api/v1/por/my-proof — authenticated user's persisted balance vector and inclusion proof
+const sendMyPorProof = async (req, res) => {
+  try {
+    const snapshotId = req.query.snapshot_id ? Number(req.query.snapshot_id) : null;
+    if (snapshotId !== null && (!Number.isSafeInteger(snapshotId) || snapshotId <= 0)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid snapshot id' } });
+    }
+    const proof = await getUserPorProof(Number(req.user.id), pool, snapshotId);
+    if (!proof) return res.status(404).json({ status: 'error', message: { error: 'No proof is available for this user and snapshot' } });
+    return res.status(200).json({ status: 'success', data: proof });
+  } catch (err) {
+    console.error('user PoR proof error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch user proof' } });
+  }
 };
+app.get('/api/v1/por/my-proof', auth, sendMyPorProof);
+// Compatibility alias for the previous frontend route.
+app.get('/api/v1/por/my-commitment', auth, sendMyPorProof);
 
-// GET /api/v1/admin/otc/orders — admin: all OTC block-trade orders (status filter)
-app.get('/api/v1/admin/otc/orders', auth, isAdmin, async (req, res) => {
+// POST /api/v1/por/verify — verify the persisted proof for the authenticated user
+app.post('/api/v1/por/verify', auth, async (req, res) => {
   try {
-    const status = String(req.query.status || '').toUpperCase();
-    const params = [];
-    let where = '';
-    if (['PENDING', 'FILLED', 'CANCELLED'].includes(status)) {
-      params.push(status);
-      where = `WHERE o.status = $1`;
+    const snapshotId = req.body?.snapshot_id ? Number(req.body.snapshot_id) : null;
+    if (snapshotId !== null && (!Number.isSafeInteger(snapshotId) || snapshotId <= 0)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid snapshot id' } });
     }
-    const { rows } = await query(
-      `SELECT o.*, u.name FROM otc_orders o JOIN users u ON u.id = o.user_id
-       ${where} ORDER BY o.created_at DESC LIMIT 200`,
-      params
-    );
-    res.status(200).json({ status: 'success', data: { orders: rows } });
+    const proof = await getUserPorProof(Number(req.user.id), pool, snapshotId);
+    if (!proof) return res.status(404).json({ status: 'error', message: { error: 'No proof is available for this user and snapshot' } });
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        valid: proof.valid,
+        snapshot_id: proof.snapshot_id,
+        commitment: proof.commitment,
+        merkle_root: proof.merkle_root,
+        snapshot_checksum: proof.snapshot_checksum,
+        proof: proof.proof,
+        reserve_status: proof.reserve_status,
+        solvency_status: proof.solvency_status
+      }
+    });
   } catch (err) {
-    console.error('admin otc orders error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch OTC orders' } });
+    console.error('PoR verification error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to verify proof' } });
   }
 });
 
-// POST /api/v1/admin/otc/orders/:id/execute — admin: desk-side settlement of a pending block trade
-app.post('/api/v1/admin/otc/orders/:id/execute', auth, isAdmin, async (req, res) => {
+// GET /api/v1/por/history — persisted snapshots containing this user's leaf
+app.get('/api/v1/por/history', auth, async (req, res) => {
   try {
-    const { rows: [order] } = await query(
-      `SELECT o.*, u.name FROM otc_orders o JOIN users u ON u.id = o.user_id
-       WHERE o.id = $1 AND o.status = 'PENDING' FOR UPDATE`,
-      [req.params.id]
-    );
-    if (!order) {
-      return res.status(404).json({ status: 'error', message: { error: 'Pending OTC order not found' } });
-    }
-    const execution = await executeOtcOrder(order);
-    await query(
-      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
-      [req.user.id, 'OTC_ADMIN_EXECUTION', JSON.stringify({ orderId: order.id, traderId: order.user_id, traderName: order.name, executionId: execution.id, symbol: order.symbol, side: order.side, executionPrice: String(execution.execution_price) }), req.ip]
-    );
-    res.status(200).json({ status: 'success', data: { execution, order: { ...order, status: 'FILLED' } } });
+    const history = await getPorHistoryForUser(Number(req.user.id), pool);
+    return res.status(200).json({ status: 'success', data: { history } });
   } catch (err) {
-    console.error('admin otc execute error:', err.message);
-    if (err.message === 'Wallet not found' || err.message.startsWith('Insufficient')) {
-      return res.status(400).json({ status: 'error', message: { error: err.message } });
-    }
-    res.status(500).json({ status: 'error', message: { error: 'OTC execution failed' } });
+    console.error('PoR history error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch PoR history' } });
   }
 });
 
@@ -6723,6 +6807,8 @@ async function start() {
     await initializeGamification();
     await initializeInsuranceFund();
     await initializeInstitutional();
+    await initializeProofOfReserves();
+    await initializeMarginHealthSnapshots();
     await initializeSmartOrderRouter();
     await initializeMultisigExecutionBoundary();
     await initializeAlgo();

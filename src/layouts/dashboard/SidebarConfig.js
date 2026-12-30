@@ -18,7 +18,10 @@ const ICONS = {
   friendlyTransfer: <Icon icon="fa6-solid:money-bill-transfer" style={{ fontSize: '25px' }} />,
   memberTier: <Icon icon="carbon:skill-level-intermediate" style={{ fontSize: '25px' }} />,
   faq: <Icon icon="wpf:faq" style={{ fontSize: '25px' }} />,
-  contactUS: <Icon icon="healthicons:contact-support" style={{ fontSize: '25px' }} />
+  contactUS: <Icon icon="healthicons:contact-support" style={{ fontSize: '25px' }} />,
+  executionTransparency: <Icon icon="carbon:chart-line-data" style={{ fontSize: '25px' }} />,
+  proofOfReserves: <Icon icon="carbon:security" style={{ fontSize: '25px' }} />,
+  liquidityRouter: <Icon icon="carbon:route" style={{ fontSize: '25px' }} />
 };
 
 const sidebarConfig = [
@@ -37,6 +40,19 @@ const sidebarConfig = [
 
   // MANAGEMENT
   // ----------------------------------------------------------------------
+  {
+    subheader: 'Trading & Verification',
+    items: [
+      { title: 'Liquidity Router', path: PATH_DASHBOARD.general.liquidityRouter, icon: ICONS.liquidityRouter },
+      {
+        title: 'Execution Transparency',
+        path: PATH_DASHBOARD.general.executionTransparency,
+        icon: ICONS.executionTransparency
+      },
+      { title: 'Proof of Reserves', path: PATH_DASHBOARD.general.proofOfReserves, icon: ICONS.proofOfReserves }
+    ]
+  },
+
   {
     subheader: 'Support',
     items: [

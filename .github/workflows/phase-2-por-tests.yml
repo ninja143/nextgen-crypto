@@ -1,0 +1,80 @@
+name: Phase 2 Proof Verification
+# Revalidated after Phase 0 and Phase 1 integration
+
+on:
+  pull_request:
+    branches:
+      - release/dev
+    paths:
+      - 'server/services/proofOfReserves/**'
+      - 'server/database/migrations/103_proof_of_reserves_snapshots.js'
+      - 'server/database/migrations/104_margin_health_snapshots.js'
+      - 'server/services/transparency/**'
+      - 'server/index.js'
+      - 'scripts/verify-por-proof.js'
+      - 'package.json'
+      - '.github/workflows/phase-2-por-tests.yml'
+  push:
+    branches:
+      - feature/phase-2-transparency
+    paths:
+      - 'server/services/proofOfReserves/**'
+      - 'server/database/migrations/103_proof_of_reserves_snapshots.js'
+      - 'server/index.js'
+      - 'scripts/verify-por-proof.js'
+      - 'package.json'
+      - '.github/workflows/phase-2-por-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  por-verification:
+    name: Proof of reserves validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install project dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Check backend JavaScript syntax
+        run: |
+          node --check server/index.js
+          node --check server/database/migrations/103_proof_of_reserves_snapshots.js
+          node --check server/database/migrations/104_margin_health_snapshots.js
+          node --check server/services/transparency/liquidationSimulator.js
+          node --check server/services/transparency/liquidationSimulator.test.js
+          node --check server/services/proofOfReserves/merkle.js
+          node --check server/services/proofOfReserves/proofOfReservesService.js
+          node --check scripts/verify-por-proof.js
+
+      - name: Run Merkle verification tests
+        run: npm run test:por
+
+      - name: Run transparency simulator tests
+        run: npm run test:transparency
+
+      - name: Format Phase 2 frontend files
+        run: npx prettier --write src/layouts/dashboard/SidebarConfig.js src/pages/ExecutionTransparency.js src/pages/ZKPProofOfReserves.js
+
+      - name: Upload formatted Phase 2 frontend files
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase-2-formatted-frontend
+          path: |
+            src/layouts/dashboard/SidebarConfig.js
+            src/pages/ExecutionTransparency.js
+            src/pages/ZKPProofOfReserves.js
+
+      - name: Lint frontend files
+        run: npx eslint src/layouts/dashboard/SidebarConfig.js src/pages/ExecutionTransparency.js src/pages/ZKPProofOfReserves.js src/routes/index.js src/routes/paths.js
+
+      - name: Build frontend
+        run: npm run build
