@@ -1,0 +1,78 @@
+name: Release Dev Regression Audit
+
+on:
+  push:
+    branches:
+      - audit/release-dev-validation
+
+permissions:
+  contents: read
+
+jobs:
+  release-dev-regression:
+    name: Full Phase 0-4 regression suite
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: nextgen_crypto
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d nextgen_crypto"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: nextgen_crypto
+      DB_ADMIN_NAME: postgres
+    steps:
+      - name: Check out release/dev snapshot
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+      - name: Backend syntax checks
+        run: |
+          node --check server/index.js
+          node --check server/middleware/apiKeyAuth.js
+          node --check server/services/ledger/ledgerService.js
+          node --check server/services/execution/smartOrderRouter.js
+          node --check server/services/custody/multisigPolicy.js
+          node --check server/services/proofOfReserves/merkle.js
+          node --check server/services/proofOfReserves/proofOfReservesService.js
+          node --check server/services/transparency/liquidationSimulator.js
+          node --check server/services/agents/intentPolicy.js
+          node --check server/services/compliance/kycProvider.js
+          node --check server/services/compliance/transactionMonitoring.js
+          for f in server/database/migrations/*.js; do node --check "$f"; done
+      - name: Run ledger unit tests
+        run: npm run test:ledger
+      - name: Run PostgreSQL ledger integration tests
+        run: npm run test:ledger:integration
+      - name: Run Phase 0-4 regression tests
+        run: |
+          npm run test:realtime
+          npm run test:router
+          npm run test:multisig
+          npm run test:por
+          npm run test:transparency
+          npm run test:agent
+          npm run test:compliance
+      - name: Verify proof-of-reserves proof
+        run: npm run verify:por
+      - name: Frontend lint
+        run: npm run lint
+      - name: Frontend production build
+        run: npm run build
