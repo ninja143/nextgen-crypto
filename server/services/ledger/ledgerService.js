@@ -313,3 +313,53 @@ export const postWalletBalanceDeltaInTransaction = async (client, {
   );
   return nextBalance;
 }
+
+
+/** Ensure an institutional sub-account has a ledger liability and seed its legacy balance to suspense once. */
+export const ensureInstitutionalSubAccountLedgerAccount = async (client, {
+  deskId, subAccountId, assetCode, openingBalance = '0', createdBy = null
+}) => {
+  const asset = String(assetCode || '').trim().toUpperCase();
+  const account = await ensureLedgerAccount(client, {
+    accountCode: `institutional:desk:${Number(deskId)}:sub:${Number(subAccountId)}`,
+    assetCode: asset,
+    accountType: 'CLEARING',
+    metadata: { accountPurpose: 'institutional-sub-account-liability', deskId: Number(deskId), subAccountId: Number(subAccountId) }
+  });
+  const { rows: [locked] } = await client.query(
+    'SELECT metadata FROM ledger_accounts WHERE id = $1 FOR UPDATE',
+    [account.id]
+  );
+  if (locked?.metadata?.opening_balance_seeded === true) return account;
+  const amount = String(openingBalance ?? '0').trim();
+  if (!/^0(?:\\.0+)?$/.test(amount)) {
+    const suspense = await ensureLedgerAccount(client, {
+      accountCode: 'platform:institutional-opening-balance-suspense',
+      assetCode: asset,
+      accountType: 'SUSPENSE',
+      metadata: { accountPurpose: 'unreconciled-legacy-institutional-sub-account-balance' }
+    });
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `institutional-opening:${Number(deskId)}:${Number(subAccountId)}:${asset}`,
+      transactionType: 'OPENING_BALANCE',
+      scope: 'ledger:institutional-opening',
+      idempotencyKey: `institutional-opening:${Number(deskId)}:${Number(subAccountId)}:${asset}`,
+      description: 'Legacy institutional sub-account opening balance; offset remains unreconciled suspense',
+      createdBy,
+      actorType: 'SERVICE',
+      metadata: { deskId: Number(deskId), subAccountId: Number(subAccountId), assetCode: asset, reconciliationStatus: 'UNVERIFIED' },
+      entries: [
+        { accountId: suspense.id, side: 'DEBIT', assetCode: asset, amount },
+        { accountId: account.id, side: 'CREDIT', assetCode: asset, amount }
+      ]
+    });
+  }
+  await client.query(
+    `UPDATE ledger_accounts
+     SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{opening_balance_seeded}', 'true'::jsonb, TRUE),
+         updated_at = NOW()
+     WHERE id = $1`,
+    [account.id]
+  );
+  return account;
+};
