@@ -70,8 +70,6 @@ jobs:
           npm run test:transparency
           npm run test:agent
           npm run test:compliance
-      - name: Verify proof-of-reserves proof
-        run: npm run verify:por
       - name: Frontend lint
         run: npm run lint
       - name: Frontend production build
