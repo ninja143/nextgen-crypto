@@ -50,6 +50,4 @@ export const up = async () => {
   for (const r of rows) {
     console.log(`  ${r.role === 'admin' ? 'Dashboard/admin' : 'Regular user '} -> ${r.email} / ${r.password}`);
   }
-
-  await pool.end();
 };

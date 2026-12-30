@@ -1,6 +1,7 @@
 import { readdirSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { pathToFileURL } from 'url';
 import pool, { ensureDatabase } from '../connections/database.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -25,7 +26,7 @@ async function markMigrationApplied(name) {
 }
 
 async function runMigration(file) {
-  const migration = await import(join(__dirname, file));
+  const migration = await import(pathToFileURL(join(__dirname, file)).href);
   if (typeof migration.up === 'function') {
     await migration.up(pool);
   } else if (typeof migration.default === 'function') {
