@@ -43,7 +43,7 @@ import { up as initializeSmartOrderRouter } from './database/migrations/101_smar
 import { up as initializeMultisigExecutionBoundary } from './database/migrations/102_multisig_execution_boundary.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
-import { ensureLedgerAccount, ensureUserLedgerAccount, postLedgerTransactionInTransaction } from './services/ledger/ledgerService.js';
+import { ensureLedgerAccount, ensureUserLedgerAccount, postLedgerTransactionInTransaction, postWalletBalanceDeltaInTransaction } from './services/ledger/ledgerService.js';
 import { ledgerInternals } from './services/ledger/ledgerValidation.js';
 import { up as initializeLedgerFoundation } from './database/migrations/014_ledger_foundation.js';
 import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
@@ -101,76 +101,7 @@ const isPositiveWalletAmount = (value) => {
   return /^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(raw) && isPositiveDecimalAmount(raw);
 };
 
-// Apply a wallet balance delta and its balanced ledger posting in the caller's SQL transaction.
-async function postWalletBalanceDeltaInTransaction(client, {
-  userId,
-  assetCode,
-  delta,
-  transactionRef,
-  transactionType,
-  description,
-  createdBy = null,
-  metadata = {}
-}) {
-  const asset = String(assetCode || '').trim().toUpperCase();
-  const deltaText = String(delta);
-  const isCredit = !deltaText.startsWith('-');
-  const amountText = isCredit ? deltaText : deltaText.slice(1);
-  const amountUnits = ledgerInternals.toAtomicUnits(amountText);
-  if (amountUnits <= 0n) throw new Error('Wallet ledger delta must be non-zero');
 
-  const { rows: [wallet] } = await client.query(
-    'SELECT balances FROM wallets WHERE user_id = $1 FOR UPDATE',
-    [userId]
-  );
-  if (!wallet) throw new Error('Wallet not found');
-  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-  const currentText = String(balances[asset] ?? '0');
-  const currentUnits = ledgerInternals.toAtomicUnits(currentText);
-  const nextUnits = isCredit ? currentUnits + amountUnits : currentUnits - amountUnits;
-  if (nextUnits < 0n) throw new Error(`Insufficient ${asset} wallet balance`);
-
-  const userAccount = await ensureUserLedgerAccount(client, {
-    userId,
-    assetCode: asset,
-    openingBalance: currentText,
-    createdBy
-  });
-  const clearingAccount = await ensureLedgerAccount(client, {
-    accountCode: 'platform:wallet-clearing',
-    assetCode: asset,
-    accountType: 'CLEARING',
-    metadata: { accountPurpose: 'wallet-balance-adjustment' }
-  });
-  await postLedgerTransactionInTransaction(client, {
-    transactionRef,
-    transactionType,
-    scope: `ledger:wallet:${userId}`,
-    idempotencyKey: transactionRef,
-    description,
-    createdBy,
-    metadata: { userId, assetCode: asset, delta: deltaText, ...metadata },
-    entries: isCredit
-      ? [
-        { accountId: clearingAccount.id, side: 'DEBIT', assetCode: asset, amount: amountText },
-        { accountId: userAccount.id, side: 'CREDIT', assetCode: asset, amount: amountText }
-      ]
-      : [
-        { accountId: userAccount.id, side: 'DEBIT', assetCode: asset, amount: amountText },
-        { accountId: clearingAccount.id, side: 'CREDIT', assetCode: asset, amount: amountText }
-      ]
-  });
-
-  const nextBalance = ledgerInternals.fromAtomicUnits(nextUnits);
-  await client.query(
-    `UPDATE wallets
-     SET balances = jsonb_set(COALESCE(balances, '{}'::jsonb), ARRAY[$1], to_jsonb($2::numeric), TRUE),
-         updated_at = NOW()
-     WHERE user_id = $3`,
-    [asset, nextBalance, userId]
-  );
-  return nextBalance;
-}
 
 // CORS — allow the CRA dev origin (and any FRONTEND_URL) to call the API
 app.use(
