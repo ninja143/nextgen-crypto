@@ -1,4 +1,4 @@
-import { LedgerValidationError, validateLedgerTransaction } from './ledgerValidation.js';
+import { LedgerValidationError, ledgerInternals, validateLedgerTransaction } from './ledgerValidation.js';
 
 /** Create or retrieve a chart-of-accounts entry with immutable identity. */
 export const ensureLedgerAccount = async (client, {
@@ -230,4 +230,146 @@ export const postLedgerTransaction = async (input, poolArg = null) => {
   } finally {
     client.release();
   }
+};
+
+
+/** Apply a wallet delta and balanced ledger posting inside a caller-owned transaction. */
+export const postWalletBalanceDeltaInTransaction = async (client, {
+  userId,
+  assetCode,
+  delta,
+  transactionRef,
+  transactionType,
+  description,
+  createdBy = null,
+  metadata = {}
+}) => {
+  const asset = String(assetCode || '').trim().toUpperCase();
+  const deltaText = String(delta);
+  const isCredit = !deltaText.startsWith('-');
+  const amountText = isCredit ? deltaText : deltaText.slice(1);
+  const amountUnits = ledgerInternals.toAtomicUnits(amountText);
+  if (amountUnits <= 0n) throw new Error('Wallet ledger delta must be non-zero');
+
+  const { rows: [wallet] } = await client.query(
+    'SELECT balances FROM wallets WHERE user_id = $1 FOR UPDATE',
+    [userId]
+  );
+  if (!wallet) throw new Error('Wallet not found');
+  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+  const currentText = String(balances[asset] ?? '0');
+  const currentUnits = ledgerInternals.toAtomicUnits(currentText);
+  const nextUnits = isCredit ? currentUnits + amountUnits : currentUnits - amountUnits;
+  if (nextUnits < 0n) throw new Error(`Insufficient ${asset} wallet balance`);
+
+  const userAccount = await ensureUserLedgerAccount(client, {
+    userId,
+    assetCode: asset,
+    openingBalance: currentText,
+    createdBy
+  });
+  const { rows: [ledgerBalance] } = await client.query(
+    `SELECT COALESCE(SUM(CASE WHEN e.entry_side = 'CREDIT' THEN e.amount ELSE -e.amount END), 0)::text AS balance
+     FROM ledger_entries e
+     WHERE e.ledger_account_id = $1 AND e.asset_code = $2`,
+    [userAccount.id, asset]
+  );
+  if (ledgerInternals.toAtomicUnits(String(ledgerBalance.balance)) !== currentUnits) {
+    throw new Error(`Wallet/ledger mismatch for user ${userId} and ${asset}; reconcile before posting another balance change`);
+  }
+
+  const clearingAccount = await ensureLedgerAccount(client, {
+    accountCode: 'platform:wallet-clearing',
+    assetCode: asset,
+    accountType: 'CLEARING',
+    metadata: { accountPurpose: 'wallet-balance-adjustment' }
+  });
+  await postLedgerTransactionInTransaction(client, {
+    transactionRef,
+    transactionType,
+    scope: `ledger:wallet:${userId}`,
+    idempotencyKey: transactionRef,
+    description,
+    createdBy,
+    metadata: { userId, assetCode: asset, delta: deltaText, ...metadata },
+    entries: isCredit
+      ? [
+        { accountId: clearingAccount.id, side: 'DEBIT', assetCode: asset, amount: amountText },
+        { accountId: userAccount.id, side: 'CREDIT', assetCode: asset, amount: amountText }
+      ]
+      : [
+        { accountId: userAccount.id, side: 'DEBIT', assetCode: asset, amount: amountText },
+        { accountId: clearingAccount.id, side: 'CREDIT', assetCode: asset, amount: amountText }
+      ]
+  });
+
+  const nextBalance = ledgerInternals.fromAtomicUnits(nextUnits);
+  await client.query(
+    `UPDATE wallets
+     SET balances = jsonb_set(COALESCE(balances, '{}'::jsonb), ARRAY[$1], to_jsonb($2::numeric), TRUE),
+         updated_at = NOW()
+     WHERE user_id = $3`,
+    [asset, nextBalance, userId]
+  );
+  return nextBalance;
+}
+
+
+/** Ensure an institutional sub-account has a ledger liability and seed its legacy balance to suspense once. */
+export const ensureInstitutionalSubAccountLedgerAccount = async (client, {
+  deskId, subAccountId, assetCode, openingBalance = '0', createdBy = null
+}) => {
+  const asset = String(assetCode || '').trim().toUpperCase();
+  const account = await ensureLedgerAccount(client, {
+    accountCode: `institutional:desk:${Number(deskId)}:sub:${Number(subAccountId)}`,
+    assetCode: asset,
+    accountType: 'CLEARING',
+    metadata: { accountPurpose: 'institutional-sub-account-liability', deskId: Number(deskId), subAccountId: Number(subAccountId) }
+  });
+  const { rows: [locked] } = await client.query(
+    'SELECT metadata FROM ledger_accounts WHERE id = $1 FOR UPDATE',
+    [account.id]
+  );
+  const amount = String(openingBalance ?? '0').trim();
+  if (locked?.metadata?.opening_balance_seeded === true) {
+    const { rows: [balance] } = await client.query(
+      `SELECT COALESCE(SUM(CASE WHEN entry_side = 'CREDIT' THEN amount ELSE -amount END), 0)::text AS balance
+       FROM ledger_entries WHERE ledger_account_id = $1 AND asset_code = $2`,
+      [account.id, asset]
+    );
+    if (ledgerInternals.toAtomicUnits(String(balance.balance)) !== ledgerInternals.toAtomicUnits(amount)) {
+      throw new Error(`Institutional sub-account/ledger mismatch for sub-account ${Number(subAccountId)} and ${asset}; reconcile before transfer`);
+    }
+    return account;
+  }
+  if (!/^0(?:\\.0+)?$/.test(amount)) {
+    const suspense = await ensureLedgerAccount(client, {
+      accountCode: 'platform:institutional-opening-balance-suspense',
+      assetCode: asset,
+      accountType: 'SUSPENSE',
+      metadata: { accountPurpose: 'unreconciled-legacy-institutional-sub-account-balance' }
+    });
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `institutional-opening:${Number(deskId)}:${Number(subAccountId)}:${asset}`,
+      transactionType: 'OPENING_BALANCE',
+      scope: 'ledger:institutional-opening',
+      idempotencyKey: `institutional-opening:${Number(deskId)}:${Number(subAccountId)}:${asset}`,
+      description: 'Legacy institutional sub-account opening balance; offset remains unreconciled suspense',
+      createdBy,
+      actorType: 'SERVICE',
+      metadata: { deskId: Number(deskId), subAccountId: Number(subAccountId), assetCode: asset, reconciliationStatus: 'UNVERIFIED' },
+      entries: [
+        { accountId: suspense.id, side: 'DEBIT', assetCode: asset, amount },
+        { accountId: account.id, side: 'CREDIT', assetCode: asset, amount }
+      ]
+    });
+  }
+  await client.query(
+    `UPDATE ledger_accounts
+     SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{opening_balance_seeded}', 'true'::jsonb, TRUE),
+         updated_at = NOW()
+     WHERE id = $1`,
+    [account.id]
+  );
+  return account;
 };

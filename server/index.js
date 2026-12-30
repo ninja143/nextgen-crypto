@@ -40,7 +40,7 @@ import { up as initializeSmartOrderRouter } from './database/migrations/101_smar
 import { up as initializeMultisigExecutionBoundary } from './database/migrations/102_multisig_execution_boundary.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
-import { ensureLedgerAccount, ensureUserLedgerAccount, postLedgerTransactionInTransaction } from './services/ledger/ledgerService.js';
+import { ensureLedgerAccount, ensureUserLedgerAccount, ensureInstitutionalSubAccountLedgerAccount, postLedgerTransactionInTransaction, postWalletBalanceDeltaInTransaction } from './services/ledger/ledgerService.js';
 import { ledgerInternals } from './services/ledger/ledgerValidation.js';
 import { up as initializeLedgerFoundation } from './database/migrations/014_ledger_foundation.js';
 import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
@@ -97,6 +97,8 @@ const isPositiveWalletAmount = (value) => {
   const raw = String(value ?? '').trim();
   return /^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(raw) && isPositiveDecimalAmount(raw);
 };
+
+
 
 // CORS — allow the CRA dev origin (and any FRONTEND_URL) to call the API
 app.use(
@@ -325,35 +327,89 @@ async function creditReferralCommission(userId, pair, price, amount, isTaker) {
 
 // Sweep pending affiliate earnings into the referrer's USDT wallet (payout pipeline)
 async function processAffiliatePayouts(userId) {
-  const profile = await getAffiliateProfile(userId);
-  const pending = Number(profile.pending_earnings_usdt || 0);
-  if (pending < AFFILIATE_PAYOUT_MIN_USDT) {
-    return { paidUsdt: 0, creditedToWallet: false, reason: `Below the ${AFFILIATE_PAYOUT_MIN_USDT} USDT minimum payout threshold` };
-  }
-
-  await query(
-    `UPDATE referral_profiles SET pending_earnings_usdt = 0,
-       lifetime_earnings_usdt = lifetime_earnings_usdt + $1, updated_at = NOW() WHERE user_id = $2`,
-    [pending, userId]
-  );
-  await query(`UPDATE affiliate_commissions SET status = 'PAID' WHERE referrer_id = $1 AND status = 'PENDING'`, [userId]);
-
-  const { rows: [wallet] } = await query('SELECT balances FROM wallets WHERE user_id = $1', [userId]);
-  let credited = false;
-  if (wallet) {
-    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-    await query(
-      `UPDATE wallets SET balances = $1, updated_at = CURRENT_TIMESTAMP WHERE user_id = $2`,
-      [JSON.stringify({ ...balances, USDT: Number((Number(balances.USDT || 0) + pending).toFixed(8)) }), userId]
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [profile] } = await client.query(
+      'SELECT * FROM referral_profiles WHERE user_id = $1 FOR UPDATE',
+      [userId]
     );
-    credited = true;
-  }
+    const pending = Number(profile?.pending_earnings_usdt || 0);
+    if (pending < AFFILIATE_PAYOUT_MIN_USDT) {
+      await client.query('ROLLBACK');
+      return { paidUsdt: 0, creditedToWallet: false, reason: `Below the ${AFFILIATE_PAYOUT_MIN_USDT} USDT minimum payout threshold` };
+    }
 
-  await query(
-    `INSERT INTO affiliate_payouts (user_id, amount_usdt, status, note) VALUES ($1, $2, $3, $4)`,
-    [userId, pending, credited ? 'COMPLETED' : 'FAILED', credited ? null : 'Wallet not found - recorded in ledger only']
-  );
-  return { paidUsdt: pending, creditedToWallet: credited };
+    const { rows: [wallet] } = await client.query(
+      'SELECT balances FROM wallets WHERE user_id = $1 FOR UPDATE',
+      [userId]
+    );
+    if (!wallet) {
+      await client.query('ROLLBACK');
+      return { paidUsdt: 0, creditedToWallet: false, reason: 'Wallet not found; payout remains pending' };
+    }
+
+    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+    const currentUsdt = String(balances.USDT || '0');
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId,
+      assetCode: 'USDT',
+      openingBalance: currentUsdt
+    });
+    const clearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:affiliate-clearing',
+      assetCode: 'USDT',
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'affiliate-payout-clearing' }
+    });
+    const payoutRef = `affiliate-payout:${userId}:${crypto.randomUUID()}`;
+
+    await client.query(
+      `UPDATE wallets
+       SET balances = jsonb_set(COALESCE(balances, '{}'::jsonb), '{USDT}',
+         to_jsonb(COALESCE(NULLIF(balances->>'USDT', '')::numeric, 0) + $1::numeric), TRUE),
+         updated_at = NOW()
+       WHERE user_id = $2`,
+      [String(pending), userId]
+    );
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: payoutRef,
+      transactionType: 'AFFILIATE_PAYOUT',
+      scope: 'ledger:affiliate-payout',
+      idempotencyKey: payoutRef,
+      description: 'Affiliate commission wallet payout',
+      metadata: { userId, amount: String(pending) },
+      entries: [
+        { accountId: clearingAccount.id, side: 'DEBIT', assetCode: 'USDT', amount: String(pending) },
+        { accountId: userLedgerAccount.id, side: 'CREDIT', assetCode: 'USDT', amount: String(pending) }
+      ]
+    });
+
+    await client.query(
+      `UPDATE referral_profiles
+       SET pending_earnings_usdt = pending_earnings_usdt - $1,
+           lifetime_earnings_usdt = lifetime_earnings_usdt + $1, updated_at = NOW()
+       WHERE user_id = $2`,
+      [pending, userId]
+    );
+    await client.query(
+      `UPDATE affiliate_commissions SET status = 'PAID'
+       WHERE referrer_id = $1 AND status = 'PENDING'`,
+      [userId]
+    );
+    await client.query(
+      `INSERT INTO affiliate_payouts (user_id, amount_usdt, status, note)
+       VALUES ($1, $2, 'COMPLETED', $3)`,
+      [userId, pending, `Ledger transaction ${payoutRef}`]
+    );
+    await client.query('COMMIT');
+    return { paidUsdt: pending, creditedToWallet: true, ledgerTransactionRef: payoutRef };
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve original error */ }
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 // ── JWT auth middleware ────────────────────────────────────────────
@@ -776,59 +832,121 @@ async function executeOtcOrder(order) {
   const execPrice = Number(order.limit_price ?? order.reference_price);
   const notionalUsdt = Number((Number(order.quantity) * execPrice).toFixed(2));
   const feeUsdt = Number((notionalUsdt * OTC_FEE_RATE).toFixed(2));
+  const coin = String(order.symbol || '').toUpperCase();
+  const client = await pool.connect();
 
-  const { rows: [wallet] } = await query('SELECT * FROM wallets WHERE user_id = $1', [order.user_id]);
-  if (!wallet) {
-    await query(
-      `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'FAILED', 'Wallet not found']
+  try {
+    await client.query('BEGIN');
+    const { rows: [lockedOrder] } = await client.query(
+      'SELECT id, status FROM otc_orders WHERE id = $1 FOR UPDATE',
+      [order.id]
     );
-    throw new Error('Wallet not found');
-  }
-
-  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-  const coin = order.symbol.toLowerCase();
-  if (order.side === 'BUY') {
-    const totalCost = notionalUsdt + feeUsdt;
-    if (Number(balances.USDT || 0) < totalCost) {
-      await query(
-        `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'FAILED', 'Insufficient USDT balance']
+    if (!lockedOrder) throw new Error('OTC order not found');
+    if (lockedOrder.status !== 'PENDING') {
+      const { rows: [existing] } = await client.query(
+        "SELECT * FROM otc_executions WHERE order_id = $1 AND status = 'COMPLETED' ORDER BY created_at DESC LIMIT 1",
+        [order.id]
       );
-      throw new Error('Insufficient USDT balance for OTC settlement');
+      await client.query('ROLLBACK');
+      if (existing) return existing;
+      throw new Error(`OTC order cannot be settled from status ${lockedOrder.status}`);
     }
-    await query(
-      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-      [JSON.stringify({ ...balances, USDT: Number((Number(balances.USDT || 0) - totalCost).toFixed(8)), [coin]: Number((Number(balances[coin] || 0) + Number(order.quantity)).toFixed(8)) }), order.user_id]
-    );
-  } else {
-    if (Number(balances[coin] || 0) < Number(order.quantity)) {
-      await query(
-        `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'FAILED', `Insufficient ${order.symbol} balance`]
-      );
-      throw new Error(`Insufficient ${order.symbol} balance for OTC settlement`);
-    }
-    await query(
-      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-      [JSON.stringify({ ...balances, [coin]: Number((Number(balances[coin] || 0) - Number(order.quantity)).toFixed(8)), USDT: Number((Number(balances.USDT || 0) + notionalUsdt - feeUsdt).toFixed(8)) }), order.user_id]
-    );
-  }
 
-  await query(
-    `UPDATE otc_orders SET status = 'FILLED', updated_at = NOW() WHERE id = $1`,
-    [order.id]
-  );
-  const { rows: [execution] } = await query(
-    `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-     RETURNING *`,
-    [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'COMPLETED', 'Zero-slippage OTC settlement']
-  );
-  return execution;
+    const settlementRef = `otc-order:${order.id}`;
+    if (order.side === 'BUY') {
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: order.user_id,
+        assetCode: 'USDT',
+        delta: `-${(notionalUsdt + feeUsdt).toFixed(8)}`,
+        transactionRef: `${settlementRef}:USDT`,
+        transactionType: 'OTC_SETTLEMENT',
+        description: 'OTC buy quote-asset debit',
+        metadata: { orderId: order.id, symbol: coin }
+      });
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: order.user_id,
+        assetCode: coin,
+        delta: Number(order.quantity).toFixed(8),
+        transactionRef: `${settlementRef}:${coin}`,
+        transactionType: 'OTC_SETTLEMENT',
+        description: 'OTC buy base-asset credit',
+        metadata: { orderId: order.id, symbol: coin }
+      });
+    } else {
+      const netProceeds = (notionalUsdt - feeUsdt).toFixed(8);
+      if (Number(netProceeds) <= 0) throw new Error('OTC fee must be lower than execution notional');
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: order.user_id,
+        assetCode: coin,
+        delta: `-${Number(order.quantity).toFixed(8)}`,
+        transactionRef: `${settlementRef}:${coin}`,
+        transactionType: 'OTC_SETTLEMENT',
+        description: 'OTC sell base-asset debit',
+        metadata: { orderId: order.id, symbol: coin }
+      });
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: order.user_id,
+        assetCode: 'USDT',
+        delta: netProceeds,
+        transactionRef: `${settlementRef}:USDT`,
+        transactionType: 'OTC_SETTLEMENT',
+        description: 'OTC sell quote-asset credit',
+        metadata: { orderId: order.id, symbol: coin }
+      });
+    }
+
+    if (feeUsdt > 0) {
+      const clearingAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:wallet-clearing',
+        assetCode: 'USDT',
+        accountType: 'CLEARING',
+        metadata: { accountPurpose: 'wallet-balance-adjustment' }
+      });
+      const feeRevenueAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:otc-fee-revenue',
+        assetCode: 'USDT',
+        accountType: 'FEE_REVENUE',
+        metadata: { accountPurpose: 'otc-fees' }
+      });
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `${settlementRef}:fee`,
+        transactionType: 'OTC_SETTLEMENT_FEE',
+        scope: `ledger:otc-fee:${order.user_id}`,
+        idempotencyKey: `${settlementRef}:fee`,
+        description: 'OTC settlement fee recognition',
+        metadata: { orderId: order.id, feeUsdt: feeUsdt.toFixed(8) },
+        entries: [
+          { accountId: clearingAccount.id, side: 'DEBIT', assetCode: 'USDT', amount: feeUsdt.toFixed(8) },
+          { accountId: feeRevenueAccount.id, side: 'CREDIT', assetCode: 'USDT', amount: feeUsdt.toFixed(8) }
+        ]
+      });
+    }
+
+    await client.query(
+      "UPDATE otc_orders SET status = 'FILLED', updated_at = NOW() WHERE id = $1",
+      [order.id]
+    );
+    const { rows: [execution] } = await client.query(
+      `INSERT INTO otc_executions
+       (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'COMPLETED', 'Atomic ledger-backed OTC settlement')
+       RETURNING *`,
+      [order.id, order.user_id, coin, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt]
+    );
+    await client.query('COMMIT');
+    return execution;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve original error */ }
+    await query(
+      `INSERT INTO otc_executions
+       (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'FAILED', $9)`,
+      [order.id, order.user_id, coin, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, err.message]
+    );
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 // POST /api/v1/otc/orders — place a block-trade order (reference price captured live)
@@ -2719,46 +2837,84 @@ async function dexQuote(fromSymbol, toSymbol, amountIn, dex) {
 }
 
 async function settleDexSwap(userId, fromSymbol, toSymbol, amountIn, quote) {
-  const { rows: [wallet] } = await query('SELECT * FROM wallets WHERE user_id = $1', [userId]);
-  const insertFailed = async (note) => {
-    const { rows: [row] } = await query(
+  const amountOutNet = Number((quote.amountOut * (1 - DEX_FEE_RATE)).toFixed(8));
+  const feeOut = Number((quote.amountOut * DEX_FEE_RATE).toFixed(8));
+  const client = await pool.connect();
+  const swapRef = `dex-swap:${crypto.randomUUID()}`;
+  try {
+    await client.query('BEGIN');
+    await postWalletBalanceDeltaInTransaction(client, {
+      userId,
+      assetCode: fromSymbol,
+      delta: `-${Number(amountIn).toFixed(8)}`,
+      transactionRef: `${swapRef}:${fromSymbol}`,
+      transactionType: 'DEX_SWAP_SETTLEMENT',
+      description: 'DEX swap input asset debit',
+      metadata: { fromSymbol, toSymbol, dex: quote.dex, chain: quote.chain }
+    });
+    await postWalletBalanceDeltaInTransaction(client, {
+      userId,
+      assetCode: toSymbol,
+      delta: amountOutNet.toFixed(8),
+      transactionRef: `${swapRef}:${toSymbol}`,
+      transactionType: 'DEX_SWAP_SETTLEMENT',
+      description: 'DEX swap output asset credit',
+      metadata: { fromSymbol, toSymbol, dex: quote.dex, chain: quote.chain }
+    });
+
+    if (feeOut > 0) {
+      const clearingAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:wallet-clearing',
+        assetCode: toSymbol,
+        accountType: 'CLEARING',
+        metadata: { accountPurpose: 'wallet-balance-adjustment' }
+      });
+      const feeRevenueAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:dex-fee-revenue',
+        assetCode: toSymbol,
+        accountType: 'FEE_REVENUE',
+        metadata: { accountPurpose: 'dex-swap-fees' }
+      });
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `${swapRef}:fee`,
+        transactionType: 'DEX_SWAP_FEE',
+        scope: `ledger:dex-fee:${userId}`,
+        idempotencyKey: `${swapRef}:fee`,
+        description: 'DEX swap fee recognition',
+        metadata: { userId, fromSymbol, toSymbol, feeOut: feeOut.toFixed(8) },
+        entries: [
+          { accountId: clearingAccount.id, side: 'DEBIT', assetCode: toSymbol, amount: feeOut.toFixed(8) },
+          { accountId: feeRevenueAccount.id, side: 'CREDIT', assetCode: toSymbol, amount: feeOut.toFixed(8) }
+        ]
+      });
+    }
+
+    const feeUsdt = toSymbol === 'USDT'
+      ? Number(feeOut.toFixed(2))
+      : Number((feeOut * quote.spotRate).toFixed(2));
+    const { rows: [swap] } = await client.query(
+      `INSERT INTO dex_swaps
+       (user_id, dex, chain, from_symbol, to_symbol, amount_in, amount_out, price, price_impact_bps, fee_usdt, status, note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'COMPLETED', 'Cross-chain DEX settlement with ledger posting')
+       RETURNING *`,
+      [userId, quote.dex, quote.chain, fromSymbol, toSymbol, amountIn, amountOutNet, quote.rate, quote.priceImpactBps, feeUsdt]
+    );
+    await client.query('COMMIT');
+    return swap;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve original error */ }
+    const { rows: [failedSwap] } = await query(
       `INSERT INTO dex_swaps (user_id, dex, chain, from_symbol, to_symbol, amount_in, amount_out, price, price_impact_bps, status, note)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'FAILED', $10) RETURNING *`,
-      [userId, quote.dex, quote.chain, fromSymbol, toSymbol, amountIn, quote.amountOut, quote.rate, quote.priceImpactBps, note]
+      [userId, quote.dex, quote.chain, fromSymbol, toSymbol, amountIn, quote.amountOut, quote.rate, quote.priceImpactBps, err.message]
     );
-    return row;
-  };
-  if (!wallet) {
-    throw new Error('Wallet not found');
+    if (err.message.startsWith('Insufficient ') || err.message.includes('Wallet/ledger mismatch')) {
+      return failedSwap;
+    }
+    throw err;
+  } finally {
+    client.release();
   }
-  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-  const fromKey = fromSymbol === 'USDT' ? 'USDT' : fromSymbol.toLowerCase();
-  const toKey = toSymbol === 'USDT' ? 'USDT' : toSymbol.toLowerCase();
-  if (Number(balances[fromKey] || 0) < amountIn) {
-    await insertFailed(`Insufficient ${fromSymbol} balance`);
-    throw new Error(`Insufficient ${fromSymbol} balance for DEX swap`);
-  }
-  const amountOutNet = Number((quote.amountOut * (1 - DEX_FEE_RATE)).toFixed(8));
-  const feeOut = quote.amountOut * DEX_FEE_RATE;
-  const feeUsdt = toSymbol === 'USDT' ? Number(feeOut.toFixed(2)) : Number((feeOut * quote.spotRate).toFixed(2));
-  await query(
-    `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-    [
-      JSON.stringify({
-        ...balances,
-        [fromKey]: Number((Number(balances[fromKey] || 0) - amountIn).toFixed(8)),
-        [toKey]: Number((Number(balances[toKey] || 0) + amountOutNet).toFixed(8)),
-      }),
-      userId,
-    ]
-  );
-  const { rows: [swap] } = await query(
-    `INSERT INTO dex_swaps (user_id, dex, chain, from_symbol, to_symbol, amount_in, amount_out, price, price_impact_bps, fee_usdt, status, note)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'COMPLETED', 'Cross-chain DEX swap settlement')
-     RETURNING *`,
-    [userId, quote.dex, quote.chain, fromSymbol, toSymbol, amountIn, amountOutNet, quote.rate, quote.priceImpactBps, feeUsdt]
-  );
-  return swap;
 }
 
 // GET /api/v1/dex/rates — best quote per pair, one example amount, all DEXs
@@ -3097,14 +3253,24 @@ app.post('/api/v1/admin/gamification/competitions', auth, isAdmin, async (req, r
 
 // POST /api/v1/admin/gamification/competitions/:id/settle — admin: rank, award points/prizes, mark settled
 app.post('/api/v1/admin/gamification/competitions/:id/settle', auth, isAdmin, async (req, res) => {
+  const client = await pool.connect();
   try {
     const compId = Number(req.params.id);
-    const { rows: crows } = await query(`SELECT * FROM competitions WHERE id = $1`, [compId]);
-    const comp = crows[0];
-    if (!comp) return res.status(404).json({ status: 'error', message: { error: 'Competition not found' } });
-    if (comp.status === 'SETTLED') return res.status(400).json({ status: 'error', message: { error: 'Competition is already settled' } });
+    await client.query('BEGIN');
+    const { rows: [comp] } = await client.query(
+      'SELECT * FROM competitions WHERE id = $1 FOR UPDATE',
+      [compId]
+    );
+    if (!comp) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Competition not found' } });
+    }
+    if (comp.status === 'SETTLED') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Competition is already settled' } });
+    }
 
-    const { rows: winners } = await query(
+    const { rows: winners } = await client.query(
       `SELECT o.user_id, COALESCE(SUM(GREATEST(o.average_price,0)*o.filled_quantity),0)::numeric(24,2) AS volume
        FROM orders o
        WHERE o.status = 'FULLY_FILLED'
@@ -3122,35 +3288,46 @@ app.post('/api/v1/admin/gamification/competitions/:id/settle', auth, isAdmin, as
       const win = winners[i];
       const prize = Number((prizePool * split[i]).toFixed(2));
       const rank = i + 1;
-      await query(
+      await client.query(
         `INSERT INTO competition_entries (competition_id, user_id, volume_usdt, rank, points, status)
          VALUES ($1, $2, $3, $4, $5, 'AWARDED')
          ON CONFLICT (competition_id, user_id) DO UPDATE SET rank = $4, points = $5, status = 'AWARDED', volume_usdt = $3, updated_at = NOW()`,
         [compId, win.user_id, win.volume, rank, points[i]]
       );
-      // Credit prize to USDT balance
-      const { rows: wrows } = await query(`SELECT * FROM wallets WHERE user_id = $1`, [win.user_id]);
-      if (wrows[0]) {
-        const w = wrows[0];
-        const balances = typeof w.balances === 'object' ? w.balances : JSON.parse(w.balances || '{}');
-        balances.USDT = Number((Number(balances.USDT || 0) + prize).toFixed(2));
-        await query(`UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`, [JSON.stringify(balances), win.user_id]);
+      if (prize > 0) {
+        await postWalletBalanceDeltaInTransaction(client, {
+          userId: Number(win.user_id),
+          assetCode: 'USDT',
+          delta: String(prize),
+          transactionRef: `competition-prize:${compId}:${win.user_id}`,
+          transactionType: 'COMPETITION_PRIZE',
+          description: 'Competition prize payout',
+          createdBy: req.user.id,
+          metadata: { competitionId: compId, rank, volumeUsdt: String(win.volume) }
+        });
       }
       if (rank === 1) {
-        await query(`INSERT INTO user_badges (user_id, badge_key) VALUES ($1, 'COMPETITION_WINNER') ON CONFLICT (user_id, badge_key) DO NOTHING`, [win.user_id]);
+        await client.query(
+          `INSERT INTO user_badges (user_id, badge_key) VALUES ($1, 'COMPETITION_WINNER') ON CONFLICT (user_id, badge_key) DO NOTHING`,
+          [win.user_id]
+        );
       }
       awarded.push({ rank, userId: win.user_id, volumeUsdt: Number(win.volume), prizeUsdt: prize, points: points[i] });
     }
 
-    await query(`UPDATE competitions SET status = 'SETTLED', updated_at = NOW() WHERE id = $1`, [compId]);
-    await query(
+    await client.query("UPDATE competitions SET status = 'SETTLED', updated_at = NOW() WHERE id = $1", [compId]);
+    await client.query(
       `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
       [req.user.id, 'COMPETITION_SETTLE', JSON.stringify({ competitionId: compId, name: comp.name, awarded }), req.ip]
     );
-    res.json({ status: 'success', data: { competition: { id: comp.id, name: comp.name, status: 'SETTLED' }, awarded } });
+    await client.query('COMMIT');
+    return res.json({ status: 'success', data: { competition: { id: comp.id, name: comp.name, status: 'SETTLED' }, awarded } });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve settlement error */ }
     console.error('admin competition settle error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to settle competition' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to settle competition' } });
+  } finally {
+    client.release();
   }
 });
 
@@ -3664,6 +3841,9 @@ app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
     let fromCode = null;
     let toCode = null;
     let actingAs = null;
+    let parentWalletOpeningBalance = null;
+    let ledgerSourceSub = null;
+    let ledgerTargetSub = null;
 
     if (action === 'DEPOSIT') {
       const sub = await lockSub(toId);
@@ -3678,11 +3858,13 @@ app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
       const wallet = await lockParentWallet();
       const walletBalances = parseJsonBalances(wallet.balances);
       const parentHave = Number(walletBalances[normalizedCoin] || 0);
+      parentWalletOpeningBalance = String(walletBalances[normalizedCoin] || '0');
+      const subBalances = parseJsonBalances(sub.balances);
+      ledgerTargetSub = { id: sub.id, openingBalance: String(subBalances[normalizedCoin] || '0') };
       if (parentHave < Number(amt)) {
         await client.query('ROLLBACK');
         return res.status(400).json({ status: 'error', message: { error: 'Insufficient parent wallet balance' } });
       }
-      const subBalances = parseJsonBalances(sub.balances);
       await client.query('UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2', [
         JSON.stringify({ ...walletBalances, [normalizedCoin]: Number((parentHave - Number(amt)).toFixed(8)) }),
         req.user.id
@@ -3707,12 +3889,14 @@ app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
       }
       const subBalances = parseJsonBalances(sub.balances);
       const subHas = Number(subBalances[normalizedCoin] || 0);
+      ledgerSourceSub = { id: sub.id, openingBalance: String(subBalances[normalizedCoin] || '0') };
       if (subHas < Number(amt)) {
         await client.query('ROLLBACK');
         return res.status(400).json({ status: 'error', message: { error: 'Insufficient sub-account balance' } });
       }
       const wallet = await lockParentWallet();
       const walletBalances = parseJsonBalances(wallet.balances);
+      parentWalletOpeningBalance = String(walletBalances[normalizedCoin] || '0');
       await client.query('UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2', [
         JSON.stringify({ ...walletBalances, [normalizedCoin]: Number((Number(walletBalances[normalizedCoin] || 0) + Number(amt)).toFixed(8)) }),
         req.user.id
@@ -3752,6 +3936,8 @@ app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
         return res.status(400).json({ status: 'error', message: { error: 'Target sub-account is frozen' } });
       }
       const srcBalances = parseJsonBalances(src.balances);
+      ledgerSourceSub = { id: src.id, openingBalance: String(srcBalances[normalizedCoin] || '0') };
+      ledgerTargetSub = { id: dst.id, openingBalance: String(parseJsonBalances(dst.balances)[normalizedCoin] || '0') };
       const srcHas = Number(srcBalances[normalizedCoin] || 0);
       if (srcHas < Number(amt)) {
         await client.query('ROLLBACK');
@@ -3770,6 +3956,66 @@ app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
       toCode = dst.code;
       actingAs = src.code;
     }
+
+
+    // Post one balanced ledger transaction for the institutional movement.
+    const ledgerEntries = [];
+    if (action === 'DEPOSIT' || action === 'WITHDRAWAL') {
+      const parentAccount = await ensureUserLedgerAccount(client, {
+        userId: req.user.id,
+        assetCode: normalizedCoin,
+        openingBalance: parentWalletOpeningBalance,
+        createdBy: req.user.id
+      });
+      const { rows: [parentLedgerBalance] } = await client.query(
+        `SELECT COALESCE(SUM(CASE WHEN e.entry_side = 'CREDIT' THEN e.amount ELSE -e.amount END), 0)::text AS balance
+         FROM ledger_entries e JOIN ledger_accounts a ON a.id = e.ledger_account_id
+         WHERE a.id = $1 AND e.asset_code = $2`,
+        [parentAccount.id, normalizedCoin]
+      );
+      if (ledgerInternals.toAtomicUnits(String(parentLedgerBalance.balance)) !== ledgerInternals.toAtomicUnits(parentWalletOpeningBalance)) {
+        throw new Error('Parent wallet/ledger mismatch; reconcile before institutional transfer');
+      }
+      const sub = action === 'DEPOSIT' ? ledgerTargetSub : ledgerSourceSub;
+      const subAccount = await ensureInstitutionalSubAccountLedgerAccount(client, {
+        deskId: desk.id,
+        subAccountId: sub.id,
+        assetCode: normalizedCoin,
+        openingBalance: sub.openingBalance,
+        createdBy: req.user.id
+      });
+      ledgerEntries.push(
+        action === 'DEPOSIT'
+          ? { accountId: parentAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amt }
+          : { accountId: subAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amt },
+        action === 'DEPOSIT'
+          ? { accountId: subAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amt }
+          : { accountId: parentAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amt }
+      );
+    } else {
+      const srcAccount = await ensureInstitutionalSubAccountLedgerAccount(client, {
+        deskId: desk.id, subAccountId: ledgerSourceSub.id, assetCode: normalizedCoin,
+        openingBalance: ledgerSourceSub.openingBalance, createdBy: req.user.id
+      });
+      const dstAccount = await ensureInstitutionalSubAccountLedgerAccount(client, {
+        deskId: desk.id, subAccountId: ledgerTargetSub.id, assetCode: normalizedCoin,
+        openingBalance: ledgerTargetSub.openingBalance, createdBy: req.user.id
+      });
+      ledgerEntries.push(
+        { accountId: srcAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amt },
+        { accountId: dstAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amt }
+      );
+    }
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `institutional-transfer:${desk.id}:${crypto.randomUUID()}`,
+      transactionType: 'INSTITUTIONAL_TRANSFER',
+      scope: `ledger:institutional-transfer:${desk.id}`,
+      idempotencyKey: `institutional-transfer:${desk.id}:${crypto.randomUUID()}`,
+      description: `Institutional ${action.toLowerCase()} transfer`,
+      createdBy: req.user.id,
+      metadata: { deskId: desk.id, action, coin: normalizedCoin, amount: amt, fromCode, toCode },
+      entries: ledgerEntries
+    });
 
     const { rows: [xfer] } = await client.query(
       `INSERT INTO institutional_transfers
@@ -6675,11 +6921,19 @@ app.post('/api/v1/margin/transfer', auth, async (req, res) => {
         if (newMarginBal < 0) newMarginBal = 0;
       }
 
-      // Update balances in transaction
-      await client.query(
-        `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-        [JSON.stringify({ ...balances, [normalizedCoin]: newWalletBal }), userId]
-      );
+      // Wallet liability changes and margin collateral state commit with one balanced ledger posting.
+      const ledgerDelta = dir === 'to_margin' ? (-amt).toFixed(8) : amt.toFixed(8);
+      const ledgerWalletBalance = await postWalletBalanceDeltaInTransaction(client, {
+        userId,
+        assetCode: normalizedCoin,
+        delta: ledgerDelta,
+        transactionRef: `margin-transfer:${crypto.randomUUID()}`,
+        transactionType: 'MARGIN_TRANSFER',
+        description: dir === 'to_margin' ? 'Transfer wallet funds into margin collateral' : 'Release margin collateral to wallet',
+        createdBy: userId,
+        metadata: { direction: dir }
+      });
+      newWalletBal = Number(ledgerWalletBalance);
       await client.query(
         `UPDATE margin_accounts SET collateral_balances = $1, updated_at = NOW() WHERE user_id = $2`,
         [JSON.stringify({ ...collatBalances, [normalizedCoin]: newMarginBal }), userId]
@@ -7432,52 +7686,112 @@ function distributeStrategyQuantities(strategy, totalQuantity, sliceCount) {
 async function settleAlgoSlice(order, slice, price) {
   const notionalUsdt = Number((Number(slice.quantity) * price).toFixed(2));
   const feeUsdt = Number((notionalUsdt * ALGO_FEE_RATE).toFixed(2));
-  const coin = order.pair.split('/')[0].toLowerCase();
+  const coin = order.pair.split('/')[0].toUpperCase();
+  const client = await pool.connect();
+  let settled = false;
 
-  const markSliceFailed = (note) =>
-    query(`UPDATE algo_slices SET status = 'FAILED', execution_price = $2, notional_usdt = $3, fee_usdt = $4, note = $5, filled_at = NOW() WHERE id = $1`, [slice.id, price, notionalUsdt, feeUsdt, note]);
-
-  const { rows: [wallet] } = await query('SELECT * FROM wallets WHERE user_id = $1', [order.user_id]);
-  if (!wallet) {
-    await markSliceFailed('Wallet not found');
-    return;
-  }
-
-  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-  if (order.side === 'BUY') {
-    const totalCost = notionalUsdt + feeUsdt;
-    if (Number(balances.USDT || 0) < totalCost) {
-      await markSliceFailed('Insufficient USDT balance');
+  try {
+    await client.query('BEGIN');
+    const { rows: [lockedSlice] } = await client.query(
+      'SELECT id, status, quantity FROM algo_slices WHERE id = $1 FOR UPDATE',
+      [slice.id]
+    );
+    if (!lockedSlice || lockedSlice.status !== 'PENDING') {
+      await client.query('ROLLBACK');
       return;
     }
-    await query(
-      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-      [JSON.stringify({ ...balances, USDT: Number((Number(balances.USDT || 0) - totalCost).toFixed(8)), [coin]: Number((Number(balances[coin] || 0) + Number(slice.quantity)).toFixed(8)) }), order.user_id]
+    const { rows: [lockedOrder] } = await client.query(
+      'SELECT id, user_id, pair, side, filled_quantity, total_quantity, avg_price FROM algo_orders WHERE id = $1 FOR UPDATE',
+      [order.id]
     );
-  } else {
-    if (Number(balances[coin] || 0) < Number(slice.quantity)) {
-      await markSliceFailed(`Insufficient ${coin.toUpperCase()} balance`);
+    if (!lockedOrder || lockedOrder.status !== 'RUNNING') {
+      await client.query('ROLLBACK');
       return;
     }
-    await query(
-      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-      [JSON.stringify({ ...balances, [coin]: Number((Number(balances[coin] || 0) - Number(slice.quantity)).toFixed(8)), USDT: Number((Number(balances.USDT || 0) + notionalUsdt - feeUsdt).toFixed(8)) }), order.user_id]
+
+    const quantityText = Number(lockedSlice.quantity).toFixed(8);
+    if (lockedOrder.side === 'BUY') {
+      const totalCost = (notionalUsdt + feeUsdt).toFixed(8);
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: lockedOrder.user_id,
+        assetCode: 'USDT',
+        delta: `-${totalCost}`,
+        transactionRef: `algo-slice:${lockedSlice.id}:USDT`,
+        transactionType: 'ALGO_SLICE_SETTLEMENT',
+        description: 'TWAP/VWAP buy slice quote-asset debit',
+        metadata: { orderId: lockedOrder.id, sliceId: lockedSlice.id, pair: lockedOrder.pair }
+      });
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: lockedOrder.user_id,
+        assetCode: coin,
+        delta: quantityText,
+        transactionRef: `algo-slice:${lockedSlice.id}:${coin}`,
+        transactionType: 'ALGO_SLICE_SETTLEMENT',
+        description: 'TWAP/VWAP buy slice base-asset credit',
+        metadata: { orderId: lockedOrder.id, sliceId: lockedSlice.id, pair: lockedOrder.pair }
+      });
+    } else {
+      const netProceeds = (notionalUsdt - feeUsdt).toFixed(8);
+      if (Number(netProceeds) <= 0) throw new Error('ALGO fee must be lower than slice notional');
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: lockedOrder.user_id,
+        assetCode: coin,
+        delta: `-${quantityText}`,
+        transactionRef: `algo-slice:${lockedSlice.id}:${coin}`,
+        transactionType: 'ALGO_SLICE_SETTLEMENT',
+        description: 'TWAP/VWAP sell slice base-asset debit',
+        metadata: { orderId: lockedOrder.id, sliceId: lockedSlice.id, pair: lockedOrder.pair }
+      });
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: lockedOrder.user_id,
+        assetCode: 'USDT',
+        delta: netProceeds,
+        transactionRef: `algo-slice:${lockedSlice.id}:USDT`,
+        transactionType: 'ALGO_SLICE_SETTLEMENT',
+        description: 'TWAP/VWAP sell slice quote-asset credit',
+        metadata: { orderId: lockedOrder.id, sliceId: lockedSlice.id, pair: lockedOrder.pair }
+      });
+    }
+
+    await client.query(
+      `UPDATE algo_slices
+       SET status = 'FILLED', execution_price = $2, notional_usdt = $3, fee_usdt = $4, filled_at = NOW()
+       WHERE id = $1`,
+      [lockedSlice.id, price, notionalUsdt, feeUsdt]
     );
+    const newFilled = Number(lockedOrder.filled_quantity) + Number(lockedSlice.quantity);
+    const newAvg = Number(lockedOrder.avg_price || 0) > 0
+      ? Number(((Number(lockedOrder.avg_price) * Number(lockedOrder.filled_quantity) + price * Number(lockedSlice.quantity)) / newFilled).toFixed(8))
+      : price;
+    await client.query(
+      `UPDATE algo_orders
+       SET filled_quantity = $2, total_notional = total_notional + $3, total_fee = total_fee + $4,
+           avg_price = $5, last_slice_at = NOW(), updated_at = NOW()
+       WHERE id = $1`,
+      [lockedOrder.id, newFilled, notionalUsdt, feeUsdt, newAvg]
+    );
+    await client.query('COMMIT');
+    settled = true;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve original error */ }
+    if (/Insufficient .* wallet balance/.test(err.message)) {
+      await query(
+        `UPDATE algo_slices
+         SET status = 'FAILED', execution_price = $2, notional_usdt = $3, fee_usdt = $4,
+             note = $5, filled_at = NOW()
+         WHERE id = $1 AND status = 'PENDING'`,
+        [slice.id, price, notionalUsdt, feeUsdt, err.message]
+      );
+      return;
+    }
+    throw err;
+  } finally {
+    client.release();
   }
 
-  await query(
-    `UPDATE algo_slices SET status = 'FILLED', execution_price = $2, notional_usdt = $3, fee_usdt = $4, filled_at = NOW() WHERE id = $1`,
-    [slice.id, price, notionalUsdt, feeUsdt]
-  );
-  const newFilled = Number(order.filled_quantity) + Number(slice.quantity);
-  const newAvg = Number(order.avg_price || 0) > 0
-    ? Number(((Number(order.avg_price) * Number(order.filled_quantity) + price * Number(slice.quantity)) / newFilled).toFixed(8))
-    : price;
-  await query(
-    `UPDATE algo_orders SET filled_quantity = $2, total_notional = total_notional + $3, total_fee = total_fee + $4, avg_price = $5, last_slice_at = NOW(), updated_at = NOW() WHERE id = $1`,
-    [order.id, newFilled, notionalUsdt, feeUsdt, newAvg]
-  );
-  await creditReferralCommission(order.user_id, order.pair, price, Number(slice.quantity), true);
+  if (settled) {
+    await creditReferralCommission(order.user_id, order.pair, price, Number(slice.quantity), true);
+  }
 }
 
 // POST /api/v1/algo/orders — create a TWAP/VWAP execution plan
@@ -7789,7 +8103,9 @@ async function start() {
     await initializeTransactionLifecycle();
     console.log('✅ Database tables initialized');
   } catch (err) {
-    console.error('⚠️  Table init skipped (already initialized):', err.message);
+    console.error('❌ Database schema initialization failed; refusing to start:', err);
+    process.exit(1);
+    return;
   }
 
   try {
