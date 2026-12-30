@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import pool from '../../database/connections/database.js';
 import { initializeDatabase } from '../../database/migrations/001_init.js';
+import { up as initializeKycCompliance } from '../../database/migrations/003_kyc_compliance.js';
 import { up as initializeLedger } from '../../database/migrations/014_ledger_foundation.js';
 import { up as initializeLifecycle } from '../../database/migrations/015_transaction_lifecycle_hardening.js';
 import { up as initializeCustodyGuardrails } from '../../database/migrations/105_custody_and_agent_guardrails.js';
@@ -16,6 +17,7 @@ import {
 test('PostgreSQL migrations, atomic ledger posting, idempotency and immutability', async () => {
   try {
     await initializeDatabase(pool);
+    await initializeKycCompliance(pool);
     await initializeCompliance(pool);
     await initializeCustodyGuardrails(pool);
     await initializeLedger(pool);
