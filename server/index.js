@@ -8066,6 +8066,69 @@ async function start() {
     }
   }, 5000);
 
+  // Institutional API-key namespace: read-only order snapshots with per-event key revalidation.
+  const institutionalNsp = io.of('/institutional');
+  institutionalNsp.use(async (socket, next) => {
+    try {
+      const credentials = socket.handshake.auth || {};
+      const apiKey = await authenticateApiKeyCredentials({
+        pool,
+        keyId: credentials.apiKeyId,
+        secret: credentials.apiKeySecret,
+        ipAddress: socket.handshake.address
+      });
+      if (!hasApiPermission(apiKey.permissions, 'orders:read')) {
+        return next(new Error('Institutional WebSocket requires orders:read permission'));
+      }
+      socket.apiKey = apiKey;
+      socket.apiKeyCredentials = {
+        keyId: credentials.apiKeyId,
+        secret: credentials.apiKeySecret
+      };
+      socket.userId = apiKey.userId;
+      socket.authType = 'API_KEY';
+      return next();
+    } catch (err) {
+      return next(new Error(err.message || 'Invalid or expired credentials'));
+    }
+  });
+
+  institutionalNsp.on('connection', (socket) => {
+    socket.emit('ready', {
+      channel: 'institutional',
+      authType: socket.authType,
+      permissions: socket.apiKey?.permissions || []
+    });
+
+    socket.on('subscribe-orders', async () => {
+      try {
+        const verified = await authenticateApiKeyCredentials({
+          pool,
+          ...socket.apiKeyCredentials,
+          ipAddress: socket.handshake.address
+        });
+        if (!hasApiPermission(verified.permissions, 'orders:read')) {
+          socket.emit('institutional-error', { code: 'INSUFFICIENT_SCOPE', message: 'orders:read permission is required' });
+          return;
+        }
+        const { rows } = await query(
+          `SELECT id, symbol, side, order_type, price, original_quantity, filled_quantity,
+                  average_price, status, created_at, updated_at
+           FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+          [verified.userId]
+        );
+        socket.emit('orders-snapshot', { orders: rows, generated_at: new Date().toISOString() });
+      } catch (err) {
+        socket.emit('institutional-error', { code: err.statusCode === 429 ? 'RATE_LIMITED' : 'AUTH_FAILED', message: err.message });
+        if (err.statusCode === 401 || err.statusCode === 403) socket.disconnect(true);
+      }
+    });
+
+    socket.on('disconnect', () => {
+      socket.apiKeyCredentials = null;
+    });
+  });
+
   server.listen(port, () => {
     console.log(`🚀 NextGen server running on port ${port}`);
   });
