@@ -2770,46 +2770,84 @@ async function dexQuote(fromSymbol, toSymbol, amountIn, dex) {
 }
 
 async function settleDexSwap(userId, fromSymbol, toSymbol, amountIn, quote) {
-  const { rows: [wallet] } = await query('SELECT * FROM wallets WHERE user_id = $1', [userId]);
-  const insertFailed = async (note) => {
-    const { rows: [row] } = await query(
+  const amountOutNet = Number((quote.amountOut * (1 - DEX_FEE_RATE)).toFixed(8));
+  const feeOut = Number((quote.amountOut * DEX_FEE_RATE).toFixed(8));
+  const client = await pool.connect();
+  const swapRef = `dex-swap:${crypto.randomUUID()}`;
+  try {
+    await client.query('BEGIN');
+    await postWalletBalanceDeltaInTransaction(client, {
+      userId,
+      assetCode: fromSymbol,
+      delta: `-${Number(amountIn).toFixed(8)}`,
+      transactionRef: `${swapRef}:${fromSymbol}`,
+      transactionType: 'DEX_SWAP_SETTLEMENT',
+      description: 'DEX swap input asset debit',
+      metadata: { fromSymbol, toSymbol, dex: quote.dex, chain: quote.chain }
+    });
+    await postWalletBalanceDeltaInTransaction(client, {
+      userId,
+      assetCode: toSymbol,
+      delta: amountOutNet.toFixed(8),
+      transactionRef: `${swapRef}:${toSymbol}`,
+      transactionType: 'DEX_SWAP_SETTLEMENT',
+      description: 'DEX swap output asset credit',
+      metadata: { fromSymbol, toSymbol, dex: quote.dex, chain: quote.chain }
+    });
+
+    if (feeOut > 0) {
+      const clearingAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:wallet-clearing',
+        assetCode: toSymbol,
+        accountType: 'CLEARING',
+        metadata: { accountPurpose: 'wallet-balance-adjustment' }
+      });
+      const feeRevenueAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:dex-fee-revenue',
+        assetCode: toSymbol,
+        accountType: 'FEE_REVENUE',
+        metadata: { accountPurpose: 'dex-swap-fees' }
+      });
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `${swapRef}:fee`,
+        transactionType: 'DEX_SWAP_FEE',
+        scope: `ledger:dex-fee:${userId}`,
+        idempotencyKey: `${swapRef}:fee`,
+        description: 'DEX swap fee recognition',
+        metadata: { userId, fromSymbol, toSymbol, feeOut: feeOut.toFixed(8) },
+        entries: [
+          { accountId: clearingAccount.id, side: 'DEBIT', assetCode: toSymbol, amount: feeOut.toFixed(8) },
+          { accountId: feeRevenueAccount.id, side: 'CREDIT', assetCode: toSymbol, amount: feeOut.toFixed(8) }
+        ]
+      });
+    }
+
+    const feeUsdt = toSymbol === 'USDT'
+      ? Number(feeOut.toFixed(2))
+      : Number((feeOut * quote.spotRate).toFixed(2));
+    const { rows: [swap] } = await client.query(
+      `INSERT INTO dex_swaps
+       (user_id, dex, chain, from_symbol, to_symbol, amount_in, amount_out, price, price_impact_bps, fee_usdt, status, note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'COMPLETED', 'Cross-chain DEX settlement with ledger posting')
+       RETURNING *`,
+      [userId, quote.dex, quote.chain, fromSymbol, toSymbol, amountIn, amountOutNet, quote.rate, quote.priceImpactBps, feeUsdt]
+    );
+    await client.query('COMMIT');
+    return swap;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve original error */ }
+    const { rows: [failedSwap] } = await query(
       `INSERT INTO dex_swaps (user_id, dex, chain, from_symbol, to_symbol, amount_in, amount_out, price, price_impact_bps, status, note)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'FAILED', $10) RETURNING *`,
-      [userId, quote.dex, quote.chain, fromSymbol, toSymbol, amountIn, quote.amountOut, quote.rate, quote.priceImpactBps, note]
+      [userId, quote.dex, quote.chain, fromSymbol, toSymbol, amountIn, quote.amountOut, quote.rate, quote.priceImpactBps, err.message]
     );
-    return row;
-  };
-  if (!wallet) {
-    throw new Error('Wallet not found');
+    if (err.message.startsWith('Insufficient ') || err.message.includes('Wallet/ledger mismatch')) {
+      return failedSwap;
+    }
+    throw err;
+  } finally {
+    client.release();
   }
-  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-  const fromKey = fromSymbol === 'USDT' ? 'USDT' : fromSymbol.toLowerCase();
-  const toKey = toSymbol === 'USDT' ? 'USDT' : toSymbol.toLowerCase();
-  if (Number(balances[fromKey] || 0) < amountIn) {
-    await insertFailed(`Insufficient ${fromSymbol} balance`);
-    throw new Error(`Insufficient ${fromSymbol} balance for DEX swap`);
-  }
-  const amountOutNet = Number((quote.amountOut * (1 - DEX_FEE_RATE)).toFixed(8));
-  const feeOut = quote.amountOut * DEX_FEE_RATE;
-  const feeUsdt = toSymbol === 'USDT' ? Number(feeOut.toFixed(2)) : Number((feeOut * quote.spotRate).toFixed(2));
-  await query(
-    `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-    [
-      JSON.stringify({
-        ...balances,
-        [fromKey]: Number((Number(balances[fromKey] || 0) - amountIn).toFixed(8)),
-        [toKey]: Number((Number(balances[toKey] || 0) + amountOutNet).toFixed(8)),
-      }),
-      userId,
-    ]
-  );
-  const { rows: [swap] } = await query(
-    `INSERT INTO dex_swaps (user_id, dex, chain, from_symbol, to_symbol, amount_in, amount_out, price, price_impact_bps, fee_usdt, status, note)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'COMPLETED', 'Cross-chain DEX swap settlement')
-     RETURNING *`,
-    [userId, quote.dex, quote.chain, fromSymbol, toSymbol, amountIn, amountOutNet, quote.rate, quote.priceImpactBps, feeUsdt]
-  );
-  return swap;
 }
 
 // GET /api/v1/dex/rates — best quote per pair, one example amount, all DEXs
