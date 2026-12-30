@@ -959,21 +959,6 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
     const normalizedCoin = String(coin || '').trim().toUpperCase();
     const amountValue = String(amount ?? '').trim();
     const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
-    const profile = await ensureCustodyProfile(Number(userId));
-    const destination = typeof address === 'string' ? address.trim() : '';
-    const allowlist = Array.isArray(profile.withdrawal_allowlist) ? profile.withdrawal_allowlist : [];
-    if (allowlist.length > 0 && !allowlist.includes(destination)) {
-      return res.status(403).json({ status: 'error', message: { error: 'Destination is not in your custody withdrawal allowlist' } });
-    }
-    const availableAt = new Date(Date.now() + Number(profile.timelock_seconds || 0) * 1000);
-    const policySnapshot = {
-      custody_stage: profile.stage,
-      policy_version: profile.policy_version,
-      allowlist_enforced: allowlist.length > 0,
-      timelock_seconds: Number(profile.timelock_seconds || 0),
-      available_at: availableAt.toISOString()
-    };
-
     if (
       typeof recipient !== 'string'
       || !recipient.trim()
@@ -5991,6 +5976,20 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     const normalizedCoin = String(coin || '').trim().toUpperCase();
     const amountValue = String(amount ?? '').trim();
     const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
+    const profile = await ensureCustodyProfile(Number(userId));
+    const destination = typeof address === 'string' ? address.trim() : '';
+    const allowlist = Array.isArray(profile.withdrawal_allowlist) ? profile.withdrawal_allowlist : [];
+    if (allowlist.length > 0 && !allowlist.includes(destination)) {
+      return res.status(403).json({ status: 'error', message: { error: 'Destination is not in your custody withdrawal allowlist' } });
+    }
+    const availableAt = new Date(Date.now() + Number(profile.timelock_seconds || 0) * 1000);
+    const policySnapshot = {
+      custody_stage: profile.stage,
+      policy_version: profile.policy_version,
+      allowlist_enforced: allowlist.length > 0,
+      timelock_seconds: Number(profile.timelock_seconds || 0),
+      available_at: availableAt.toISOString()
+    };
 
     if (
       !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
