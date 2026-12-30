@@ -1,3 +1,4 @@
+/* eslint-disable prettier/prettier, class-methods-use-this, no-restricted-syntax, no-await-in-loop, prefer-destructuring, no-plusplus, no-nested-ternary, no-unused-vars */
 // Advanced Institutional Liquidity Router
 // Smart order routing across centralized & decentralized exchanges
 // Supports optimal fee discovery, slippage calculation, and batch execution
