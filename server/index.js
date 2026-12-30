@@ -328,35 +328,89 @@ async function creditReferralCommission(userId, pair, price, amount, isTaker) {
 
 // Sweep pending affiliate earnings into the referrer's USDT wallet (payout pipeline)
 async function processAffiliatePayouts(userId) {
-  const profile = await getAffiliateProfile(userId);
-  const pending = Number(profile.pending_earnings_usdt || 0);
-  if (pending < AFFILIATE_PAYOUT_MIN_USDT) {
-    return { paidUsdt: 0, creditedToWallet: false, reason: `Below the ${AFFILIATE_PAYOUT_MIN_USDT} USDT minimum payout threshold` };
-  }
-
-  await query(
-    `UPDATE referral_profiles SET pending_earnings_usdt = 0,
-       lifetime_earnings_usdt = lifetime_earnings_usdt + $1, updated_at = NOW() WHERE user_id = $2`,
-    [pending, userId]
-  );
-  await query(`UPDATE affiliate_commissions SET status = 'PAID' WHERE referrer_id = $1 AND status = 'PENDING'`, [userId]);
-
-  const { rows: [wallet] } = await query('SELECT balances FROM wallets WHERE user_id = $1', [userId]);
-  let credited = false;
-  if (wallet) {
-    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-    await query(
-      `UPDATE wallets SET balances = $1, updated_at = CURRENT_TIMESTAMP WHERE user_id = $2`,
-      [JSON.stringify({ ...balances, USDT: Number((Number(balances.USDT || 0) + pending).toFixed(8)) }), userId]
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [profile] } = await client.query(
+      'SELECT * FROM referral_profiles WHERE user_id = $1 FOR UPDATE',
+      [userId]
     );
-    credited = true;
-  }
+    const pending = Number(profile?.pending_earnings_usdt || 0);
+    if (pending < AFFILIATE_PAYOUT_MIN_USDT) {
+      await client.query('ROLLBACK');
+      return { paidUsdt: 0, creditedToWallet: false, reason: `Below the ${AFFILIATE_PAYOUT_MIN_USDT} USDT minimum payout threshold` };
+    }
 
-  await query(
-    `INSERT INTO affiliate_payouts (user_id, amount_usdt, status, note) VALUES ($1, $2, $3, $4)`,
-    [userId, pending, credited ? 'COMPLETED' : 'FAILED', credited ? null : 'Wallet not found - recorded in ledger only']
-  );
-  return { paidUsdt: pending, creditedToWallet: credited };
+    const { rows: [wallet] } = await client.query(
+      'SELECT balances FROM wallets WHERE user_id = $1 FOR UPDATE',
+      [userId]
+    );
+    if (!wallet) {
+      await client.query('ROLLBACK');
+      return { paidUsdt: 0, creditedToWallet: false, reason: 'Wallet not found; payout remains pending' };
+    }
+
+    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+    const currentUsdt = String(balances.USDT || '0');
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId,
+      assetCode: 'USDT',
+      openingBalance: currentUsdt
+    });
+    const clearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:affiliate-clearing',
+      assetCode: 'USDT',
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'affiliate-payout-clearing' }
+    });
+    const payoutRef = `affiliate-payout:${userId}:${crypto.randomUUID()}`;
+
+    await client.query(
+      `UPDATE wallets
+       SET balances = jsonb_set(COALESCE(balances, '{}'::jsonb), '{USDT}',
+         to_jsonb(COALESCE(NULLIF(balances->>'USDT', '')::numeric, 0) + $1::numeric), TRUE),
+         updated_at = NOW()
+       WHERE user_id = $2`,
+      [String(pending), userId]
+    );
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: payoutRef,
+      transactionType: 'AFFILIATE_PAYOUT',
+      scope: 'ledger:affiliate-payout',
+      idempotencyKey: payoutRef,
+      description: 'Affiliate commission wallet payout',
+      metadata: { userId, amount: String(pending) },
+      entries: [
+        { accountId: clearingAccount.id, side: 'DEBIT', assetCode: 'USDT', amount: String(pending) },
+        { accountId: userLedgerAccount.id, side: 'CREDIT', assetCode: 'USDT', amount: String(pending) }
+      ]
+    });
+
+    await client.query(
+      `UPDATE referral_profiles
+       SET pending_earnings_usdt = pending_earnings_usdt - $1,
+           lifetime_earnings_usdt = lifetime_earnings_usdt + $1, updated_at = NOW()
+       WHERE user_id = $2`,
+      [pending, userId]
+    );
+    await client.query(
+      `UPDATE affiliate_commissions SET status = 'PAID'
+       WHERE referrer_id = $1 AND status = 'PENDING'`,
+      [userId]
+    );
+    await client.query(
+      `INSERT INTO affiliate_payouts (user_id, amount_usdt, status, note)
+       VALUES ($1, $2, 'COMPLETED', $3)`,
+      [userId, pending, `Ledger transaction ${payoutRef}`]
+    );
+    await client.query('COMMIT');
+    return { paidUsdt: pending, creditedToWallet: true, ledgerTransactionRef: payoutRef };
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve original error */ }
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 // ── JWT auth middleware ────────────────────────────────────────────
@@ -7783,7 +7837,9 @@ async function start() {
     await initializeTransactionLifecycle();
     console.log('✅ Database tables initialized');
   } catch (err) {
-    console.error('⚠️  Table init skipped (already initialized):', err.message);
+    console.error('❌ Database schema initialization failed; refusing to start:', err);
+    process.exit(1);
+    return;
   }
 
   try {
