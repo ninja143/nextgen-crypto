@@ -60,20 +60,8 @@ jobs:
       - name: Run AI agent policy tests
         run: npm run test:agent
 
-      - name: Format frontend files
-        run: npx eslint --fix src/pages/ProgressiveCustody.js src/pages/AgentExecution.js src/pages/StrategyAllocations.js src/routes/index.js src/routes/paths.js src/layouts/dashboard/SidebarConfig.js
-
-      - name: Upload formatted frontend files
-        uses: actions/upload-artifact@v4
-        with:
-          name: formatted-ui-${{ github.run_id }}
-          path: |
-            src/pages/ProgressiveCustody.js
-            src/pages/AgentExecution.js
-            src/pages/StrategyAllocations.js
-            src/routes/index.js
-            src/routes/paths.js
-            src/layouts/dashboard/SidebarConfig.js
+      - name: Lint frontend files
+        run: npx eslint src/pages/ProgressiveCustody.js src/pages/AgentExecution.js src/pages/StrategyAllocations.js src/routes/index.js src/routes/paths.js src/layouts/dashboard/SidebarConfig.js
 
       - name: Build frontend
         run: npm run build
