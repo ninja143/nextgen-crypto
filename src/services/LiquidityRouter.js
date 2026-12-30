@@ -87,7 +87,10 @@ class LiquidityRouter {
 
     const filledQuantity = quantity * (1 - impact);
     const feeCost =
-      baseFee + filledQuantity * effectivePrice * LiquidityRouter.getTieredFeeRate(provider, filledQuantity * effectivePrice);
+      baseFee +
+      filledQuantity *
+        effectivePrice *
+        LiquidityRouter.getTieredFeeRate(provider, filledQuantity * effectivePrice);
 
     return {
       provider: provider.name,
@@ -246,19 +249,25 @@ class LiquidityRouter {
           const quote = await this.getQuote(provider, 'BTC', 'BUY', 0.001, 50000);
           const uptime = Date.now() - provider.lastHealthCheck;
           provider.lastHealthCheck = Date.now();
-          return [name, {
-            status: 'healthy',
-            latencyMs: Date.now() - start,
-            lastQuote: quote,
-            uptime
-          }];
+          return [
+            name,
+            {
+              status: 'healthy',
+              latencyMs: Date.now() - start,
+              lastQuote: quote,
+              uptime
+            }
+          ];
         } catch (err) {
           provider.isActive = false;
-          return [name, {
-            status: 'unhealthy',
-            error: err.message,
-            lastHealthCheck: Date.now()
-          }];
+          return [
+            name,
+            {
+              status: 'unhealthy',
+              error: err.message,
+              lastHealthCheck: Date.now()
+            }
+          ];
         }
       })
     );
@@ -285,16 +294,19 @@ class LiquidityRouter {
         const hasSell = symbolOrders.some((order) => order.side === 'SELL');
         const avgSide = hasBuy && hasSell ? 'BUY' : symbolOrders[0].side;
         const route = await this.findOptimalRoute(symbol, avgSide, totalQuantity);
-        return [symbol, {
-          route,
-          individualOrders: symbolOrders.map((order) => ({
-            ...order,
-            status: 'pending',
-            executedQuantity: 0,
-            averagePrice: route.execution.averagePrice,
-            fee: order.quantity * route.execution.averagePrice * 0.0002
-          }))
-        }];
+        return [
+          symbol,
+          {
+            route,
+            individualOrders: symbolOrders.map((order) => ({
+              ...order,
+              status: 'pending',
+              executedQuantity: 0,
+              averagePrice: route.execution.averagePrice,
+              fee: order.quantity * route.execution.averagePrice * 0.0002
+            }))
+          }
+        ];
       })
     );
     const results = Object.fromEntries(resultEntries);
