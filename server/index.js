@@ -6001,7 +6001,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
         message: { error: 'A valid coin and positive amount with up to 8 decimal places are required' },
       });
     }
-    if (typeof address !== 'string' || !address.trim() || address.trim().length > 160 || /\\s/.test(address.trim())) {
+    if (typeof address !== 'string' || !address.trim() || address.trim().length > 160 || /\s/.test(address.trim())) {
       return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal address is required' } });
     }
     if (idempotencyKey && idempotencyKey.length > 128) {
@@ -6027,7 +6027,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     let withdrawal = insertedRows[0];
     if (!withdrawal && idempotencyKey) {
       const { rows: [existing] } = await client.query(
-        `SELECT id, user_id, coin, amount, address, status, created_at, request_hash
+        `SELECT id, user_id, coin, amount, address, status, available_at, withdrawal_policy_snapshot, created_at, request_hash
          FROM transactions
          WHERE user_id = $1 AND type = 'WITHDRAWAL' AND idempotency_key = $2
          FOR UPDATE`,
@@ -6042,7 +6042,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
       if (!withdrawal) throw new Error('Unable to create withdrawal request');
       return res.status(200).json({
         status: 'success',
-        data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, created_at: withdrawal.created_at },
+        data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, available_at: withdrawal.available_at, withdrawal_policy_snapshot: withdrawal.withdrawal_policy_snapshot, created_at: withdrawal.created_at },
       });
     }
 
@@ -6104,13 +6104,13 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     await client.query(
       `INSERT INTO audit_logs (user_id, action, details, created_at)
        VALUES ($1, 'WITHDRAWAL_RESERVED', $2, NOW())`,
-      [userId, JSON.stringify({ withdrawal_id: withdrawal.id, coin: normalizedCoin, amount: amountValue })]
+      [userId, JSON.stringify({ withdrawal_id: withdrawal.id, coin: normalizedCoin, amount: amountValue, available_at: availableAt.toISOString(), policy_version: profile.policy_version, allowlist_enforced: allowlist.length > 0 })]
     );
 
     await client.query('COMMIT');
     return res.status(201).json({
       status: 'success',
-      data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, created_at: withdrawal.created_at },
+      data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, available_at: withdrawal.available_at, withdrawal_policy_snapshot: withdrawal.withdrawal_policy_snapshot, created_at: withdrawal.created_at },
     });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
