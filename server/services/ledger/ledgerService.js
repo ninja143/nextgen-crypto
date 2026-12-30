@@ -243,7 +243,7 @@ export const postWalletBalanceDeltaInTransaction = async (client, {
   description,
   createdBy = null,
   metadata = {}
-}) {
+}) => {
   const asset = String(assetCode || '').trim().toUpperCase();
   const deltaText = String(delta);
   const isCredit = !deltaText.startsWith('-');
