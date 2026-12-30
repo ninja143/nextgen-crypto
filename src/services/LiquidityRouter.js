@@ -98,7 +98,7 @@ class LiquidityRouter {
       impact,
       liquidityDepth: provider.liquidityDepth,
       maxOrderSize: provider.maxOrderSize,
-      feeTier: this.getFeeTier(provider, filledQuantity * effectivePrice),
+      feeTier: LiquidityRouter.getFeeTier(provider, filledQuantity * effectivePrice),
       makerRebate: provider.makerRebate || 0
     };
   }
@@ -229,7 +229,7 @@ class LiquidityRouter {
   }
 
   // Get fee tier label
-  getFeeTier(provider, volume) {
+  static getFeeTier(provider, volume) {
     const rate = LiquidityRouter.getTieredFeeRate(provider, volume);
     if (rate >= 0.003) return 'Standard';
     if (rate >= 0.002) return 'Premium';
@@ -313,6 +313,12 @@ class LiquidityRouter {
     };
   }
 
+  getRiskRecommendation(var99, exposure) {
+    if (var99 > exposure * 0.3) return 'RED';
+    if (var99 > exposure * 0.2) return 'YELLOW';
+    return 'GREEN';
+  }
+
   // Institutional risk analysis
   async riskAnalysis(symbol, quantity, side, leverage = 1) {
     const priceInfo = await this.getCurrentPrice(symbol);
@@ -343,7 +349,7 @@ class LiquidityRouter {
       var99,
       marketRisk,
       riskScore: (var99 / exposure) * 100, // percentage
-      recommendation: var99 > exposure * 0.3 ? 'RED' : var99 > exposure * 0.2 ? 'YELLOW' : 'GREEN',
+      recommendation: this.getRiskRecommendation(var99, exposure),
       lastUpdated: Date.now()
     };
   }
