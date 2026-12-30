@@ -61,13 +61,14 @@ jobs:
         run: npm run test:transparency
 
       - name: Format Phase 2 frontend files
-        run: npx prettier --write src/pages/ExecutionTransparency.js src/pages/ZKPProofOfReserves.js
+        run: npx prettier --write src/layouts/dashboard/SidebarConfig.js src/pages/ExecutionTransparency.js src/pages/ZKPProofOfReserves.js
 
       - name: Upload formatted Phase 2 frontend files
         uses: actions/upload-artifact@v4
         with:
           name: phase-2-formatted-frontend
           path: |
+            src/layouts/dashboard/SidebarConfig.js
             src/pages/ExecutionTransparency.js
             src/pages/ZKPProofOfReserves.js
 
