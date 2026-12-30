@@ -182,11 +182,11 @@ export const up = async (poolArg) => {
 
     await client.query(`
       CREATE OR REPLACE FUNCTION prevent_audit_event_mutation()
-      RETURNS TRIGGER AS $
+      RETURNS TRIGGER AS $$
       BEGIN
         RAISE EXCEPTION 'audit events are immutable';
       END;
-      $ LANGUAGE plpgsql
+      $$ LANGUAGE plpgsql
     `);
     await client.query(`
       DROP TRIGGER IF EXISTS trg_audit_events_immutable ON audit_events
@@ -199,7 +199,7 @@ export const up = async (poolArg) => {
 
     await client.query(`
       CREATE OR REPLACE FUNCTION prevent_ledger_account_identity_mutation()
-      RETURNS TRIGGER AS $
+      RETURNS TRIGGER AS $$
       BEGIN
         IF TG_OP = 'DELETE' THEN
           RAISE EXCEPTION 'ledger accounts cannot be deleted';
@@ -212,7 +212,7 @@ export const up = async (poolArg) => {
         END IF;
         RETURN NEW;
       END;
-      $ LANGUAGE plpgsql
+      $$ LANGUAGE plpgsql
     `);
     await client.query(`
       DROP TRIGGER IF EXISTS trg_ledger_account_identity_immutable ON ledger_accounts
