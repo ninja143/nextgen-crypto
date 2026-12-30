@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Phase 1 · Execution and custody</title>
+<style>
+:root{--ink:#172033;--muted:#667085;--line:#e3e8ef;--bg:#f4f7fb;--blue:#2855c7;--green:#087e63;--amber:#9b5a12}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:36px auto;padding:0 22px}.hero{padding:36px;border-radius:18px;color:white;background:linear-gradient(130deg,#111c35,#284b86)}
+.eyebrow{text-transform:uppercase;letter-spacing:.13em;font-size:12px;color:#c6d5ff;font-weight:700}.hero h1{font-size:32px;line-height:1.2;margin:10px 0}.hero p{max-width:820px;color:#e2eaff;margin:0}
+section{background:white;border:1px solid var(--line);border-radius:14px;padding:24px;margin-top:18px}h2{font-size:20px;margin:0 0 12px}h3{font-size:15px;margin:0 0 7px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}.tile{background:#f8fafc;border:1px solid var(--line);padding:16px;border-radius:10px}.muted{color:var(--muted)}
+.pill{display:inline-block;padding:3px 9px;border-radius:99px;background:#eaf0ff;color:#234db1;font-size:12px;font-weight:700}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;vertical-align:top;padding:11px;border-bottom:1px solid var(--line)}th{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+code{background:#eef2f7;padding:2px 5px;border-radius:4px;font-family:ui-monospace,monospace}
+.callout{border-left:4px solid var(--amber);background:#fffaf2}.safe{border-left-color:var(--green);background:#f2fbf8}
+ul{padding-left:21px;margin-bottom:0}.footer{font-size:12px;color:var(--muted);margin:22px 4px}
+</style>
+</head>
+<body><main>
+<header class="hero">
+<div class="eyebrow">Product delivery · Phase 1</div>
+<h1>Execution channels, smart routing and multisig</h1>
+<p>Build a reliable real-time execution foundation, make venue selection explainable, and add user-controlled multisignature treasury workflows without mixing them with platform custody.</p>
+</header>
+<section>
+<span class="pill">Three feature workstreams</span>
+<h2>Phase 1 scope</h2>
+<div class="grid">
+<div class="tile"><h3>1. Authenticated real-time channels</h3><p class="muted">Market data and private execution updates with scoped subscriptions, JWT authentication, heartbeat, reconnect guidance, backpressure controls and Redis Pub/Sub for multi-instance delivery.</p></div>
+<div class="tile"><h3>2. Smart Order Router v1</h3><p class="muted">Venue adapters, quote freshness and health checks, deterministic routing scores, order idempotency, execution reports and transparent routing explanations.</p></div>
+<div class="tile"><h3>3. Multisig fund management</h3><p class="muted">Safe-compatible proposals, configurable signer threshold, signature collection, execution status and complete audit history, separate from platform-controlled balances.</p></div>
+</div>
+</section>
+<section>
+<h2>Real-time event contract</h2>
+<table><thead><tr><th>Channel</th><th>Events</th><th>Authorization</th></tr></thead><tbody>
+<tr><td><code>/market-data</code></td><td><code>market:subscribe</code>, <code>market:unsubscribe</code>, <code>market:snapshot</code>, <code>market:update</code></td><td>JWT-authenticated; validated symbols; bounded subscriptions</td></tr>
+<tr><td><code>/execution</code></td><td><code>execution:subscribe</code>, <code>execution:report</code>, <code>execution:error</code></td><td>JWT-authenticated; server derives user identity; users only receive their own reports</td></tr>
+<tr><td>Transport</td><td>Socket.IO heartbeat, reconnect/backoff, bounded payload and rate limits</td><td>Token via handshake auth or Authorization header, not query-string logging</td></tr>
+</tbody></table>
+</section>
+<section>
+<h2>Smart routing decision model</h2>
+<ul>
+<li>Normalize quotes and instrument metadata across adapters.</li>
+<li>Reject unhealthy venues and stale or incomplete quotes.</li>
+<li>Score eligible venues using executable price, visible depth, fees, freshness and settlement constraints.</li>
+<li>Persist a routing decision before dispatch and link all venue child orders to one parent request.</li>
+<li>Require a client idempotency key and return the original result for safe retries.</li>
+<li>Provide an execution report with chosen venue, rejected alternatives and the reason for the decision.</li>
+<li>Use mock/sandbox adapters in CI; production venue credentials and live trading remain disabled by default.</li>
+</ul>
+</section>
+<section>
+<h2>Implemented smart router v1</h2>
+<p>The initial router implementation is committed as a deterministic preview engine. It uses two mock venue adapters and one disabled sandbox adapter; it does not connect to a live exchange or submit an order.</p>
+<table><thead><tr><th>Endpoint</th><th>Purpose</th><th>Safety behaviour</th></tr></thead><tbody>
+<tr><td><code>GET /api/v1/liquidity/providers</code></td><td>List adapter mode, fee, capacity and health.</td><td>Sandbox adapter reports disabled until a real adapter and credentials are configured.</td></tr>
+<tr><td><code>POST /api/v1/liquidity/route</code></td><td>Calculate a fresh route preview.</td><td>Returns <code>PREVIEW_ONLY</code>; no execution occurs.</td></tr>
+<tr><td><code>POST /api/v1/liquidity/orders</code></td><td>Persist a preview with a client idempotency key.</td><td>Same key + same request returns the original preview; changed payload is rejected.</td></tr>
+<tr><td><code>GET /api/v1/liquidity/orders/:id</code></td><td>Fetch the user's saved preview.</td><td>Records are scoped to the authenticated user.</td></tr>
+<tr><td><code>GET /api/v1/liquidity/orders/:id/report</code></td><td>Return the decision report as JSON or CSV.</td><td>Report access is user-scoped.</td></tr>
+<tr><td><code>POST /api/v1/liquidity/batch</code></td><td>Create previews for a batch of requests.</td><td>Batch is preview-only; it does not submit orders.</td></tr>
+</tbody></table>
+<p>The router ranks BUY routes by estimated total cost and SELL routes by estimated net proceeds, including venue fees and settlement cost. Unhealthy venues, stale quotes, insufficient depth and venue order-limit violations are excluded. The dashboard now labels the result as a preview, shows alternatives and can download a CSV decision report.</p>
+<p>Persistence is provided by migration <code>101_smart_order_router.js</code> and the <code>router_orders</code> table. Focused routing tests cover BUY/SELL selection, settlement costs, stale quotes, capacity and invalid inputs.</p>
+</section>
+<section>
+<h2>Multisig workflow</h2>
+<table><thead><tr><th>Step</th><th>Behaviour</th><th>Safety rule</th></tr></thead><tbody>
+<tr><td>Proposal</td><td>Create a typed transaction proposal and signer threshold snapshot.</td><td>No wallet transaction is broadcast on proposal creation.</td></tr>
+<tr><td>Signatures</td><td>Collect signer approvals and reject duplicate or unauthorized signers.</td><td>Signer identity is verified; signatures are bound to the exact transaction payload.</td></tr>
+<tr><td>Ready</td><td>Show threshold progress and simulation/validation status.</td><td>Any payload change invalidates collected signatures.</td></tr>
+<tr><td>Execution</td><td>Execute only through the configured Safe-compatible adapter.</td><td>Execution requires explicit user confirmation and records the resulting transaction hash.</td></tr>
+</tbody></table>
+</section>
+<aside class="callout">
+<h2>Explicitly outside Phase 1</h2>
+<p>No autonomous real-money trading, no custody migration, no private-key collection, no proprietary MPC implementation and no unsandboxed external venue execution. Live integrations require credentials, environment approval and a separately reviewed activation gate.</p>
+</aside>
+<aside class="callout safe">
+<h2>Acceptance criteria</h2>
+<ul>
+<li>Unauthorized sockets cannot join market or execution rooms.</li>
+<li>Users cannot subscribe to another user's private execution stream.</li>
+<li>Invalid symbols, oversized payloads and excessive subscription rates are rejected.</li>
+<li>Router tests prove stale/unhealthy venues are excluded and tie-breaking is deterministic.</li>
+<li>Duplicate order requests do not create duplicate parent executions.</li>
+<li>Multisig threshold, signer authorization, signature invalidation and execution-state transitions are tested.</li>
+<li>Feature documentation and UI surfaces explain state, errors and audit history.</li>
+</ul>
+</aside>
+<section>
+<h2>Implemented multisig approval boundary</h2>
+<p>The existing multisig workflow has been hardened so reaching the threshold changes a proposal to <code>READY</code>; it no longer debits the owner's application wallet or reports a blockchain transfer as executed.</p>
+<ul>
+<li>Proposal amount, destination and description are validated and captured in an immutable payload snapshot.</li>
+<li>A SHA-256 payload hash is stored with the proposal and included in audit events.</li>
+<li>Only vault signers can record approvals; duplicate approvals are rejected under a row lock.</li>
+<li>Threshold completion moves the proposal to <code>READY</code> and records the timestamp. Rejection is serialized against approvals.</li>
+<li>Vault details are visible only to the owner or an authorized signer.</li>
+<li>Migration <code>102_multisig_execution_boundary.js</code> adds the ready state and execution metadata fields.</li>
+</ul>
+<p>Current approvals are authenticated application approvals, not cryptographic Safe signatures. The Safe execution adapter, signer key integration and on-chain transaction broadcast are intentionally not configured. No funds move when a proposal becomes READY.</p>
+</section>
+<div class="footer">Engineering implementation note · NextGen Crypto · Phase 1</div>
+</main></body></html>

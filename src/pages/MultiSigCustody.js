@@ -171,7 +171,11 @@ export default function MultiSigCustody() {
     setLoading(true);
     try {
       const res = await axios.post(`/api/v1/multisig/proposals/${id}/sign`);
-      flash(res.data.data.executed ? 'Threshold met — transfer executed' : 'Signature recorded');
+      flash(
+        res.data.data.ready
+          ? 'Threshold met — proposal is ready for Safe-compatible execution. No funds moved.'
+          : 'Approval recorded'
+      );
       await refresh();
     } catch (err) {
       setError(err.response?.data?.message?.error || 'Failed to sign proposal');
@@ -193,12 +197,20 @@ export default function MultiSigCustody() {
     }
   };
 
-  const chipColor = { executed: 'success', pending: 'warning', rejected: 'error', canceled: 'default' };
+  const chipColor = {
+    executed: 'success',
+    ready: 'info',
+    pending: 'warning',
+    rejected: 'error',
+    canceled: 'default',
+    expired: 'default'
+  };
   const statusChip = (s) => <Chip size="small" label={s} color={chipColor[s] || 'default'} />;
 
   const proposalRow = (p, keyPrefix = '') => {
     const sigs = p.signatures || [];
-    const pending = p.status === 'pending';
+    const canApprove = p.status === 'pending';
+    const canReject = ['pending', 'ready'].includes(p.status);
     return (
       <TableRow key={`${keyPrefix}${p.id}`}>
         <TableCell>#{p.id}</TableCell>
@@ -208,26 +220,36 @@ export default function MultiSigCustody() {
         <TableCell>{p.destination || '—'}</TableCell>
         <TableCell>
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-            <Typography variant="body2">{sigs.length} signed</Typography>
+            <Typography variant="body2">{sigs.length} approvals</Typography>
             {statusChip(p.status)}
           </Box>
         </TableCell>
         <TableCell>{p.executed_at ? new Date(p.executed_at).toLocaleString() : '—'}</TableCell>
         <TableCell>
-          {pending && (
+          {(canApprove || canReject) && (
             <Box sx={{ display: 'flex', gap: 1 }}>
-              <Button
-                size="small"
-                variant="outlined"
-                color="warning"
-                disabled={loading}
-                onClick={() => signProposal(p.id)}
-              >
-                Sign
-              </Button>
-              <Button size="small" variant="text" color="error" disabled={loading} onClick={() => rejectProposal(p.id)}>
-                Reject
-              </Button>
+              {canApprove && (
+                <Button
+                  size="small"
+                  variant="outlined"
+                  color="warning"
+                  disabled={loading}
+                  onClick={() => signProposal(p.id)}
+                >
+                  Approve
+                </Button>
+              )}
+              {canReject && (
+                <Button
+                  size="small"
+                  variant="text"
+                  color="error"
+                  disabled={loading}
+                  onClick={() => rejectProposal(p.id)}
+                >
+                  Reject
+                </Button>
+              )}
             </Box>
           )}
         </TableCell>
@@ -236,13 +258,20 @@ export default function MultiSigCustody() {
   };
 
   return (
-    <Page title="Multi-Sig Custody" subtitle="Custody transfers require threshold co-signatures before execution">
+    <Page
+      title="Multi-Sig Custody"
+      subtitle="Signer approvals prepare immutable proposals for Safe-compatible execution"
+    >
       <Box sx={{ mt: 4, mx: 'auto' }}>
         {error && (
           <Alert severity="error" sx={{ mb: 2 }}>
             {error}
           </Alert>
         )}
+        <Alert severity="info" sx={{ mb: 2 }}>
+          Reaching the signer threshold marks a proposal as READY. This phase does not broadcast a blockchain
+          transaction or move wallet funds.
+        </Alert>
         {success && (
           <Alert severity="success" sx={{ mb: 2 }}>
             {success}
