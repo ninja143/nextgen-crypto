@@ -5941,7 +5941,7 @@ app.get('/api/v1/withdrawals', auth, async (req, res) => {
     const userId = req.user.id;
     let { coin, status: statusQuery } = req.query;
 
-    let q = `SELECT id, coin, amount, fee, address, txid, status, created_at FROM transactions WHERE user_id = $1 AND type = 'WITHDRAWAL'`;
+    let q = `SELECT id, coin, amount, fee, address, txid, status, available_at, withdrawal_policy_snapshot, created_at FROM transactions WHERE user_id = $1 AND type = 'WITHDRAWAL'`;
     const params = [userId];
 
     if (coin) {
