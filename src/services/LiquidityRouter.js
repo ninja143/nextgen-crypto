@@ -16,7 +16,7 @@ class LiquidityRouter {
       ...config,
       id: name.toLowerCase(),
       lastHealthCheck: Date.now(),
-      isActive: true,
+      isActive: true
     });
   }
 
@@ -29,12 +29,10 @@ class LiquidityRouter {
     // Collect quotes from all active providers
     const quotes = await Promise.all(
       Array.from(this.providers.values())
-        .filter(p => p.isActive)
-        .map(async provider => {
+        .filter((p) => p.isActive)
+        .map(async (provider) => {
           try {
-            const quote = await this.getQuote(
-              provider, symbol, side, quantity, priceInfo.midPrice
-            );
+            const quote = await this.getQuote(provider, symbol, side, quantity, priceInfo.midPrice);
             return { ...quote, provider: provider.name };
           } catch (err) {
             console.warn(`Provider ${provider.name} quote failed:`, err.message);
@@ -43,13 +41,13 @@ class LiquidityRouter {
         })
     );
 
-    const validQuotes = quotes.filter(q => q !== null);
+    const validQuotes = quotes.filter((q) => q !== null);
     if (validQuotes.length === 0) {
       throw new Error(`No liquidity available for ${symbol}`);
     }
 
     // Score routes based on institutional criteria
-    const scoredRoutes = validQuotes.map(quote => {
+    const scoredRoutes = validQuotes.map((quote) => {
       const score = this.scoreRoute(quote, symbol, quantityUsd, useCase);
       return { ...quote, score };
     });
@@ -73,7 +71,7 @@ class LiquidityRouter {
         providerCount: validQuotes.length,
         bestRouteScore: bestRoute.score,
         slippageBps: bestRoute.slippage * 100,
-        feeCostUsd: bestRoute.feeCost,
+        feeCostUsd: bestRoute.feeCost
       }
     };
   }
@@ -85,12 +83,11 @@ class LiquidityRouter {
     const impact = this.calculateMarketImpact(symbol, quantity, side);
     const slippage = this.calculateSlippage(symbol, quantity, side, impact);
 
-    const effectivePrice = side === 'BUY'
-      ? referencePrice * (1 + slippage)
-      : referencePrice * (1 - slippage);
+    const effectivePrice = side === 'BUY' ? referencePrice * (1 + slippage) : referencePrice * (1 - slippage);
 
     const filledQuantity = quantity * (1 - impact);
-    const feeCost = baseFee + (filledQuantity * effectivePrice * this.getTieredFeeRate(provider, filledQuantity * effectivePrice));
+    const feeCost =
+      baseFee + filledQuantity * effectivePrice * this.getTieredFeeRate(provider, filledQuantity * effectivePrice);
 
     return {
       provider: provider.name,
@@ -102,7 +99,7 @@ class LiquidityRouter {
       liquidityDepth: provider.liquidityDepth,
       maxOrderSize: provider.maxOrderSize,
       feeTier: this.getFeeTier(provider, filledQuantity * effectivePrice),
-      makerRebate: provider.makerRebate || 0,
+      makerRebate: provider.makerRebate || 0
     };
   }
 
@@ -111,7 +108,7 @@ class LiquidityRouter {
     let score = 0;
 
     // Fee optimization (40% weight)
-    const feeScore = Math.max(0, 1 - (route.feeCost / (quantityUsd * 0.003))); // Compare to 0.3% standard
+    const feeScore = Math.max(0, 1 - route.feeCost / (quantityUsd * 0.003)); // Compare to 0.3% standard
     score += feeScore * 0.4;
 
     // Liquidity reliability (25% weight)
@@ -132,7 +129,7 @@ class LiquidityRouter {
   // Calculate actual execution details
   async calculateExecution(route, symbol, originalQuantity) {
     // Simulate execution with slippage
-    const slippageMultiplier = 1 + (route.slippage * 1.2); // 20% buffer for execution risk
+    const slippageMultiplier = 1 + route.slippage * 1.2; // 20% buffer for execution risk
     const executedQuantity = originalQuantity * (1 - route.impact) * slippageMultiplier;
 
     // Calculate fee breakdown
@@ -140,7 +137,7 @@ class LiquidityRouter {
       baseFee: route.feeCost * 0.7,
       volumeFee: route.feeCost * 0.3,
       makerRebate: route.makerRebate || 0,
-      netFee: route.feeCost - (route.makerRebate || 0),
+      netFee: route.feeCost - (route.makerRebate || 0)
     };
 
     return {
@@ -151,7 +148,7 @@ class LiquidityRouter {
       feeBreakdown,
       executionTimeMs: 100 + Math.random() * 400, // simulated
       exchange: route.provider,
-      orderId: `INST_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      orderId: `INST_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
     };
   }
 
@@ -174,7 +171,7 @@ class LiquidityRouter {
       midPrice,
       timestamp: Date.now(),
       volume24h: 1000000 + Math.random() * 2000000,
-      priceChange24h: (Math.random() - 0.5) * 2,
+      priceChange24h: (Math.random() - 0.5) * 2
     };
 
     this.priceCache.set(symbol, priceData);
@@ -199,7 +196,7 @@ class LiquidityRouter {
     const priceInfo = this.priceCache.get(symbol);
     if (!priceInfo) return 0.01; // default 1% impact
 
-    const volume24h = priceInfo.volume24h;
+    const { volume24h } = priceInfo;
     const impact = Math.sqrt((quantity * priceInfo.midPrice) / volume24h) * 0.5;
     return Math.min(impact, 0.1); // cap at 10%
   }
@@ -221,10 +218,10 @@ class LiquidityRouter {
   // Get tiered fee rate based on volume
   getTieredFeeRate(provider, volume) {
     const tiers = provider.feeTiers || [
-      { volume: 0, rate: 0.003 },      // 0.3%
-      { volume: 10000, rate: 0.002 },  // 0.2%
+      { volume: 0, rate: 0.003 }, // 0.3%
+      { volume: 10000, rate: 0.002 }, // 0.2%
       { volume: 50000, rate: 0.0015 }, // 0.15%
-      { volume: 100000, rate: 0.001 }, // 0.1%
+      { volume: 100000, rate: 0.001 } // 0.1%
     ];
 
     for (let i = tiers.length - 1; i >= 0; i--) {
@@ -255,14 +252,14 @@ class LiquidityRouter {
           status: 'healthy',
           latencyMs: Date.now() - start,
           lastQuote: quote,
-          uptime: Date.now() - provider.lastHealthCheck,
+          uptime: Date.now() - provider.lastHealthCheck
         };
         provider.lastHealthCheck = Date.now();
       } catch (err) {
         results[name] = {
           status: 'unhealthy',
           error: err.message,
-          lastHealthCheck: Date.now(),
+          lastHealthCheck: Date.now()
         };
         provider.isActive = false;
       }
@@ -277,7 +274,7 @@ class LiquidityRouter {
 
     // Group orders by symbol for optimal routing
     const bySymbol = {};
-    orders.forEach(order => {
+    orders.forEach((order) => {
       if (!bySymbol[order.symbol]) bySymbol[order.symbol] = [];
       bySymbol[order.symbol].push(order);
     });
@@ -287,8 +284,10 @@ class LiquidityRouter {
     for (const [symbol, symbolOrders] of Object.entries(bySymbol)) {
       // Aggregate quantities for better pricing
       const totalQuantity = symbolOrders.reduce((sum, order) => sum + order.quantity, 0);
-      const avgSide = symbolOrders.some(o => o.side === 'BUY') && symbolOrders.some(o => o.side === 'SELL')
-        ? 'BUY' : symbolOrders[0].side;
+      const avgSide =
+        symbolOrders.some((o) => o.side === 'BUY') && symbolOrders.some((o) => o.side === 'SELL')
+          ? 'BUY'
+          : symbolOrders[0].side;
 
       // Find optimal route for aggregated order
       const route = await this.findOptimalRoute(symbol, avgSide, totalQuantity, 'batch');
@@ -296,12 +295,12 @@ class LiquidityRouter {
       // Execute batch
       results[symbol] = {
         route,
-        individualOrders: symbolOrders.map(order => ({
+        individualOrders: symbolOrders.map((order) => ({
           ...order,
           status: 'pending',
           executedQuantity: 0,
           averagePrice: route.execution.averagePrice,
-          fee: (order.quantity * route.execution.averagePrice * 0.0002), // simplified fee
+          fee: order.quantity * route.execution.averagePrice * 0.0002 // simplified fee
         }))
       };
     }
@@ -313,8 +312,9 @@ class LiquidityRouter {
       results,
       metadata: {
         executionTimeMs: Date.now() - startTime,
-        averageSlippage: Object.values(results).reduce((sum, r) => sum + r.route.execution.slippage, 0) / Object.keys(results).length,
-        totalFee: Object.values(results).reduce((sum, r) => sum + r.route.execution.feeBreakdown.netFee, 0),
+        averageSlippage:
+          Object.values(results).reduce((sum, r) => sum + r.route.execution.slippage, 0) / Object.keys(results).length,
+        totalFee: Object.values(results).reduce((sum, r) => sum + r.route.execution.feeBreakdown.netFee, 0)
       }
     };
   }
@@ -350,7 +350,7 @@ class LiquidityRouter {
       marketRisk,
       riskScore: (var99 / exposure) * 100, // percentage
       recommendation: var99 > exposure * 0.3 ? 'RED' : var99 > exposure * 0.2 ? 'YELLOW' : 'GREEN',
-      lastUpdated: Date.now(),
+      lastUpdated: Date.now()
     };
   }
 }
