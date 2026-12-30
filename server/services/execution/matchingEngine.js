@@ -3,7 +3,7 @@ const UNIT = 10n ** BigInt(SCALE);
 
 const toUnits = (value, field) => {
   const raw = String(value ?? '').trim();
-  if (!/^(0|[1-9]\\d*)(?:\\.(\\d{1,8}))?$/.test(raw)) {
+  if (!/^(0|[1-9]\d*)(?:\.(\d{1,8}))?$/.test(raw)) {
     throw new Error(`${field} must be a positive decimal with at most 8 decimal places`);
   }
   const [whole, fraction = ''] = raw.split('.');
