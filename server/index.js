@@ -827,59 +827,121 @@ async function executeOtcOrder(order) {
   const execPrice = Number(order.limit_price ?? order.reference_price);
   const notionalUsdt = Number((Number(order.quantity) * execPrice).toFixed(2));
   const feeUsdt = Number((notionalUsdt * OTC_FEE_RATE).toFixed(2));
+  const coin = String(order.symbol || '').toUpperCase();
+  const client = await pool.connect();
 
-  const { rows: [wallet] } = await query('SELECT * FROM wallets WHERE user_id = $1', [order.user_id]);
-  if (!wallet) {
-    await query(
-      `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'FAILED', 'Wallet not found']
+  try {
+    await client.query('BEGIN');
+    const { rows: [lockedOrder] } = await client.query(
+      'SELECT id, status FROM otc_orders WHERE id = $1 FOR UPDATE',
+      [order.id]
     );
-    throw new Error('Wallet not found');
-  }
-
-  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-  const coin = order.symbol.toLowerCase();
-  if (order.side === 'BUY') {
-    const totalCost = notionalUsdt + feeUsdt;
-    if (Number(balances.USDT || 0) < totalCost) {
-      await query(
-        `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'FAILED', 'Insufficient USDT balance']
+    if (!lockedOrder) throw new Error('OTC order not found');
+    if (lockedOrder.status !== 'PENDING') {
+      const { rows: [existing] } = await client.query(
+        "SELECT * FROM otc_executions WHERE order_id = $1 AND status = 'COMPLETED' ORDER BY created_at DESC LIMIT 1",
+        [order.id]
       );
-      throw new Error('Insufficient USDT balance for OTC settlement');
+      await client.query('ROLLBACK');
+      if (existing) return existing;
+      throw new Error(`OTC order cannot be settled from status ${lockedOrder.status}`);
     }
-    await query(
-      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-      [JSON.stringify({ ...balances, USDT: Number((Number(balances.USDT || 0) - totalCost).toFixed(8)), [coin]: Number((Number(balances[coin] || 0) + Number(order.quantity)).toFixed(8)) }), order.user_id]
-    );
-  } else {
-    if (Number(balances[coin] || 0) < Number(order.quantity)) {
-      await query(
-        `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'FAILED', `Insufficient ${order.symbol} balance`]
-      );
-      throw new Error(`Insufficient ${order.symbol} balance for OTC settlement`);
-    }
-    await query(
-      `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-      [JSON.stringify({ ...balances, [coin]: Number((Number(balances[coin] || 0) - Number(order.quantity)).toFixed(8)), USDT: Number((Number(balances.USDT || 0) + notionalUsdt - feeUsdt).toFixed(8)) }), order.user_id]
-    );
-  }
 
-  await query(
-    `UPDATE otc_orders SET status = 'FILLED', updated_at = NOW() WHERE id = $1`,
-    [order.id]
-  );
-  const { rows: [execution] } = await query(
-    `INSERT INTO otc_executions (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-     RETURNING *`,
-    [order.id, order.user_id, order.symbol, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, 'COMPLETED', 'Zero-slippage OTC settlement']
-  );
-  return execution;
+    const settlementRef = `otc-order:${order.id}`;
+    if (order.side === 'BUY') {
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: order.user_id,
+        assetCode: 'USDT',
+        delta: `-${(notionalUsdt + feeUsdt).toFixed(8)}`,
+        transactionRef: `${settlementRef}:USDT`,
+        transactionType: 'OTC_SETTLEMENT',
+        description: 'OTC buy quote-asset debit',
+        metadata: { orderId: order.id, symbol: coin }
+      });
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: order.user_id,
+        assetCode: coin,
+        delta: Number(order.quantity).toFixed(8),
+        transactionRef: `${settlementRef}:${coin}`,
+        transactionType: 'OTC_SETTLEMENT',
+        description: 'OTC buy base-asset credit',
+        metadata: { orderId: order.id, symbol: coin }
+      });
+    } else {
+      const netProceeds = (notionalUsdt - feeUsdt).toFixed(8);
+      if (Number(netProceeds) <= 0) throw new Error('OTC fee must be lower than execution notional');
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: order.user_id,
+        assetCode: coin,
+        delta: `-${Number(order.quantity).toFixed(8)}`,
+        transactionRef: `${settlementRef}:${coin}`,
+        transactionType: 'OTC_SETTLEMENT',
+        description: 'OTC sell base-asset debit',
+        metadata: { orderId: order.id, symbol: coin }
+      });
+      await postWalletBalanceDeltaInTransaction(client, {
+        userId: order.user_id,
+        assetCode: 'USDT',
+        delta: netProceeds,
+        transactionRef: `${settlementRef}:USDT`,
+        transactionType: 'OTC_SETTLEMENT',
+        description: 'OTC sell quote-asset credit',
+        metadata: { orderId: order.id, symbol: coin }
+      });
+    }
+
+    if (feeUsdt > 0) {
+      const clearingAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:wallet-clearing',
+        assetCode: 'USDT',
+        accountType: 'CLEARING',
+        metadata: { accountPurpose: 'wallet-balance-adjustment' }
+      });
+      const feeRevenueAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:otc-fee-revenue',
+        assetCode: 'USDT',
+        accountType: 'FEE_REVENUE',
+        metadata: { accountPurpose: 'otc-fees' }
+      });
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `${settlementRef}:fee`,
+        transactionType: 'OTC_SETTLEMENT_FEE',
+        scope: `ledger:otc-fee:${order.user_id}`,
+        idempotencyKey: `${settlementRef}:fee`,
+        description: 'OTC settlement fee recognition',
+        metadata: { orderId: order.id, feeUsdt: feeUsdt.toFixed(8) },
+        entries: [
+          { accountId: clearingAccount.id, side: 'DEBIT', assetCode: 'USDT', amount: feeUsdt.toFixed(8) },
+          { accountId: feeRevenueAccount.id, side: 'CREDIT', assetCode: 'USDT', amount: feeUsdt.toFixed(8) }
+        ]
+      });
+    }
+
+    await client.query(
+      "UPDATE otc_orders SET status = 'FILLED', updated_at = NOW() WHERE id = $1",
+      [order.id]
+    );
+    const { rows: [execution] } = await client.query(
+      `INSERT INTO otc_executions
+       (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'COMPLETED', 'Atomic ledger-backed OTC settlement')
+       RETURNING *`,
+      [order.id, order.user_id, coin, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt]
+    );
+    await client.query('COMMIT');
+    return execution;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve original error */ }
+    await query(
+      `INSERT INTO otc_executions
+       (order_id, user_id, symbol, side, quantity, execution_price, notional_usdt, fee_usdt, status, note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'FAILED', $9)`,
+      [order.id, order.user_id, coin, order.side, order.quantity, execPrice, notionalUsdt, feeUsdt, err.message]
+    );
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 // POST /api/v1/otc/orders — place a block-trade order (reference price captured live)
