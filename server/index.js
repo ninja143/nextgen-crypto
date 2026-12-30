@@ -43,7 +43,7 @@ import { up as initializeSmartOrderRouter } from './database/migrations/101_smar
 import { up as initializeMultisigExecutionBoundary } from './database/migrations/102_multisig_execution_boundary.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
-import { ensureLedgerAccount, ensureUserLedgerAccount, postLedgerTransactionInTransaction, postWalletBalanceDeltaInTransaction } from './services/ledger/ledgerService.js';
+import { ensureLedgerAccount, ensureUserLedgerAccount, ensureInstitutionalSubAccountLedgerAccount, postLedgerTransactionInTransaction, postWalletBalanceDeltaInTransaction } from './services/ledger/ledgerService.js';
 import { ledgerInternals } from './services/ledger/ledgerValidation.js';
 import { up as initializeLedgerFoundation } from './database/migrations/014_ledger_foundation.js';
 import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
@@ -3836,6 +3836,9 @@ app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
     let fromCode = null;
     let toCode = null;
     let actingAs = null;
+    let parentWalletOpeningBalance = null;
+    let ledgerSourceSub = null;
+    let ledgerTargetSub = null;
 
     if (action === 'DEPOSIT') {
       const sub = await lockSub(toId);
@@ -3850,6 +3853,8 @@ app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
       const wallet = await lockParentWallet();
       const walletBalances = parseJsonBalances(wallet.balances);
       const parentHave = Number(walletBalances[normalizedCoin] || 0);
+      parentWalletOpeningBalance = String(walletBalances[normalizedCoin] || '0');
+      ledgerTargetSub = { id: sub.id, openingBalance: String(subBalances[normalizedCoin] || '0') };
       if (parentHave < Number(amt)) {
         await client.query('ROLLBACK');
         return res.status(400).json({ status: 'error', message: { error: 'Insufficient parent wallet balance' } });
@@ -3879,12 +3884,14 @@ app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
       }
       const subBalances = parseJsonBalances(sub.balances);
       const subHas = Number(subBalances[normalizedCoin] || 0);
+      ledgerSourceSub = { id: sub.id, openingBalance: String(subBalances[normalizedCoin] || '0') };
       if (subHas < Number(amt)) {
         await client.query('ROLLBACK');
         return res.status(400).json({ status: 'error', message: { error: 'Insufficient sub-account balance' } });
       }
       const wallet = await lockParentWallet();
       const walletBalances = parseJsonBalances(wallet.balances);
+      parentWalletOpeningBalance = String(walletBalances[normalizedCoin] || '0');
       await client.query('UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2', [
         JSON.stringify({ ...walletBalances, [normalizedCoin]: Number((Number(walletBalances[normalizedCoin] || 0) + Number(amt)).toFixed(8)) }),
         req.user.id
@@ -3924,6 +3931,8 @@ app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
         return res.status(400).json({ status: 'error', message: { error: 'Target sub-account is frozen' } });
       }
       const srcBalances = parseJsonBalances(src.balances);
+      ledgerSourceSub = { id: src.id, openingBalance: String(srcBalances[normalizedCoin] || '0') };
+      ledgerTargetSub = { id: dst.id, openingBalance: String(parseJsonBalances(dst.balances)[normalizedCoin] || '0') };
       const srcHas = Number(srcBalances[normalizedCoin] || 0);
       if (srcHas < Number(amt)) {
         await client.query('ROLLBACK');
@@ -3942,6 +3951,66 @@ app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
       toCode = dst.code;
       actingAs = src.code;
     }
+
+
+    // Post one balanced ledger transaction for the institutional movement.
+    const ledgerEntries = [];
+    if (action === 'DEPOSIT' || action === 'WITHDRAWAL') {
+      const parentAccount = await ensureUserLedgerAccount(client, {
+        userId: req.user.id,
+        assetCode: normalizedCoin,
+        openingBalance: parentWalletOpeningBalance,
+        createdBy: req.user.id
+      });
+      const { rows: [parentLedgerBalance] } = await client.query(
+        `SELECT COALESCE(SUM(CASE WHEN e.entry_side = 'CREDIT' THEN e.amount ELSE -e.amount END), 0)::text AS balance
+         FROM ledger_entries e JOIN ledger_accounts a ON a.id = e.ledger_account_id
+         WHERE a.id = $1 AND e.asset_code = $2`,
+        [parentAccount.id, normalizedCoin]
+      );
+      if (ledgerInternals.toAtomicUnits(String(parentLedgerBalance.balance)) !== ledgerInternals.toAtomicUnits(parentWalletOpeningBalance)) {
+        throw new Error('Parent wallet/ledger mismatch; reconcile before institutional transfer');
+      }
+      const sub = action === 'DEPOSIT' ? ledgerTargetSub : ledgerSourceSub;
+      const subAccount = await ensureInstitutionalSubAccountLedgerAccount(client, {
+        deskId: desk.id,
+        subAccountId: sub.id,
+        assetCode: normalizedCoin,
+        openingBalance: sub.openingBalance,
+        createdBy: req.user.id
+      });
+      ledgerEntries.push(
+        action === 'DEPOSIT'
+          ? { accountId: parentAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amt }
+          : { accountId: subAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amt },
+        action === 'DEPOSIT'
+          ? { accountId: subAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amt }
+          : { accountId: parentAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amt }
+      );
+    } else {
+      const srcAccount = await ensureInstitutionalSubAccountLedgerAccount(client, {
+        deskId: desk.id, subAccountId: ledgerSourceSub.id, assetCode: normalizedCoin,
+        openingBalance: ledgerSourceSub.openingBalance, createdBy: req.user.id
+      });
+      const dstAccount = await ensureInstitutionalSubAccountLedgerAccount(client, {
+        deskId: desk.id, subAccountId: ledgerTargetSub.id, assetCode: normalizedCoin,
+        openingBalance: ledgerTargetSub.openingBalance, createdBy: req.user.id
+      });
+      ledgerEntries.push(
+        { accountId: srcAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amt },
+        { accountId: dstAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amt }
+      );
+    }
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `institutional-transfer:${desk.id}:${crypto.randomUUID()}`,
+      transactionType: 'INSTITUTIONAL_TRANSFER',
+      scope: `ledger:institutional-transfer:${desk.id}`,
+      idempotencyKey: `institutional-transfer:${desk.id}:${crypto.randomUUID()}`,
+      description: `Institutional ${action.toLowerCase()} transfer`,
+      createdBy: req.user.id,
+      metadata: { deskId: desk.id, action, coin: normalizedCoin, amount: amt, fromCode, toCode },
+      entries: ledgerEntries
+    });
 
     const { rows: [xfer] } = await client.query(
       `INSERT INTO institutional_transfers
