@@ -99,7 +99,9 @@ export default function ZKPProofOfReserves() {
     try {
       const res = await axios.post('/api/v1/admin/por/snapshots');
       setProof({ available: true, ...res.data.data });
-      setSuccess(`Snapshot #${res.data.data.snapshot_id} published. Reserve coverage remains ${res.data.data.reserve_status}.`);
+      setSuccess(
+        `Snapshot #${res.data.data.snapshot_id} published. Reserve coverage remains ${res.data.data.reserve_status}.`
+      );
       await Promise.all([fetchMyCommitment(), fetchHistory()]);
     } catch (err) {
       setError(err.message || 'Failed to publish proof snapshot');
@@ -148,8 +150,16 @@ export default function ZKPProofOfReserves() {
   return (
     <Page title="Proof of Reserves" subtitle="Verify liability inclusion proofs and inspect external reserve evidence">
       <Container maxWidth="lg">
-        {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
-        {success && <Alert severity="success" sx={{ mb: 2 }}>{success}</Alert>}
+        {error && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {error}
+          </Alert>
+        )}
+        {success && (
+          <Alert severity="success" sx={{ mb: 2 }}>
+            {success}
+          </Alert>
+        )}
 
         <Card sx={{ mb: 3 }}>
           <CardHeader
@@ -172,37 +182,53 @@ export default function ZKPProofOfReserves() {
           <CardContent>
             {!proof?.available && (
               <Alert severity="warning" sx={{ mb: 2 }}>
-                No snapshot has been published. External reserve coverage is not configured, so this page will not claim solvency.
+                No snapshot has been published. External reserve coverage is not configured, so this page will not claim
+                solvency.
               </Alert>
             )}
             {proof?.available && (
               <>
                 <Alert severity="warning" sx={{ mb: 2 }}>
-                  {proof.coverage_note || 'Merkle inclusion verifies a liability record, not control of external reserves.'}
+                  {proof.coverage_note ||
+                    'Merkle inclusion verifies a liability record, not control of external reserves.'}
                 </Alert>
-                <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 2, mb: 2 }}>
+                <Box
+                  sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 2, mb: 2 }}
+                >
                   <Paper sx={{ p: 2, border: '1px solid', borderColor: 'divider' }}>
-                    <Typography variant="overline" color="text.secondary">Reserve Evidence</Typography>
+                    <Typography variant="overline" color="text.secondary">
+                      Reserve Evidence
+                    </Typography>
                     <Typography variant="h6">{proof.reserve_status || 'UNVERIFIED'}</Typography>
                   </Paper>
                   <Paper sx={{ p: 2, border: '1px solid', borderColor: 'divider' }}>
-                    <Typography variant="overline" color="text.secondary">Solvency Status</Typography>
+                    <Typography variant="overline" color="text.secondary">
+                      Solvency Status
+                    </Typography>
                     <Typography variant="h6">{proof.solvency_status || 'INCOMPLETE'}</Typography>
                   </Paper>
                   <Paper sx={{ p: 2, border: '1px solid', borderColor: 'divider' }}>
-                    <Typography variant="overline" color="text.secondary">Users Included</Typography>
+                    <Typography variant="overline" color="text.secondary">
+                      Users Included
+                    </Typography>
                     <Typography variant="h6">{proof.user_count ?? 0}</Typography>
                   </Paper>
                 </Box>
-                <Typography variant="subtitle2" color="text.secondary">Merkle Root</Typography>
+                <Typography variant="subtitle2" color="text.secondary">
+                  Merkle Root
+                </Typography>
                 <Typography variant="body2" fontFamily="monospace" sx={{ wordBreak: 'break-all', mb: 2 }}>
                   {proof.merkle_root || '—'}
                 </Typography>
-                <Typography variant="subtitle2" color="text.secondary">Snapshot SHA-256 Checksum</Typography>
+                <Typography variant="subtitle2" color="text.secondary">
+                  Snapshot SHA-256 Checksum
+                </Typography>
                 <Typography variant="body2" fontFamily="monospace" sx={{ wordBreak: 'break-all', mb: 2 }}>
                   {proof.snapshot_checksum || '—'}
                 </Typography>
-                <Typography variant="subtitle2" sx={{ mb: 1 }}>Asset-by-asset totals</Typography>
+                <Typography variant="subtitle2" sx={{ mb: 1 }}>
+                  Asset-by-asset totals
+                </Typography>
                 <TableContainer>
                   <Table size="small">
                     <TableHead>
@@ -214,17 +240,23 @@ export default function ZKPProofOfReserves() {
                       </TableRow>
                     </TableHead>
                     <TableBody>
-                      {Array.from(new Set([
-                        ...Object.keys(proof.liability_totals || {}),
-                        ...Object.keys(proof.reserve_totals || {})
-                      ])).sort().map((asset) => (
-                        <TableRow key={asset}>
-                          <TableCell>{asset}</TableCell>
-                          <TableCell align="right">{proof.liability_totals?.[asset] ?? '0'}</TableCell>
-                          <TableCell align="right">{proof.reserve_totals?.[asset] ?? 'Not observed'}</TableCell>
-                          <TableCell>{proof.reserve_totals?.[asset] != null ? 'Partial observation' : 'Not verified'}</TableCell>
-                        </TableRow>
-                      ))}
+                      {Array.from(
+                        new Set([
+                          ...Object.keys(proof.liability_totals || {}),
+                          ...Object.keys(proof.reserve_totals || {})
+                        ])
+                      )
+                        .sort()
+                        .map((asset) => (
+                          <TableRow key={asset}>
+                            <TableCell>{asset}</TableCell>
+                            <TableCell align="right">{proof.liability_totals?.[asset] ?? '0'}</TableCell>
+                            <TableCell align="right">{proof.reserve_totals?.[asset] ?? 'Not observed'}</TableCell>
+                            <TableCell>
+                              {proof.reserve_totals?.[asset] != null ? 'Partial observation' : 'Not verified'}
+                            </TableCell>
+                          </TableRow>
+                        ))}
                     </TableBody>
                   </Table>
                 </TableContainer>
@@ -232,11 +264,7 @@ export default function ZKPProofOfReserves() {
                   <Typography variant="caption" color="text.secondary">
                     Generated: {proof.generated_at ? new Date(proof.generated_at).toLocaleString() : '—'}
                   </Typography>
-                  <Button
-                    size="small"
-                    variant="outlined"
-                    onClick={downloadPublicArtifact}
-                  >
+                  <Button size="small" variant="outlined" onClick={downloadPublicArtifact}>
                     Download public JSON artifact
                   </Button>
                 </Box>
@@ -251,17 +279,27 @@ export default function ZKPProofOfReserves() {
             {loading && <Typography>Loading your proof…</Typography>}
             {!loading && commitment && (
               <Box>
-                <Typography variant="subtitle2" color="text.secondary">Snapshot</Typography>
-                <Typography variant="body2" sx={{ mb: 1 }}>#{commitment.snapshot_id}</Typography>
-                <Typography variant="subtitle2" color="text.secondary">Your asset balance vector</Typography>
+                <Typography variant="subtitle2" color="text.secondary">
+                  Snapshot
+                </Typography>
+                <Typography variant="body2" sx={{ mb: 1 }}>
+                  #{commitment.snapshot_id}
+                </Typography>
+                <Typography variant="subtitle2" color="text.secondary">
+                  Your asset balance vector
+                </Typography>
                 <Typography variant="body2" fontFamily="monospace" sx={{ whiteSpace: 'pre-wrap', mb: 2 }}>
                   {JSON.stringify(commitment.balance_vector, null, 2)}
                 </Typography>
-                <Typography variant="subtitle2" color="text.secondary">Commitment leaf</Typography>
+                <Typography variant="subtitle2" color="text.secondary">
+                  Commitment leaf
+                </Typography>
                 <Typography variant="body2" fontFamily="monospace" sx={{ wordBreak: 'break-all', mb: 2 }}>
                   {commitment.commitment}
                 </Typography>
-                <Typography variant="subtitle2" color="text.secondary">Merkle root</Typography>
+                <Typography variant="subtitle2" color="text.secondary">
+                  Merkle root
+                </Typography>
                 <Typography variant="body2" fontFamily="monospace" sx={{ wordBreak: 'break-all', mb: 2 }}>
                   {commitment.merkle_root}
                 </Typography>
@@ -271,7 +309,10 @@ export default function ZKPProofOfReserves() {
                 <TableContainer>
                   <Table size="small">
                     <TableHead>
-                      <TableRow><TableCell>Sibling hash</TableCell><TableCell>Position</TableCell></TableRow>
+                      <TableRow>
+                        <TableCell>Sibling hash</TableCell>
+                        <TableCell>Position</TableCell>
+                      </TableRow>
                     </TableHead>
                     <TableBody>
                       {(commitment.proof || []).map((item, index) => (
@@ -285,20 +326,32 @@ export default function ZKPProofOfReserves() {
                 </TableContainer>
                 {verification && (
                   <Alert severity={verification.valid ? 'success' : 'error'} sx={{ mt: 2 }}>
-                    {verification.valid ? 'Inclusion proof verified against the published Merkle root.' : 'Proof verification failed.'}
+                    {verification.valid
+                      ? 'Inclusion proof verified against the published Merkle root.'
+                      : 'Proof verification failed.'}
                   </Alert>
                 )}
                 <Box sx={{ mt: 2, display: 'flex', gap: 1, flexWrap: 'wrap' }}>
-                  <Button variant="outlined" onClick={fetchMyCommitment}>Refresh proof</Button>
-                  <Button variant="contained" onClick={verifyProof} disabled={!commitment}>Verify inclusion</Button>
-                  <Button variant="outlined" onClick={downloadMyProof}>Download proof JSON</Button>
+                  <Button variant="outlined" onClick={fetchMyCommitment}>
+                    Refresh proof
+                  </Button>
+                  <Button variant="contained" onClick={verifyProof} disabled={!commitment}>
+                    Verify inclusion
+                  </Button>
+                  <Button variant="outlined" onClick={downloadMyProof}>
+                    Download proof JSON
+                  </Button>
                 </Box>
               </Box>
             )}
             {!loading && !commitment && (
               <Box textAlign="center" sx={{ py: 3 }}>
-                <Typography color="text.secondary">No user proof is available for the latest published snapshot.</Typography>
-                <Button variant="outlined" onClick={fetchMyCommitment} sx={{ mt: 1 }}>Load my proof</Button>
+                <Typography color="text.secondary">
+                  No user proof is available for the latest published snapshot.
+                </Typography>
+                <Button variant="outlined" onClick={fetchMyCommitment} sx={{ mt: 1 }}>
+                  Load my proof
+                </Button>
               </Box>
             )}
           </CardContent>
