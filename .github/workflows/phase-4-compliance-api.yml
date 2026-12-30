@@ -1,4 +1,5 @@
 name: Phase 4 Compliance and Institutional API
+# Revalidated after prior phase integration
 
 on:
   pull_request:
