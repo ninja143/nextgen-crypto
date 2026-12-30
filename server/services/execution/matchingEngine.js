@@ -34,7 +34,7 @@ export const normalizeOrder = (order) => {
   if (!['LIMIT', 'MARKET'].includes(type)) throw new Error('Only LIMIT and MARKET orders are supported by the core matcher');
   if (!['GTC', 'IOC', 'FOK'].includes(timeInForce)) throw new Error('Unsupported time-in-force');
   if (!order.id || !order.userId || !order.pair) throw new Error('Order id, userId and pair are required');
-  const quantityUnits = toUnits(order.quantity, 'quantity');
+  const quantityUnits = toUnits(order.remainingQuantity ?? order.quantity, 'quantity');
   const priceUnits = type === 'LIMIT' ? toUnits(order.price, 'price') : null;
   return {
     ...order,
