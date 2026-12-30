@@ -234,7 +234,7 @@ export const postLedgerTransaction = async (input, poolArg = null) => {
 
 
 /** Apply a wallet delta and balanced ledger posting inside a caller-owned transaction. */
-export const postWalletBalanceDeltaInTransaction(client, {
+export const postWalletBalanceDeltaInTransaction = async (client, {
   userId,
   assetCode,
   delta,
