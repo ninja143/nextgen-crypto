@@ -3248,14 +3248,24 @@ app.post('/api/v1/admin/gamification/competitions', auth, isAdmin, async (req, r
 
 // POST /api/v1/admin/gamification/competitions/:id/settle — admin: rank, award points/prizes, mark settled
 app.post('/api/v1/admin/gamification/competitions/:id/settle', auth, isAdmin, async (req, res) => {
+  const client = await pool.connect();
   try {
     const compId = Number(req.params.id);
-    const { rows: crows } = await query(`SELECT * FROM competitions WHERE id = $1`, [compId]);
-    const comp = crows[0];
-    if (!comp) return res.status(404).json({ status: 'error', message: { error: 'Competition not found' } });
-    if (comp.status === 'SETTLED') return res.status(400).json({ status: 'error', message: { error: 'Competition is already settled' } });
+    await client.query('BEGIN');
+    const { rows: [comp] } = await client.query(
+      'SELECT * FROM competitions WHERE id = $1 FOR UPDATE',
+      [compId]
+    );
+    if (!comp) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Competition not found' } });
+    }
+    if (comp.status === 'SETTLED') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Competition is already settled' } });
+    }
 
-    const { rows: winners } = await query(
+    const { rows: winners } = await client.query(
       `SELECT o.user_id, COALESCE(SUM(GREATEST(o.average_price,0)*o.filled_quantity),0)::numeric(24,2) AS volume
        FROM orders o
        WHERE o.status = 'FULLY_FILLED'
@@ -3273,35 +3283,46 @@ app.post('/api/v1/admin/gamification/competitions/:id/settle', auth, isAdmin, as
       const win = winners[i];
       const prize = Number((prizePool * split[i]).toFixed(2));
       const rank = i + 1;
-      await query(
+      await client.query(
         `INSERT INTO competition_entries (competition_id, user_id, volume_usdt, rank, points, status)
          VALUES ($1, $2, $3, $4, $5, 'AWARDED')
          ON CONFLICT (competition_id, user_id) DO UPDATE SET rank = $4, points = $5, status = 'AWARDED', volume_usdt = $3, updated_at = NOW()`,
         [compId, win.user_id, win.volume, rank, points[i]]
       );
-      // Credit prize to USDT balance
-      const { rows: wrows } = await query(`SELECT * FROM wallets WHERE user_id = $1`, [win.user_id]);
-      if (wrows[0]) {
-        const w = wrows[0];
-        const balances = typeof w.balances === 'object' ? w.balances : JSON.parse(w.balances || '{}');
-        balances.USDT = Number((Number(balances.USDT || 0) + prize).toFixed(2));
-        await query(`UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`, [JSON.stringify(balances), win.user_id]);
+      if (prize > 0) {
+        await postWalletBalanceDeltaInTransaction(client, {
+          userId: Number(win.user_id),
+          assetCode: 'USDT',
+          delta: String(prize),
+          transactionRef: `competition-prize:${compId}:${win.user_id}`,
+          transactionType: 'COMPETITION_PRIZE',
+          description: 'Competition prize payout',
+          createdBy: req.user.id,
+          metadata: { competitionId: compId, rank, volumeUsdt: String(win.volume) }
+        });
       }
       if (rank === 1) {
-        await query(`INSERT INTO user_badges (user_id, badge_key) VALUES ($1, 'COMPETITION_WINNER') ON CONFLICT (user_id, badge_key) DO NOTHING`, [win.user_id]);
+        await client.query(
+          `INSERT INTO user_badges (user_id, badge_key) VALUES ($1, 'COMPETITION_WINNER') ON CONFLICT (user_id, badge_key) DO NOTHING`,
+          [win.user_id]
+        );
       }
       awarded.push({ rank, userId: win.user_id, volumeUsdt: Number(win.volume), prizeUsdt: prize, points: points[i] });
     }
 
-    await query(`UPDATE competitions SET status = 'SETTLED', updated_at = NOW() WHERE id = $1`, [compId]);
-    await query(
+    await client.query("UPDATE competitions SET status = 'SETTLED', updated_at = NOW() WHERE id = $1", [compId]);
+    await client.query(
       `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
       [req.user.id, 'COMPETITION_SETTLE', JSON.stringify({ competitionId: compId, name: comp.name, awarded }), req.ip]
     );
-    res.json({ status: 'success', data: { competition: { id: comp.id, name: comp.name, status: 'SETTLED' }, awarded } });
+    await client.query('COMMIT');
+    return res.json({ status: 'success', data: { competition: { id: comp.id, name: comp.name, status: 'SETTLED' }, awarded } });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* preserve settlement error */ }
     console.error('admin competition settle error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to settle competition' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to settle competition' } });
+  } finally {
+    client.release();
   }
 });
 
