@@ -9,7 +9,8 @@ import { up as initializeCustodyGuardrails } from '../../database/migrations/105
 import { up as initializeCompliance } from '../../database/migrations/106_compliance_and_api_keys.js';
 import {
   ensureUserLedgerAccount,
-  postLedgerTransactionInTransaction
+  postLedgerTransactionInTransaction,
+  postWalletBalanceDeltaInTransaction
 } from './ledgerService.js';
 
 test('PostgreSQL migrations, atomic ledger posting, idempotency and immutability', async () => {
@@ -156,6 +157,73 @@ test('PostgreSQL migrations, atomic ledger posting, idempotency and immutability
       () => pool.query('UPDATE ledger_accounts SET account_code = $1 WHERE id = $2', ['changed-account', firstAccount.id]),
       /ledger account identity is immutable/
     );
+
+    // Wallet deltas must update the wallet and ledger atomically in both directions.
+    const walletUserId = (await pool.query(
+      `INSERT INTO users (name, email, password)
+       VALUES ('Wallet Delta Integration', $1, 'test-password') RETURNING id`,
+      [`wallet-delta-${crypto.randomUUID()}@example.test`]
+    )).rows[0].id;
+    await pool.query(
+      `INSERT INTO wallets (user_id, balances) VALUES ($1, '{"USDT":25}'::jsonb)`,
+      [walletUserId]
+    );
+    const deltaClient = await pool.connect();
+    try {
+      await deltaClient.query('BEGIN');
+      await postWalletBalanceDeltaInTransaction(deltaClient, {
+        userId: walletUserId,
+        assetCode: 'USDT',
+        delta: '-5.00000000',
+        transactionRef: `wallet-delta-debit:${crypto.randomUUID()}`,
+        transactionType: 'WALLET_ADJUSTMENT',
+        description: 'Integration debit'
+      });
+      await postWalletBalanceDeltaInTransaction(deltaClient, {
+        userId: walletUserId,
+        assetCode: 'USDT',
+        delta: '2.00000000',
+        transactionRef: `wallet-delta-credit:${crypto.randomUUID()}`,
+        transactionType: 'WALLET_ADJUSTMENT',
+        description: 'Integration credit'
+      });
+      await deltaClient.query('COMMIT');
+    } catch (err) {
+      try { await deltaClient.query('ROLLBACK'); } catch { /* preserve original failure */ }
+      throw err;
+    } finally {
+      deltaClient.release();
+    }
+    const { rows: [walletAfterDelta] } = await pool.query(
+      'SELECT balances->>\'USDT\' AS usdt FROM wallets WHERE user_id = $1',
+      [walletUserId]
+    );
+    assert.equal(walletAfterDelta.usdt, '22');
+    const { rows: [ledgerAfterDelta] } = await pool.query(
+      `SELECT SUM(CASE WHEN e.entry_side = 'CREDIT' THEN e.amount ELSE -e.amount END)::text AS balance
+       FROM ledger_accounts a JOIN ledger_entries e ON e.ledger_account_id = a.id
+       WHERE a.user_id = $1 AND a.asset_code = 'USDT'`,
+      [walletUserId]
+    );
+    assert.equal(ledgerAfterDelta.balance, '22.000000000000000000');
+    const negativeClient = await pool.connect();
+    try {
+      await negativeClient.query('BEGIN');
+      await assert.rejects(
+        () => postWalletBalanceDeltaInTransaction(negativeClient, {
+          userId: walletUserId,
+          assetCode: 'USDT',
+          delta: '-23.00000000',
+          transactionRef: `wallet-delta-overdraw:${crypto.randomUUID()}`,
+          transactionType: 'WALLET_ADJUSTMENT',
+          description: 'Must reject overdraw'
+        }),
+        /Insufficient USDT wallet balance/
+      );
+      await negativeClient.query('ROLLBACK');
+    } finally {
+      negativeClient.release();
+    }
 
     const triggerClient = await pool.connect();
     try {
