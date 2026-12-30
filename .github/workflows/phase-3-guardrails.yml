@@ -1,0 +1,68 @@
+name: Phase 3 Custody and Agent Guardrails
+# Revalidated after prior phase integration
+
+on:
+  pull_request:
+    branches:
+      - release/dev
+    paths:
+      - 'server/services/agents/**'
+      - 'server/database/migrations/105_custody_and_agent_guardrails.js'
+      - 'server/index.js'
+      - 'src/pages/ProgressiveCustody.js'
+      - 'src/pages/AgentExecution.js'
+      - 'src/pages/StrategyAllocations.js'
+      - 'src/routes/**'
+      - 'src/layouts/dashboard/SidebarConfig.js'
+      - 'package.json'
+      - '.github/workflows/phase-3-guardrails.yml'
+  push:
+    branches:
+      - feature/phase-3-custody-ai
+    paths:
+      - 'server/services/agents/**'
+      - 'server/database/migrations/105_custody_and_agent_guardrails.js'
+      - 'server/index.js'
+      - 'src/pages/ProgressiveCustody.js'
+      - 'src/pages/AgentExecution.js'
+      - 'src/pages/StrategyAllocations.js'
+      - 'src/routes/**'
+      - 'src/layouts/dashboard/SidebarConfig.js'
+      - 'package.json'
+      - '.github/workflows/phase-3-guardrails.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  phase-3-validation:
+    name: Phase 3 backend and frontend validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install project dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Check backend JavaScript syntax
+        run: |
+          node --check server/index.js
+          node --check server/database/migrations/105_custody_and_agent_guardrails.js
+          node --check server/services/agents/intentPolicy.js
+          node --check server/services/agents/intentPolicy.test.js
+
+      - name: Run AI agent policy tests
+        run: npm run test:agent
+
+      - name: Lint frontend files
+        run: npx eslint src/pages/ProgressiveCustody.js src/pages/AgentExecution.js src/pages/StrategyAllocations.js src/routes/index.js src/routes/paths.js src/layouts/dashboard/SidebarConfig.js
+
+      - name: Build frontend
+        run: npm run build

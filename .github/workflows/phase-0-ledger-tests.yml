@@ -1,0 +1,78 @@
+name: Phase 0 Ledger Validation
+
+on:
+  pull_request:
+    branches:
+      - release/dev
+    paths:
+      - 'server/services/ledger/**'
+      - 'server/database/migrations/014_ledger_foundation.js'
+      - 'server/database/migrations/015_transaction_lifecycle_hardening.js'
+      - 'server/index.js'
+      - 'server/database/migrations/015_transaction_lifecycle_hardening.js'
+      - 'server/index.js'
+      - 'package.json'
+      - '.github/workflows/phase-0-ledger-tests.yml'
+  push:
+    branches:
+      - feature/phase-0-foundation
+    paths:
+      - 'server/services/ledger/**'
+      - 'server/database/migrations/014_ledger_foundation.js'
+      - 'package.json'
+      - '.github/workflows/phase-0-ledger-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  ledger-validation:
+    name: Ledger validation unit tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: nextgen_crypto
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d nextgen_crypto"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: nextgen_crypto
+      DB_ADMIN_NAME: postgres
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Check changed backend JavaScript syntax
+        run: |
+          node --check server/index.js
+          node --check server/database/migrations/014_ledger_foundation.js
+          node --check server/database/migrations/015_transaction_lifecycle_hardening.js
+          node --check server/services/ledger/ledgerService.js
+          node --check server/services/ledger/ledgerValidation.js
+          node --check server/services/ledger/ledgerIntegration.test.js
+
+      - name: Run ledger validation tests
+        run: npm run test:ledger
+
+      - name: Run PostgreSQL ledger integration tests
+        run: npm run test:ledger:integration
