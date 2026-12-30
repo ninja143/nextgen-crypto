@@ -4185,6 +4185,13 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(404).json({ status: 'error', message: { error: 'Pending withdrawal not found' } });
     }
+    if (withdrawal.available_at && new Date(withdrawal.available_at) > new Date()) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        status: 'error',
+        message: { error: 'Withdrawal timelock has not elapsed', available_at: withdrawal.available_at }
+      });
+    }
 
     const fundsReserved = withdrawal.metadata?.funds_reserved === true;
     if (!fundsReserved) {
@@ -5995,7 +6002,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
         message: { error: 'A valid coin and positive amount with up to 8 decimal places are required' },
       });
     }
-    if (!address || typeof address !== 'string' || address.trim().length > 255) {
+    if (typeof address !== 'string' || !address.trim() || address.trim().length > 160 || /\\s/.test(address.trim())) {
       return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal address is required' } });
     }
     if (idempotencyKey && idempotencyKey.length > 128) {
