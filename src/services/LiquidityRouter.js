@@ -88,9 +88,7 @@ class LiquidityRouter {
     const filledQuantity = quantity * (1 - impact);
     const feeCost =
       baseFee +
-      filledQuantity *
-        effectivePrice *
-        LiquidityRouter.getTieredFeeRate(provider, filledQuantity * effectivePrice);
+      filledQuantity * effectivePrice * LiquidityRouter.getTieredFeeRate(provider, filledQuantity * effectivePrice);
 
     return {
       provider: provider.name,
