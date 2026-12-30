@@ -64,7 +64,8 @@ export const matchOrder = ({ incomingOrder, restingOrders = [] }) => {
     .filter((order) => order.pair === incoming.pair && order.side === oppositeSide && order.remainingUnits > 0n)
     .sort(comparePriority(oppositeSide));
 
-  const available = book.reduce((sum, order) => sum + order.remainingUnits, 0n);
+  const executableBook = book.filter((order) => crosses(incoming, order));
+  const available = executableBook.reduce((sum, order) => sum + order.remainingUnits, 0n);
   if (incoming.timeInForce === 'FOK' && available < incoming.quantityUnits) {
     return {
       orderId: incoming.id,
@@ -75,18 +76,19 @@ export const matchOrder = ({ incomingOrder, restingOrders = [] }) => {
     };
   }
 
+  if (executableBook.some((maker) => maker.userId === incoming.userId)) {
+    return {
+      orderId: incoming.id,
+      status: 'REJECTED',
+      reason: 'SELF_TRADE_PREVENTION',
+      fills: [],
+      remainingQuantity: fromUnits(incoming.quantityUnits)
+    };
+  }
+
   const fills = [];
-  for (const maker of book) {
+  for (const maker of executableBook) {
     if (incoming.remainingUnits === 0n || !crosses(incoming, maker)) break;
-    if (maker.userId === incoming.userId) {
-      return {
-        orderId: incoming.id,
-        status: 'REJECTED',
-        reason: 'SELF_TRADE_PREVENTION',
-        fills: [],
-        remainingQuantity: fromUnits(incoming.quantityUnits)
-      };
-    }
     const fillUnits = incoming.remainingUnits < maker.remainingUnits
       ? incoming.remainingUnits
       : maker.remainingUnits;
