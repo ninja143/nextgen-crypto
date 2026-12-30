@@ -13,6 +13,7 @@ const require = createRequire(import.meta.url);
 const LiquidityRouter = require('../src/services/LiquidityRouter.js');
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
+import { evaluateAgentIntent } from './services/agents/intentPolicy.js';
 import { buildAndPersistPorSnapshot, getLatestPorSnapshot, getUserPorProof, getPorHistoryForUser, getPorPublicArtifact } from './services/proofOfReserves/proofOfReservesService.js';
 import { simulateLiquidation } from './services/transparency/liquidationSimulator.js';
 import crypto from 'crypto';
@@ -30,6 +31,7 @@ import { up as initializeDexAggregator } from './database/migrations/008_dex_agg
 import { up as initializeGamification } from './database/migrations/009_gamification.js';
 import { up as initializeInsuranceFund } from './database/migrations/010_insurance_fund.js';
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
+import { up as initializeCustodyAgentGuardrails } from './database/migrations/105_custody_and_agent_guardrails.js';
 import { up as initializeProofOfReserves } from './database/migrations/103_proof_of_reserves_snapshots.js';
 import { up as initializeMarginHealthSnapshots } from './database/migrations/104_margin_health_snapshots.js';
 import { up as initializeSmartOrderRouter } from './database/migrations/101_smart_order_router.js';
@@ -957,7 +959,6 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
     const normalizedCoin = String(coin || '').trim().toUpperCase();
     const amountValue = String(amount ?? '').trim();
     const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
-
     if (
       typeof recipient !== 'string'
       || !recipient.trim()
@@ -1165,6 +1166,610 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
     return res.status(500).json({ status: 'error', message: { error: 'Failed to process transfer' } });
   } finally {
     client.release();
+  }
+});
+
+// ── Progressive custody profile and policy ────────────────────────
+const ensureCustodyProfile = async (userId) => {
+  const { rows: [profile] } = await query(
+    `INSERT INTO custody_profiles (user_id)
+     VALUES ($1)
+     ON CONFLICT (user_id) DO UPDATE SET updated_at = custody_profiles.updated_at
+     RETURNING *`,
+    [userId]
+  );
+  return profile;
+};
+
+app.get('/api/v1/custody/profile', auth, async (req, res) => {
+  try {
+    const profile = await ensureCustodyProfile(req.user.id);
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        ...profile,
+        passkey_integration: 'NOT_CONFIGURED',
+        hardware_signer_integration: 'NOT_CONFIGURED',
+        stage_advance_available: false,
+        note: 'Passkey attestation and hardware signer verification are not configured; the backend will not accept client-supplied verification flags.'
+      }
+    });
+  } catch (err) {
+    console.error('custody profile fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch custody profile' } });
+  }
+});
+
+app.patch('/api/v1/custody/profile', auth, async (req, res) => {
+  try {
+    const current = await ensureCustodyProfile(req.user.id);
+    const body = req.body || {};
+    const allowlist = body.withdrawalAllowlist === undefined
+      ? current.withdrawal_allowlist
+      : body.withdrawalAllowlist;
+    const recoveryContacts = body.recoveryContacts === undefined
+      ? current.recovery_contacts
+      : body.recoveryContacts;
+    const recoveryThreshold = body.recoveryThreshold === undefined
+      ? Number(current.recovery_threshold)
+      : Number(body.recoveryThreshold);
+    const timelockSeconds = body.timelockSeconds === undefined
+      ? Number(current.timelock_seconds)
+      : Number(body.timelockSeconds);
+    const smartWalletAddress = body.smartWalletAddress === undefined
+      ? current.smart_wallet_address
+      : String(body.smartWalletAddress || '').trim() || null;
+
+    if (!Array.isArray(allowlist) || allowlist.length > 20
+      || allowlist.some((address) => typeof address !== 'string' || address.trim().length < 3 || address.trim().length > 160 || /\s/.test(address))) {
+      return res.status(400).json({ status: 'error', message: { error: 'Withdrawal allowlist must contain at most 20 valid address strings' } });
+    }
+    if (!Array.isArray(recoveryContacts) || recoveryContacts.length > 5
+      || recoveryContacts.some((contact) => typeof contact !== 'string' || !/^[^\s@]+@[^\s@]+\\.[^\s@]+$/.test(contact))) {
+      return res.status(400).json({ status: 'error', message: { error: 'Recovery contacts must contain at most 5 valid email addresses' } });
+    }
+    if (!Number.isSafeInteger(recoveryThreshold) || recoveryThreshold < 0 || recoveryThreshold > recoveryContacts.length) {
+      return res.status(400).json({ status: 'error', message: { error: 'Recovery threshold must be between zero and the number of configured contacts' } });
+    }
+    if (!Number.isSafeInteger(timelockSeconds) || timelockSeconds < 0 || timelockSeconds > 2592000) {
+      return res.status(400).json({ status: 'error', message: { error: 'Timelock must be between 0 and 30 days' } });
+    }
+    if (smartWalletAddress && (smartWalletAddress.length > 160 || /\s/.test(smartWalletAddress))) {
+      return res.status(400).json({ status: 'error', message: { error: 'Smart wallet address is invalid' } });
+    }
+
+    const { rows: [profile] } = await query(
+      `UPDATE custody_profiles
+       SET smart_wallet_address = $1,
+           recovery_contacts = $2::jsonb,
+           recovery_threshold = $3,
+           withdrawal_allowlist = $4::jsonb,
+           timelock_seconds = $5,
+           policy_version = policy_version + 1,
+           updated_at = NOW()
+       WHERE user_id = $6
+       RETURNING *`,
+      [
+        smartWalletAddress,
+        JSON.stringify(recoveryContacts),
+        recoveryThreshold,
+        JSON.stringify(allowlist.map((address) => address.trim())),
+        timelockSeconds,
+        req.user.id
+      ]
+    );
+
+    await query(
+      `INSERT INTO custody_events (user_id, actor_user_id, event_type, details)
+       VALUES ($1, $1, 'CUSTODY_POLICY_UPDATED', $2::jsonb)`,
+      [req.user.id, JSON.stringify({
+        policy_version: profile.policy_version,
+        recovery_contact_count: recoveryContacts.length,
+        recovery_threshold: recoveryThreshold,
+        allowlist_count: allowlist.length,
+        timelock_seconds: timelockSeconds
+      })]
+    );
+    return res.status(200).json({ status: 'success', data: profile });
+  } catch (err) {
+    console.error('custody profile update error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update custody profile' } });
+  }
+});
+
+app.post('/api/v1/custody/stage', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const requestedStage = String(req.body?.stage || '').trim().toUpperCase();
+    if (req.body?.confirm !== true || !['SELF_CUSTODY_READY', 'INSTITUTIONAL'].includes(requestedStage)) {
+      return res.status(400).json({ status: 'error', message: { error: 'A supported stage and explicit confirm=true are required' } });
+    }
+
+    await client.query('BEGIN');
+    const { rows: [profile] } = await client.query(
+      'SELECT * FROM custody_profiles WHERE user_id = $1 FOR UPDATE',
+      [req.user.id]
+    );
+    if (!profile) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Custody profile not found; load the profile first' } });
+    }
+
+    const missing = [];
+    if (requestedStage === 'SELF_CUSTODY_READY') {
+      if (profile.stage !== 'PLATFORM_MANAGED') missing.push('Current stage must be PLATFORM_MANAGED');
+      if (!profile.passkey_verified) missing.push('Verified passkey enrollment is required');
+      if (!profile.smart_wallet_address) missing.push('Smart wallet address is required');
+      if (!Array.isArray(profile.recovery_contacts) || profile.recovery_contacts.length < 2) missing.push('At least two recovery contacts are required');
+      if (Number(profile.recovery_threshold) < 2) missing.push('Recovery threshold must be at least 2');
+    } else {
+      if (profile.stage !== 'SELF_CUSTODY_READY') missing.push('Current stage must be SELF_CUSTODY_READY');
+      if (!profile.hardware_signer_registered) missing.push('Verified hardware signer registration is required');
+      if (Number(profile.recovery_threshold) < 2) missing.push('Recovery threshold must be at least 2');
+      if (Number(profile.timelock_seconds) <= 0) missing.push('A withdrawal timelock is required');
+      if (!Array.isArray(profile.withdrawal_allowlist) || profile.withdrawal_allowlist.length === 0) missing.push('Withdrawal allowlist is required');
+    }
+
+    if (missing.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        status: 'error',
+        message: { error: 'Custody stage requirements are not met', missing }
+      });
+    }
+
+    const { rows: [updated] } = await client.query(
+      'UPDATE custody_profiles SET stage = $1, updated_at = NOW() WHERE user_id = $2 RETURNING *',
+      [requestedStage, req.user.id]
+    );
+    await client.query(
+      `INSERT INTO custody_events (user_id, actor_user_id, event_type, from_stage, to_stage, details)
+       VALUES ($1, $1, 'CUSTODY_STAGE_CHANGED', $2, $3, $4::jsonb)`,
+      [req.user.id, profile.stage, requestedStage, JSON.stringify({ policy_version: profile.policy_version })]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', data: updated });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('custody stage transition error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update custody stage' } });
+  } finally {
+    client.release();
+  }
+});
+
+app.get('/api/v1/custody/events', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, event_type, from_stage, to_stage, details, created_at
+       FROM custody_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { events: rows } });
+  } catch (err) {
+    console.error('custody events fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch custody events' } });
+  }
+});
+
+// ── Guarded AI execution agent ─────────────────────────────────────
+const AGENT_ASSETS = ['BTC', 'ETH', 'BNB', 'SOL', 'USDT', 'USDC'];
+
+app.get('/api/v1/agent/subaccounts', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, label, status, allowed_assets, max_order_notional, daily_notional_limit,
+              max_actions_per_day, max_loss_budget, created_at, updated_at
+       FROM agent_subaccounts WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { subaccounts: rows } });
+  } catch (err) {
+    console.error('agent subaccounts error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch agent subaccounts' } });
+  }
+});
+
+app.post('/api/v1/agent/subaccounts', auth, async (req, res) => {
+  try {
+    const {
+      label,
+      allowedAssets = ['BTC', 'ETH'],
+      maxOrderNotional = 1000,
+      dailyNotionalLimit = 5000,
+      maxActionsPerDay = 5,
+      maxLossBudget = 100
+    } = req.body || {};
+    const normalizedLabel = String(label || '').trim();
+    const assets = Array.isArray(allowedAssets) ? [...new Set(allowedAssets.map((asset) => String(asset).trim().toUpperCase()))] : [];
+    const orderLimit = Number(maxOrderNotional);
+    const dailyLimit = Number(dailyNotionalLimit);
+    const actionLimit = Number(maxActionsPerDay);
+    const lossBudget = Number(maxLossBudget);
+
+    if (!normalizedLabel || normalizedLabel.length > 80) {
+      return res.status(400).json({ status: 'error', message: { error: 'Label must contain 1-80 characters' } });
+    }
+    if (!assets.length || assets.length > 6 || assets.some((asset) => !AGENT_ASSETS.includes(asset))) {
+      return res.status(400).json({ status: 'error', message: { error: `Choose 1-6 supported assets: ${AGENT_ASSETS.join(', ')}` } });
+    }
+    if (!Number.isFinite(orderLimit) || orderLimit <= 0 || !Number.isFinite(dailyLimit) || dailyLimit < orderLimit) {
+      return res.status(400).json({ status: 'error', message: { error: 'Daily notional limit must be at least the positive per-order limit' } });
+    }
+    if (!Number.isSafeInteger(actionLimit) || actionLimit < 1 || actionLimit > 100 || !Number.isFinite(lossBudget) || lossBudget < 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Action limit must be 1-100 and loss budget cannot be negative' } });
+    }
+
+    const { rows: [subaccount] } = await query(
+      `INSERT INTO agent_subaccounts
+         (user_id, label, allowed_assets, max_order_notional, daily_notional_limit, max_actions_per_day, max_loss_budget)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, label, status, allowed_assets, max_order_notional, daily_notional_limit,
+                 max_actions_per_day, max_loss_budget, created_at`,
+      [req.user.id, normalizedLabel, assets, orderLimit, dailyLimit, actionLimit, lossBudget]
+    );
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_SUBACCOUNT_CREATED', $2, $3)`,
+      [req.user.id, JSON.stringify({ subaccount_id: subaccount.id, policy: subaccount }), req.ip]
+    );
+    return res.status(201).json({ status: 'success', data: subaccount });
+  } catch (err) {
+    if (err.code === '23505') return res.status(409).json({ status: 'error', message: { error: 'A subaccount with this label already exists' } });
+    console.error('create agent subaccount error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create agent subaccount' } });
+  }
+});
+
+app.get('/api/v1/agent/kill-switch', auth, async (req, res) => {
+  try {
+    const { rows: [state] } = await query(
+      'SELECT enabled, reason, updated_at FROM agent_kill_switches WHERE user_id = $1',
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: state || { enabled: false, reason: null } });
+  } catch (err) {
+    console.error('agent kill switch fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch agent kill switch' } });
+  }
+});
+
+app.post('/api/v1/agent/kill-switch', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { enabled, reason, confirm } = req.body || {};
+    if (typeof enabled !== 'boolean' || confirm !== true) {
+      return res.status(400).json({ status: 'error', message: { error: 'enabled and explicit confirm=true are required' } });
+    }
+    await client.query('BEGIN');
+    const { rows: [state] } = await client.query(
+      `INSERT INTO agent_kill_switches (user_id, enabled, reason, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (user_id) DO UPDATE
+       SET enabled = EXCLUDED.enabled, reason = EXCLUDED.reason, updated_at = NOW()
+       RETURNING enabled, reason, updated_at`,
+      [req.user.id, enabled, String(reason || (enabled ? 'User activated kill switch' : 'User re-enabled agent proposals')).slice(0, 255)]
+    );
+
+    let killedCount = 0;
+    if (enabled) {
+      const result = await client.query(
+        `UPDATE agent_intents SET status = 'KILLED', updated_at = NOW()
+         WHERE user_id = $1 AND status IN ('PREVIEWED', 'APPROVED')`,
+        [req.user.id]
+      );
+      killedCount = result.rowCount || 0;
+    }
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_KILL_SWITCH_CHANGED', $2, $3)`,
+      [req.user.id, JSON.stringify({ enabled, reason: state.reason, killed_intents: killedCount }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', data: { ...state, killed_intents: killedCount } });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('agent kill switch update error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update agent kill switch' } });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/v1/agent/intents/preview', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const subaccountId = Number(req.body?.subaccountId);
+    const clientRequestId = String(req.get('Idempotency-Key') || req.body?.clientRequestId || '').trim();
+    if (!Number.isSafeInteger(subaccountId) || subaccountId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid subaccountId is required' } });
+    }
+    if (!clientRequestId || clientRequestId.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key or clientRequestId (max 128 characters) is required' } });
+    }
+
+    await client.query('BEGIN');
+    const { rows: [subaccount] } = await client.query(
+      'SELECT * FROM agent_subaccounts WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [subaccountId, req.user.id]
+    );
+    if (!subaccount) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Agent subaccount not found' } });
+    }
+    if (subaccount.status !== 'ACTIVE') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Agent subaccount is not active' } });
+    }
+
+    const { rows: [killSwitch] } = await client.query(
+      'SELECT enabled FROM agent_kill_switches WHERE user_id = $1 FOR UPDATE',
+      [req.user.id]
+    );
+    if (killSwitch?.enabled) {
+      await client.query('ROLLBACK');
+      return res.status(423).json({ status: 'error', message: { error: 'Agent kill switch is enabled' } });
+    }
+
+    const evaluated = evaluateAgentIntent({ input: req.body, policy: subaccount });
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ subaccountId, intent: evaluated.intent }))
+      .digest('hex');
+
+    const { rows: [existing] } = await client.query(
+      'SELECT * FROM agent_intents WHERE user_id = $1 AND client_request_id = $2 FOR UPDATE',
+      [req.user.id, clientRequestId]
+    );
+    if (existing) {
+      if (existing.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency key was used for a different agent intent' } });
+      }
+      await client.query('COMMIT');
+      return res.status(200).json({ status: 'success', data: existing });
+    }
+
+    const { rows: [usage] } = await client.query(
+      `SELECT COUNT(*)::int AS actions,
+              COALESCE(SUM((preview->>'estimatedNotional')::numeric), 0)::text AS notional
+       FROM agent_intents
+       WHERE user_id = $1 AND subaccount_id = $2
+         AND created_at >= date_trunc('day', NOW())
+         AND status IN ('PREVIEWED', 'APPROVED')`,
+      [req.user.id, subaccountId]
+    );
+    const result = evaluateAgentIntent({
+      input: evaluated.intent,
+      policy: subaccount,
+      dailyUsage: { actions: usage.actions, notional: usage.notional }
+    });
+
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+    const { rows: [intent] } = await client.query(
+      `INSERT INTO agent_intents
+         (user_id, subaccount_id, client_request_id, request_hash, intent, preview, policy_version, status, expires_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, 1, 'PREVIEWED', $7)
+       RETURNING *`,
+      [
+        req.user.id,
+        subaccountId,
+        clientRequestId,
+        requestHash,
+        JSON.stringify(result.intent),
+        JSON.stringify({ ...result.preview, expiresAt: expiresAt.toISOString() }),
+        expiresAt
+      ]
+    );
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_INTENT_PREVIEWED', $2, $3)`,
+      [req.user.id, JSON.stringify({ intent_id: intent.id, subaccount_id: subaccountId, intent: result.intent, preview: result.preview }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(201).json({ status: 'success', data: intent });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    const status = err.statusCode || 500;
+    if (status === 500) console.error('agent intent preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to preview agent intent' : err.message } });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/v1/agent/intents/:id/approve', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const intentId = Number(req.params.id);
+    if (!Number.isSafeInteger(intentId) || intentId <= 0 || req.body?.confirm !== true) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid intent id and explicit confirm=true are required' } });
+    }
+    await client.query('BEGIN');
+    const { rows: [intent] } = await client.query(
+      'SELECT * FROM agent_intents WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [intentId, req.user.id]
+    );
+    if (!intent) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Agent intent not found' } });
+    }
+    if (intent.status !== 'PREVIEWED' || new Date(intent.expires_at) <= new Date()) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Agent intent is not previewable or has expired' } });
+    }
+
+    const { rows: [subaccount] } = await client.query(
+      'SELECT * FROM agent_subaccounts WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [intent.subaccount_id, req.user.id]
+    );
+    const { rows: [killSwitch] } = await client.query(
+      'SELECT enabled FROM agent_kill_switches WHERE user_id = $1 FOR UPDATE',
+      [req.user.id]
+    );
+    if (!subaccount || subaccount.status !== 'ACTIVE' || killSwitch?.enabled) {
+      await client.query('ROLLBACK');
+      return res.status(423).json({ status: 'error', message: { error: 'Subaccount is inactive or agent kill switch is enabled' } });
+    }
+
+    const { rows: [usage] } = await client.query(
+      `SELECT COUNT(*)::int AS actions,
+              COALESCE(SUM((preview->>'estimatedNotional')::numeric), 0)::text AS notional
+       FROM agent_intents
+       WHERE user_id = $1 AND subaccount_id = $2 AND id <> $3
+         AND created_at >= date_trunc('day', NOW())
+         AND status IN ('PREVIEWED', 'APPROVED')`,
+      [req.user.id, intent.subaccount_id, intentId]
+    );
+    const result = evaluateAgentIntent({
+      input: intent.intent,
+      policy: subaccount,
+      dailyUsage: { actions: usage.actions, notional: usage.notional }
+    });
+
+    const { rows: [updated] } = await client.query(
+      `UPDATE agent_intents
+       SET status = 'APPROVED', preview = $1::jsonb, approved_at = NOW(), updated_at = NOW()
+       WHERE id = $2
+       RETURNING *`,
+      [JSON.stringify({ ...result.preview, expiresAt: intent.expires_at, requiresUserApproval: false, executionEnabled: false }), intentId]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_INTENT_APPROVED', $2, $3)`,
+      [req.user.id, JSON.stringify({ intent_id: intentId, subaccount_id: intent.subaccount_id, executed: false }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({
+      status: 'success',
+      data: { intent: updated, executed: false, executionEnabled: false, message: 'Approved proposal only; no order was submitted.' }
+    });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    const status = err.statusCode || 500;
+    if (status === 500) console.error('agent intent approval error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to approve agent intent' : err.message } });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/v1/agent/intents/:id/reject', auth, async (req, res) => {
+  try {
+    const intentId = Number(req.params.id);
+    const { rows: [intent] } = await query(
+      `UPDATE agent_intents SET status = 'REJECTED', updated_at = NOW()
+       WHERE id = $1 AND user_id = $2 AND status IN ('PREVIEWED', 'APPROVED')
+       RETURNING id, status`,
+      [intentId, req.user.id]
+    );
+    if (!intent) return res.status(404).json({ status: 'error', message: { error: 'Active agent intent not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_INTENT_REJECTED', $2, $3)`,
+      [req.user.id, JSON.stringify({ intent_id: intentId }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: intent });
+  } catch (err) {
+    console.error('agent intent rejection error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to reject agent intent' } });
+  }
+});
+
+app.get('/api/v1/agent/intents', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, subaccount_id, client_request_id, intent, preview, policy_version, status, expires_at, approved_at, created_at, updated_at
+       FROM agent_intents WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { intents: rows } });
+  } catch (err) {
+    console.error('agent intents fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch agent intents' } });
+  }
+});
+
+// ── Institutional strategy allocation controls ────────────────────
+app.get('/api/v1/institutional/allocations', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, strategy_id, allocation_amount, max_exposure, max_drawdown_pct,
+              max_correlation, status, created_at, updated_at
+       FROM strategy_allocations WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { allocations: rows } });
+  } catch (err) {
+    console.error('strategy allocation fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch strategy allocations' } });
+  }
+});
+
+app.post('/api/v1/institutional/allocations', auth, async (req, res) => {
+  try {
+    const strategyId = String(req.body?.strategyId || '').trim();
+    const allocationAmount = Number(req.body?.allocationAmount);
+    const maxExposure = Number(req.body?.maxExposure);
+    const maxDrawdownPct = Number(req.body?.maxDrawdownPct);
+    const maxCorrelation = Number(req.body?.maxCorrelation);
+
+    if (!strategyId || strategyId.length > 100
+      || !Number.isFinite(allocationAmount) || allocationAmount <= 0
+      || !Number.isFinite(maxExposure) || maxExposure <= 0 || allocationAmount > maxExposure
+      || !Number.isFinite(maxDrawdownPct) || maxDrawdownPct < 0 || maxDrawdownPct > 100
+      || !Number.isFinite(maxCorrelation) || maxCorrelation < -1 || maxCorrelation > 1) {
+      return res.status(400).json({ status: 'error', message: { error: 'Strategy id, allocation, exposure and risk limits are invalid' } });
+    }
+
+    const { rows: [allocation] } = await query(
+      `INSERT INTO strategy_allocations
+         (user_id, strategy_id, allocation_amount, max_exposure, max_drawdown_pct, max_correlation)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (user_id, strategy_id) DO NOTHING
+       RETURNING *`,
+      [req.user.id, strategyId, allocationAmount, maxExposure, maxDrawdownPct, maxCorrelation]
+    );
+    if (!allocation) {
+      return res.status(409).json({ status: 'error', message: { error: 'An allocation for this strategy already exists' } });
+    }
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'STRATEGY_ALLOCATION_CREATED', $2, $3)`,
+      [req.user.id, JSON.stringify({ allocation_id: allocation.id, strategy_id: strategyId, allocation_amount: allocationAmount, max_exposure: maxExposure }), req.ip]
+    );
+    return res.status(201).json({ status: 'success', data: allocation });
+  } catch (err) {
+    console.error('strategy allocation create error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create strategy allocation' } });
+  }
+});
+
+app.patch('/api/v1/institutional/allocations/:id/status', auth, async (req, res) => {
+  try {
+    const allocationId = Number(req.params.id);
+    const status = String(req.body?.status || '').trim().toUpperCase();
+    if (!Number.isSafeInteger(allocationId) || allocationId <= 0 || !['ACTIVE', 'PAUSED', 'REVOKED'].includes(status)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid allocation id and status are required' } });
+    }
+
+    const { rows: [allocation] } = await query(
+      `UPDATE strategy_allocations
+       SET status = $1, updated_at = NOW()
+       WHERE id = $2 AND user_id = $3 AND status <> 'REVOKED'
+       RETURNING *`,
+      [status, allocationId, req.user.id]
+    );
+    if (!allocation) return res.status(404).json({ status: 'error', message: { error: 'Active allocation not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'STRATEGY_ALLOCATION_STATUS_CHANGED', $2, $3)`,
+      [req.user.id, JSON.stringify({ allocation_id: allocationId, status }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: allocation });
+  } catch (err) {
+    console.error('strategy allocation update error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update strategy allocation' } });
   }
 });
 
@@ -3565,6 +4170,13 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
       await client.query('ROLLBACK');
       return res.status(404).json({ status: 'error', message: { error: 'Pending withdrawal not found' } });
     }
+    if (withdrawal.available_at && new Date(withdrawal.available_at) > new Date()) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        status: 'error',
+        message: { error: 'Withdrawal timelock has not elapsed', available_at: withdrawal.available_at }
+      });
+    }
 
     const fundsReserved = withdrawal.metadata?.funds_reserved === true;
     if (!fundsReserved) {
@@ -5301,7 +5913,7 @@ app.post('/api/v1/deposits', auth, async (req, res) => {
     let deposit = rows[0];
     if (!deposit && idempotencyKey) {
       const existing = await query(
-        `SELECT id, user_id, coin, amount, address, status, created_at, request_hash
+        `SELECT id, user_id, coin, amount, address, status, available_at, withdrawal_policy_snapshot, created_at, request_hash
          FROM transactions
          WHERE user_id = $1 AND type = 'DEPOSIT' AND idempotency_key = $2`,
         [userId, idempotencyKey]
@@ -5329,7 +5941,7 @@ app.get('/api/v1/withdrawals', auth, async (req, res) => {
     const userId = req.user.id;
     let { coin, status: statusQuery } = req.query;
 
-    let q = `SELECT id, coin, amount, fee, address, txid, status, created_at FROM transactions WHERE user_id = $1 AND type = 'WITHDRAWAL'`;
+    let q = `SELECT id, coin, amount, fee, address, txid, status, available_at, withdrawal_policy_snapshot, created_at FROM transactions WHERE user_id = $1 AND type = 'WITHDRAWAL'`;
     const params = [userId];
 
     if (coin) {
@@ -5364,6 +5976,20 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     const normalizedCoin = String(coin || '').trim().toUpperCase();
     const amountValue = String(amount ?? '').trim();
     const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
+    const profile = await ensureCustodyProfile(Number(userId));
+    const destination = typeof address === 'string' ? address.trim() : '';
+    const allowlist = Array.isArray(profile.withdrawal_allowlist) ? profile.withdrawal_allowlist : [];
+    if (allowlist.length > 0 && !allowlist.includes(destination)) {
+      return res.status(403).json({ status: 'error', message: { error: 'Destination is not in your custody withdrawal allowlist' } });
+    }
+    const availableAt = new Date(Date.now() + Number(profile.timelock_seconds || 0) * 1000);
+    const policySnapshot = {
+      custody_stage: profile.stage,
+      policy_version: profile.policy_version,
+      allowlist_enforced: allowlist.length > 0,
+      timelock_seconds: Number(profile.timelock_seconds || 0),
+      available_at: availableAt.toISOString()
+    };
 
     if (
       !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
@@ -5375,7 +6001,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
         message: { error: 'A valid coin and positive amount with up to 8 decimal places are required' },
       });
     }
-    if (!address || typeof address !== 'string' || address.trim().length > 255) {
+    if (typeof address !== 'string' || !address.trim() || address.trim().length > 160 || /\s/.test(address.trim())) {
       return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal address is required' } });
     }
     if (idempotencyKey && idempotencyKey.length > 128) {
@@ -5390,18 +6016,18 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
 
     const { rows: insertedRows } = await client.query(
       `INSERT INTO transactions
-         (user_id, type, coin, amount, address, status, idempotency_key, request_hash, metadata)
-       VALUES ($1, 'WITHDRAWAL', $2, $3, $4, 'PENDING', $5, $6, $7::jsonb)
+         (user_id, type, coin, amount, address, status, idempotency_key, request_hash, metadata, available_at, withdrawal_policy_snapshot)
+       VALUES ($1, 'WITHDRAWAL', $2, $3, $4, 'PENDING', $5, $6, $7::jsonb, $8, $9::jsonb)
        ON CONFLICT (user_id, type, idempotency_key)
          WHERE idempotency_key IS NOT NULL DO NOTHING
-       RETURNING id, user_id, coin, amount, address, status, created_at`,
-      [userId, normalizedCoin, amountValue, address.trim(), idempotencyKey, requestHash, JSON.stringify({ funds_reserved: true })]
+       RETURNING id, user_id, coin, amount, address, status, available_at, withdrawal_policy_snapshot, created_at`,
+      [userId, normalizedCoin, amountValue, address.trim(), idempotencyKey, requestHash, JSON.stringify({ funds_reserved: true, custody_policy_version: profile.policy_version }), availableAt, JSON.stringify(policySnapshot)]
     );
 
     let withdrawal = insertedRows[0];
     if (!withdrawal && idempotencyKey) {
       const { rows: [existing] } = await client.query(
-        `SELECT id, user_id, coin, amount, address, status, created_at, request_hash
+        `SELECT id, user_id, coin, amount, address, status, available_at, withdrawal_policy_snapshot, created_at, request_hash
          FROM transactions
          WHERE user_id = $1 AND type = 'WITHDRAWAL' AND idempotency_key = $2
          FOR UPDATE`,
@@ -5416,7 +6042,7 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
       if (!withdrawal) throw new Error('Unable to create withdrawal request');
       return res.status(200).json({
         status: 'success',
-        data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, created_at: withdrawal.created_at },
+        data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, available_at: withdrawal.available_at, withdrawal_policy_snapshot: withdrawal.withdrawal_policy_snapshot, created_at: withdrawal.created_at },
       });
     }
 
@@ -5478,13 +6104,13 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
     await client.query(
       `INSERT INTO audit_logs (user_id, action, details, created_at)
        VALUES ($1, 'WITHDRAWAL_RESERVED', $2, NOW())`,
-      [userId, JSON.stringify({ withdrawal_id: withdrawal.id, coin: normalizedCoin, amount: amountValue })]
+      [userId, JSON.stringify({ withdrawal_id: withdrawal.id, coin: normalizedCoin, amount: amountValue, available_at: availableAt.toISOString(), policy_version: profile.policy_version, allowlist_enforced: allowlist.length > 0 })]
     );
 
     await client.query('COMMIT');
     return res.status(201).json({
       status: 'success',
-      data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, created_at: withdrawal.created_at },
+      data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, available_at: withdrawal.available_at, withdrawal_policy_snapshot: withdrawal.withdrawal_policy_snapshot, created_at: withdrawal.created_at },
     });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
@@ -6807,6 +7433,7 @@ async function start() {
     await initializeGamification();
     await initializeInsuranceFund();
     await initializeInstitutional();
+    await initializeCustodyAgentGuardrails();
     await initializeProofOfReserves();
     await initializeMarginHealthSnapshots();
     await initializeSmartOrderRouter();

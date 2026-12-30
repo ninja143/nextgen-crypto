@@ -47,6 +47,9 @@ export const PATH_DASHBOARD = {
     insuranceFund: path(ROOTS_DASHBOARD, '/insurance-fund'),
     institutional: path(ROOTS_DASHBOARD, '/institutional'),
     algoTrading: path(ROOTS_DASHBOARD, '/algo-trading'),
+    progressiveCustody: path(ROOTS_DASHBOARD, '/progressive-custody'),
+    aiExecutionAgent: path(ROOTS_DASHBOARD, '/ai-execution-agent'),
+    strategyAllocations: path(ROOTS_DASHBOARD, '/strategy-allocations'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {

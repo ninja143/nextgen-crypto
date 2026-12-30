@@ -25,7 +25,8 @@
     "test:multisig": "node --test server/services/custody/multisigPolicy.test.js",
     "test:por": "node --test server/services/proofOfReserves/merkle.test.js",
     "verify:por": "node scripts/verify-por-proof.js",
-    "test:transparency": "node --test server/services/transparency/liquidationSimulator.test.js"
+    "test:transparency": "node --test server/services/transparency/liquidationSimulator.test.js",
+    "test:agent": "node --test server/services/agents/intentPolicy.test.js"
   },
   "config-overrides-path": "./config-overrides.cjs",
   "dependencies": {

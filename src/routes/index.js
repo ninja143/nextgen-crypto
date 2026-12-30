@@ -96,6 +96,9 @@ export default function Router() {
           ]
         },
         { path: 'faq', element: <FAQ /> },
+        { path: 'progressive-custody', element: <ProgressiveCustody /> },
+        { path: 'ai-execution-agent', element: <AgentExecution /> },
+        { path: 'strategy-allocations', element: <StrategyAllocations /> },
         { path: 'ai-copilot', element: <AITradingCopilot /> },
         { path: 'proof-of-reserves', element: <ZKPProofOfReserves /> },
         { path: 'execution-transparency', element: <ExecutionTransparency /> },
@@ -149,6 +152,9 @@ const Withdraw = Loadable(lazy(() => import('../pages/Withdraw')));
 const FriendlyTransfer = Loadable(lazy(() => import('../pages/FriendlyTransfer')));
 const MemberTier = Loadable(lazy(() => import('../pages/MemberTier')));
 const FAQ = Loadable(lazy(() => import('../pages/FAQ')));
+const ProgressiveCustody = Loadable(lazy(() => import('../pages/ProgressiveCustody')));
+const AgentExecution = Loadable(lazy(() => import('../pages/AgentExecution')));
+const StrategyAllocations = Loadable(lazy(() => import('../pages/StrategyAllocations')));
 const AITradingCopilot = Loadable(lazy(() => import('../pages/AITradingCopilot')));
 const ZKPProofOfReserves = Loadable(lazy(() => import('../pages/ZKPProofOfReserves')));
 const ExecutionTransparency = Loadable(lazy(() => import('../pages/ExecutionTransparency')));
