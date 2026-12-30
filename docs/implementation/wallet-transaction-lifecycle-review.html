@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Wallet and Transaction Lifecycle Review</title>
+<style>
+:root{color-scheme:light;--ink:#182235;--muted:#647086;--line:#e2e7ef;--bg:#f5f7fb;--blue:#3158c8;--soft:#edf2ff;--red:#a32b32;--redbg:#fff0f0;--amber:#805611;--amberbg:#fff7e8;--green:#16734a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}main{max-width:1080px;margin:auto;padding:40px 22px 64px}
+.hero,.panel,.card{background:#fff;border:1px solid var(--line);border-radius:15px}.hero{padding:32px;background:linear-gradient(135deg,#fff,#eff3ff)}.kicker{color:var(--blue);font-size:12px;font-weight:750;letter-spacing:.12em;text-transform:uppercase}
+h1{font-size:clamp(29px,5vw,43px);line-height:1.15;letter-spacing:-.035em;margin:8px 0}h2{font-size:21px;margin:30px 0 10px}h3{font-size:16px;margin:0 0 5px}p{margin:7px 0}.lead{max-width:850px;color:var(--muted);font-size:17px}
+.tags{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}.tag{padding:5px 10px;border:1px solid #d7e0f2;border-radius:99px;background:#fff;font-size:12px;font-weight:650}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0}.stat{padding:15px;border:1px solid var(--line);border-radius:12px;background:#fff}.stat strong{display:block;font-size:22px}.stat span{font-size:12px;color:var(--muted)}
+.panel{padding:19px;margin:12px 0}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.card{padding:17px}.muted{color:var(--muted)}code{background:#eef1f6;border-radius:5px;padding:2px 5px;font-size:.92em}
+table{width:100%;border-collapse:collapse;background:#fff;border:1px solid var(--line);border-radius:12px;overflow:hidden}th,td{padding:11px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{background:#f8f9fc;font-size:12px;text-transform:uppercase;letter-spacing:.04em}tr:last-child td{border:0}
+.alert{padding:15px 17px;border-radius:9px;margin:14px 0}.critical{background:var(--redbg);border-left:4px solid var(--red)}.caution{background:var(--amberbg);border-left:4px solid #d69a34}.safe{background:var(--soft);border-left:4px solid var(--blue)}
+ul,ol{padding-left:22px}li{margin:6px 0}.badge{font-size:11px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;color:var(--red)}footer{margin-top:32px;padding-top:15px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+@media(max-width:700px){main{padding:20px 13px 42px}.hero{padding:23px}.grid,.stats{grid-template-columns:1fr}th,td{padding:9px;font-size:13px}}
+</style></head>
+<body><main>
+<header class="hero"><div class="kicker">Engineering review · Phase 0 · Wallet safety</div><h1>Wallet and Transaction Lifecycle Review</h1>
+<p class="lead">Static source review of wallet balance reads, peer transfers, deposit and withdrawal requests, administrative review, and the transaction schema on <code>release/dev</code>. This is a findings document, not a claim that the application was run against a database.</p>
+<div class="tags"><span class="tag">Repository: ninja143/nextgen-crypto</span><span class="tag">Baseline: cc677638</span><span class="tag">Review: 30 Dec 2026</span><span class="tag">Scope: read-only source review</span></div></header>
+<section class="stats"><div class="stat"><strong>4</strong><span>Wallet lifecycle areas reviewed</span></div><div class="stat"><strong>6</strong><span>Confirmed source-level findings</span></div><div class="stat"><strong>0</strong><span>Runtime/database tests executed</span></div></section>
+<div class="alert critical"><strong>Financial safety warning:</strong> Do not treat the current deposit and withdrawal endpoints as production-ready. The source contains insert/schema mismatches and an incomplete withdrawal balance-reservation flow. Keep external transfers and real asset movement disabled until the lifecycle is corrected and verified.</div>
+<h2>1. Source map</h2>
+<table><thead><tr><th>Area</th><th>Source location</th><th>Observed responsibility</th></tr></thead><tbody>
+<tr><td>Wallet balance</td><td><code>server/index.js</code> — GET <code>/api/v1/wallets/getBalance</code></td><td>Reads a wallet by user ID; returns a synthetic zero-balance object when no row exists.</td></tr>
+<tr><td>Internal transfer</td><td><code>server/index.js</code> — POST <code>/api/v1/wallets/transfer</code></td><td>Locks sender and recipient wallet rows, updates JSONB balances, and writes two transfer records inside one database transaction.</td></tr>
+<tr><td>Deposit request</td><td><code>server/index.js</code> — POST <code>/api/v1/deposits</code></td><td>Attempts to create a pending transaction record.</td></tr>
+<tr><td>Withdrawal request</td><td><code>server/index.js</code> — POST <code>/api/v1/withdrawals</code></td><td>Attempts to create a pending withdrawal record; comment describes it as mock withdrawal.</td></tr>
+<tr><td>Admin decisions</td><td><code>server/index.js</code> — PUT <code>/api/v1/admin/deposits/:id</code> and <code>/withdrawals/:id</code></td><td>Locks a transaction row, changes status, updates wallet balances in selected paths, and writes audit logs.</td></tr>
+<tr><td>Schema</td><td><code>server/database/migrations/001_init.js</code> — <code>wallets</code> and <code>transactions</code></td><td>Wallet balances are JSONB; transaction type and status are constrained by CHECK rules.</td></tr>
+</tbody></table>
+<h2>2. Current lifecycle as implemented</h2>
+<div class="grid">
+<article class="card"><h3>Balance read</h3><p>Query wallet by authenticated user ID. If no row exists, return a synthetic object with supported coin balances set to zero. The fallback does not insert a wallet row.</p></article>
+<article class="card"><h3>Internal transfer</h3><p>Resolve recipient, begin transaction, lock sender wallet, check available balance, lock recipient wallet, update both JSONB balance documents, insert sent and received transaction records, then commit.</p></article>
+<article class="card"><h3>Deposit</h3><p>Request handler attempts to insert a transaction. Admin completion later locks the deposit, marks it completed, credits wallet balance, increments total_deposited, records an audit event, and commits.</p></article>
+<article class="card"><h3>Withdrawal</h3><p>Request handler attempts to insert a pending transaction. The request path does not reserve or debit wallet funds. Admin rejection adds the withdrawal amount to the wallet; completion only changes transaction status in the reviewed source path.</p></article>
+</div>
+<h2>3. Confirmed findings</h2>
+<div class="panel"><span class="badge">Critical · F-01</span><h3>Deposit insert does not match the transaction schema or parameter order</h3>
+<p>The schema requires <code>type</code> and defines status as an uppercase constrained value. The deposit insert omits <code>type</code>, and its values are <code>($1,$2,$3,'pending',$4)</code> for columns <code>(user_id, coin, amount, address, status)</code>. This places the literal <code>pending</code> into the address field and the supplied address into status. The insert cannot satisfy the schema as declared.</p>
+<p class="muted">Evidence: <code>server/index.js</code> POST <code>/api/v1/deposits</code>; <code>001_init.js</code> transactions table.</p></div>
+<div class="panel"><span class="badge">Critical · F-02</span><h3>Withdrawal insert omits required type and uses an invalid status value</h3>
+<p>The withdrawal insert omits the required <code>type</code> column and writes lowercase <code>pending</code>, while the schema permits uppercase <code>PENDING</code>, <code>COMPLETED</code>, <code>FAILED</code>, and <code>CANCELLED</code>. The request therefore conflicts with the declared table constraints.</p>
+<p class="muted">Evidence: <code>server/index.js</code> POST <code>/api/v1/withdrawals</code>; <code>001_init.js</code> transactions table.</p></div>
+<div class="panel"><span class="badge">Critical · F-03</span><h3>Admin rejection uses a status not allowed by the database constraint</h3>
+<p>Both admin decision endpoints accept <code>REJECTED</code>. The transactions status CHECK constraint does not include <code>REJECTED</code>. A rejection update will violate the declared constraint and the scan of migrations 002–013 found no later transaction-table alteration. The deployed schema still needs to be checked before remediation.</p>
+<p class="muted">Evidence: admin deposit and withdrawal review handlers; <code>001_init.js</code> transactions status CHECK.</p></div>
+<div class="panel"><span class="badge">Critical · F-04</span><h3>Withdrawal funds are not reserved before administrative processing</h3>
+<p>The withdrawal request path only attempts to create a pending transaction. It does not lock the wallet, verify available funds, or reserve/debit the requested amount. On admin rejection, the handler adds the withdrawal amount to the wallet. This can credit funds that were never debited. On completion, the reviewed handler does not debit the wallet.</p>
+<p class="muted">Evidence: POST <code>/api/v1/withdrawals</code> and PUT <code>/api/v1/admin/withdrawals/:id</code>.</p></div>
+<div class="panel"><span class="badge">High · F-05</span><h3>Transfer locks wallet rows in caller-dependent order</h3>
+<p>The transfer handler locks the sender first and recipient second. Two concurrent opposite-direction transfers can attempt to lock the same pair in opposite orders, creating a deadlock risk. Lock both wallet rows in deterministic user-ID order, then map them back to sender and recipient, as part of a tested remediation.</p>
+<p class="muted">Evidence: POST <code>/api/v1/wallets/transfer</code>.</p></div>
+<div class="panel"><span class="badge">High · F-06</span><h3>Transfer amount validation and retry protection are incomplete</h3>
+<p>The handler checks for a truthy amount and <code>amount &gt; 0</code>, then converts it to a JavaScript number. It does not visibly enforce a finite decimal amount, precision/scale limits, or an idempotency key. The transaction records are created twice (sent and received), but there is no shared transfer identifier in the shown metadata.</p>
+<p class="muted">Evidence: POST <code>/api/v1/wallets/transfer</code> and transactions schema.</p></div>
+<h2>4. Lifecycle invariants required before remediation</h2>
+<ul>
+<li>Every transaction must have exactly one valid type and a schema-approved status.</li>
+<li>All amounts must be positive, finite, currency-precision-safe decimal values; never rely on binary floating-point for ledger arithmetic.</li>
+<li>A deposit must not credit a wallet until its source and amount are verified and an authorized state transition is committed.</li>
+<li>A withdrawal must reserve or debit available funds atomically when accepted. Rejection or cancellation must release exactly the reserved amount once; successful settlement must not debit twice.</li>
+<li>An internal transfer must debit and credit the same asset and amount in one database transaction, with a stable shared transfer ID and idempotent retry behaviour.</li>
+<li>Concurrent operations must lock resources in deterministic order and prevent negative available balances.</li>
+<li>Every balance-affecting operation must have an auditable, immutable accounting record. JSONB balance snapshots alone are not a sufficient long-term accounting ledger.</li>
+<li>Admin decisions must be role-protected, state-checked, idempotent, and recorded with reviewer identity and timestamps.</li>
+</ul>
+<h2>5. Recommended remediation sequence</h2>
+<table><thead><tr><th>Step</th><th>Task</th><th>Acceptance</th></tr></thead><tbody>
+<tr><td>1</td><td>Verify all later migrations and actual deployed schema</td><td>Confirm whether any migration changes transaction type/status constraints or wallet behaviour.</td></tr>
+<tr><td>2</td><td>Define canonical transaction states</td><td>Document allowed transitions for deposit, withdrawal, and transfer; decide whether rejection is a distinct state or maps to FAILED/CANCELLED.</td></tr>
+<tr><td>3</td><td>Fix request inserts and validation</td><td>Deposit and withdrawal inserts explicitly set type and valid status; numeric validation and currency precision are enforced.</td></tr>
+<tr><td>4</td><td>Implement withdrawal reservation/release</td><td>Wallet lock, available-funds check, reservation, rejection release, and completion semantics are atomic and tested.</td></tr>
+<tr><td>5</td><td>Harden internal transfer</td><td>Deterministic row locking, idempotency key, shared transfer reference, and concurrency tests.</td></tr>
+<tr><td>6</td><td>Introduce ledger-backed accounting</td><td>Core deposits, withdrawals and transfers post balanced entries atomically; legacy opening balances use unverified suspense pending reconciliation.</td></tr>
+</tbody></table>
+<h2>6. Required test coverage</h2>
+<ul>
+<li>Deposit request inserts correct type, status, address, and amount; invalid input is rejected.</li>
+<li>Deposit approval credits exactly once; duplicate approval is rejected without a second credit.</li>
+<li>Deposit rejection persists a permitted status and does not change wallet balance.</li>
+<li>Withdrawal request with insufficient funds is rejected and creates no pending reservation.</li>
+<li>Withdrawal acceptance reserves funds exactly once; rejection releases once; completion does not debit twice.</li>
+<li>Concurrent withdrawals cannot reserve more than available funds.</li>
+<li>Concurrent transfers in opposite directions complete without deadlock or balance loss.</li>
+<li>Transfer retries with the same idempotency key return the original result and do not move funds twice.</li>
+<li>Every failure path rolls back all wallet and transaction changes.</li>
+</ul>
+<div class="alert caution"><strong>Verification boundary:</strong> These findings are based on the checked source excerpts and the initial schema definition. The full migration chain, deployed database schema, frontend request payloads, and runtime behaviour still require verification. The changes are source-level implementation only; no database was modified and no customer funds were moved during this work.</div>
+<h2>7. Implemented remediation on the Phase 0 branch</h2>
+<ul>
+<li>Deposit creation now writes <code>type = DEPOSIT</code>, <code>status = PENDING</code>, and the intended address into the correct column.</li>
+<li>Withdrawal creation now writes <code>type = WITHDRAWAL</code>, reserves the requested wallet amount under a row lock, and records the reservation in transaction metadata.</li>
+<li>Optional idempotency keys prevent duplicate deposit and withdrawal requests; reusing a key with a different request body is rejected.</li>
+<li>Rejecting a new withdrawal releases only the amount previously reserved. Legacy pending withdrawals without a reservation are not refunded automatically.</li>
+<li>Completing a withdrawal requires an external transaction ID and a recorded funds reservation. The application does not broadcast a blockchain transaction.</li>
+<li>Deposit credits and withdrawal reservation/refund arithmetic use PostgreSQL numeric operations instead of JavaScript floating-point balance calculations.</li>
+<li>Migrations 014 and 015 are included in the server startup migration sequence.</li>
+</ul>
+<p>These changes are committed on <code>feature/phase-0-foundation</code>. The core deposit, withdrawal and transfer flows now post ledger entries in the same transaction as wallet changes. PostgreSQL migration execution, API integration tests, concurrency tests and end-to-end review are still required before production rollout.</p>
+<h2>8. Internal transfer hardening</h2>
+<ul>
+<li>Both sender and recipient wallet rows are locked in ascending user-id order, removing the previous caller-dependent lock ordering.</li>
+<li>Debit and credit updates use PostgreSQL numeric arithmetic and check available balance in the debit statement.</li>
+<li>Each transfer writes paired transaction records with a shared immutable transfer reference and counterparty metadata.</li>
+<li>An optional scoped idempotency key returns the original result for a retry and rejects a different request payload using the same key.</li>
+<li>The transfer and its audit event are committed atomically.</li>
+</ul>
+<p>Automated PostgreSQL concurrency and API integration tests are still required to validate opposite-direction transfers and retry behaviour against a real database.</p>
+<h2>9. Ledger posting integration</h2>
+<ul>
+<li>Internal transfer: debit sender liability and credit recipient liability after seeding any existing wallet balance into an unreconciled suspense offset.</li>
+<li>Approved deposit: debit platform asset and credit user liability in the same transaction as the wallet credit.</li>
+<li>Withdrawal request: debit user liability and credit withdrawal clearing in the same transaction as the wallet reservation.</li>
+<li>Withdrawal rejection: debit clearing and credit user liability while restoring the wallet amount.</li>
+<li>Withdrawal completion: debit clearing and credit platform asset only when the specific reservation exists, the platform asset ledger balance is sufficient, and an external transaction id is provided.</li>
+<li>Staking: move user liability to staking clearing on stake; on unstake, release principal and account for rewards and early-exit penalties with balanced entries. Legacy active stakes are offset to suspense pending reconciliation.</li>
+<li>Ledger posting uses exact decimal strings, per-asset balancing, scoped idempotency, append-only entries and audit events.</li>
+</ul>
+<p>Opening balances are offset to an UNVERIFIED suspense account. This is an accounting migration aid, not proof that platform reserves exist. Margin, OTC, DEX, gamification and other wallet-mutating features remain outside this initial ledger integration and must be connected before the ledger is the complete product-wide balance source.</p>
+<footer>NextGen Crypto · Wallet lifecycle review · Phase 0 · Static source analysis</footer>
+</main></body></html>

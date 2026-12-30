@@ -27,6 +27,10 @@ import { up as initializeInsuranceFund } from './database/migrations/010_insuran
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
+import { ensureLedgerAccount, ensureUserLedgerAccount, postLedgerTransactionInTransaction } from './services/ledger/ledgerService.js';
+import { ledgerInternals } from './services/ledger/ledgerValidation.js';
+import { up as initializeLedgerFoundation } from './database/migrations/014_ledger_foundation.js';
+import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -65,13 +69,26 @@ redis.on('error', (err) => {
 // ── PostgreSQL init ────────────────────────────────────────────────
 const app = express();
 
+const isPositiveDecimalAmount = (value) => {
+  try {
+    return ledgerInternals.toAtomicUnits(String(value)) > 0n;
+  } catch {
+    return false;
+  }
+};
+
+const isPositiveWalletAmount = (value) => {
+  const raw = String(value ?? '').trim();
+  return /^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(raw) && isPositiveDecimalAmount(raw);
+};
+
 // CORS — allow the CRA dev origin (and any FRONTEND_URL) to call the API
 app.use(
   cors({
     origin: process.env.FRONTEND_URL || 'http://localhost:3000',
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-bypass-2fa', 'x-2fa-verified'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'x-bypass-2fa', 'x-2fa-verified'],
   })
 );
 
@@ -920,26 +937,33 @@ app.get('/api/v1/wallets/getBalance', auth, async (req, res) => {
   }
 });
 
-// ── Internal Friendly Transfers #14 ───────────────────────────────────
-// Instant, fee-free peer-to-peer transfer between users by email/username/QR handle.
-// Debits sender wallet and credits recipient wallet atomically inside a DB transaction,
-// with a transaction record logged for both parties.
+// ── Internal Friendly Transfers ────────────────────────────────────
+// Atomic peer-to-peer wallet transfer with deterministic locking and retry safety.
 app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
   const client = await pool.connect();
   try {
-    const senderId = req.user.id;
+    const senderId = Number(req.user.id);
     const { recipient, coin, amount } = req.body;
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
+    const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
 
-    if (!recipient || !coin || !amount || amount <= 0) {
+    if (
+      typeof recipient !== 'string'
+      || !recipient.trim()
+      || !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
+      || !/^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(amountValue)
+      || !isPositiveDecimalAmount(amountValue)
+    ) {
       return res.status(400).json({
         status: 'error',
-        message: { error: 'recipient, coin and positive amount are required' },
+        message: { error: 'A valid recipient, coin and positive amount with up to 8 decimal places are required' },
       });
     }
+    if (idempotencyKey && idempotencyKey.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key must be at most 128 characters' } });
+    }
 
-    const normalizedCoin = coin.toUpperCase();
-
-    // Resolve recipient by email, username (name), or QR handle.
     const { rows: [recipientUser] } = await query(
       `SELECT id, name, email FROM users
        WHERE lower(email) = lower($1) OR lower(name) = lower($1)
@@ -947,105 +971,184 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
       [recipient.trim()]
     );
     if (!recipientUser) {
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Recipient not found' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Recipient not found' } });
+    }
+    if (recipientUser.id === senderId) {
+      return res.status(400).json({ status: 'error', message: { error: 'Cannot transfer to yourself' } });
     }
 
-    if (recipientUser.id === senderId) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Cannot transfer to yourself' },
-      });
-    }
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ recipientId: recipientUser.id, coin: normalizedCoin, amount: amountValue }))
+      .digest('hex');
 
     await client.query('BEGIN');
 
-    // Lock sender wallet row for the duration of the transaction
-    const { rows: [senderWallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [senderId]
+    if (idempotencyKey) {
+      await client.query(
+        `INSERT INTO idempotency_keys (scope, idempotency_key, request_hash)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (scope, idempotency_key) DO NOTHING`,
+        [`wallet-transfer:${senderId}`, idempotencyKey, requestHash]
+      );
+
+      const { rows: [idempotency] } = await client.query(
+        `SELECT request_hash, status, response_status, response_body
+         FROM idempotency_keys
+         WHERE scope = $1 AND idempotency_key = $2
+         FOR UPDATE`,
+        [`wallet-transfer:${senderId}`, idempotencyKey]
+      );
+
+      if (!idempotency) throw new Error('Unable to reserve transfer idempotency key');
+      if (idempotency.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency-Key was already used for a different transfer' } });
+      }
+      if (idempotency.status === 'SUCCEEDED') {
+        await client.query('COMMIT');
+        return res.status(idempotency.response_status || 200).json(idempotency.response_body);
+      }
+    }
+
+    // Lock both wallets in ascending user-id order to avoid opposite-transfer deadlocks.
+    const { rows: wallets } = await client.query(
+      `SELECT user_id, COALESCE((balances->>$1)::numeric, 0)::text AS asset_balance FROM wallets
+       WHERE user_id = ANY($2::int[])
+       ORDER BY user_id
+       FOR UPDATE`,
+      [normalizedCoin, [senderId, recipientUser.id]]
     );
-    if (!senderWallet) {
+    const walletIds = new Set(wallets.map((wallet) => Number(wallet.user_id)));
+    if (!walletIds.has(senderId)) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Sender wallet not found' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Sender wallet not found' } });
+    }
+    if (!walletIds.has(recipientUser.id)) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Recipient wallet not found' } });
     }
 
-    const senderBalances = typeof senderWallet.balances === 'object'
-      ? senderWallet.balances
-      : JSON.parse(senderWallet.balances || '{}');
-    const senderBalance = Number(senderBalances[normalizedCoin] || 0);
-    if (senderBalance < Number(amount)) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Insufficient balance' },
-      });
-    }
+    const walletByUser = new Map(wallets.map((wallet) => [Number(wallet.user_id), wallet]));
+    const getOpeningBalance = (wallet) => String(wallet.asset_balance ?? '0');
+    const senderLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId: senderId,
+      assetCode: normalizedCoin,
+      openingBalance: getOpeningBalance(walletByUser.get(senderId)),
+      createdBy: senderId
+    });
+    const recipientLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId: recipientUser.id,
+      assetCode: normalizedCoin,
+      openingBalance: getOpeningBalance(walletByUser.get(recipientUser.id)),
+      createdBy: senderId
+    });
 
-    // Lock recipient wallet row
-    const { rows: [recipientWallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [recipientUser.id]
+    const { rows: debited } = await client.query(
+      `UPDATE wallets
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) - $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $3
+         AND COALESCE(NULLIF(balances->>$1, '')::numeric, 0) >= $2::numeric
+       RETURNING id`,
+      [normalizedCoin, amountValue, senderId]
     );
-    if (!recipientWallet) {
+    if (!debited.length) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Recipient wallet not found' },
-      });
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient available balance' } });
     }
 
-    const recipientBalances = typeof recipientWallet.balances === 'object'
-      ? recipientWallet.balances
-      : JSON.parse(recipientWallet.balances || '{}');
+    await client.query(
+      `UPDATE wallets
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) + $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $3`,
+      [normalizedCoin, amountValue, recipientUser.id]
+    );
 
+    const transferRef = crypto.randomUUID();
     const now = new Date();
-    const transferAmount = Number(amount).toFixed(8);
-
-    // Debit sender, credit recipient
-    await client.query(
-      `UPDATE wallets
-       SET balances = $1, updated_at = $2
-       WHERE user_id = $3`,
-      [JSON.stringify({ ...senderBalances, [normalizedCoin]: Number((senderBalance - transferAmount).toFixed(8)) }), now, senderId]
-    );
-    await client.query(
-      `UPDATE wallets
-       SET balances = $1, updated_at = $2
-       WHERE user_id = $3`,
-      [JSON.stringify({ ...recipientBalances, [normalizedCoin]: Number((Number(recipientBalances[normalizedCoin] || 0) + transferAmount).toFixed(8)) }), now, recipientUser.id]
-    );
-
-    // Log the transfer for both parties
-    await client.query(
+    const { rows: [senderTransaction] } = await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
-       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, $5, $5)`,
-      [senderId, normalizedCoin, transferAmount, JSON.stringify({ direction: 'sent', counterparty_id: recipientUser.id, counterparty: recipientUser.email }), now]
+       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4::jsonb, $5, $5)
+       RETURNING id`,
+      [senderId, normalizedCoin, amountValue, JSON.stringify({
+        transfer_ref: transferRef,
+        direction: 'sent',
+        counterparty_id: recipientUser.id,
+        counterparty: recipientUser.email
+      }), now]
     );
     await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
-       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, $5, $5)`,
-      [recipientUser.id, normalizedCoin, transferAmount, JSON.stringify({ direction: 'received', counterparty_id: senderId, counterparty: req.user.email }), now]
+       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4::jsonb, $5, $5)`,
+      [recipientUser.id, normalizedCoin, amountValue, JSON.stringify({
+        transfer_ref: transferRef,
+        direction: 'received',
+        counterparty_id: senderId,
+        counterparty: req.user.email
+      }), now]
+    );
+
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `transfer:${transferRef}`,
+      transactionType: 'WALLET_TRANSFER',
+      scope: `ledger:wallet-transfer:${senderId}`,
+      idempotencyKey: `transfer:${idempotencyKey || transferRef}`,
+      description: 'Internal wallet transfer',
+      createdBy: senderId,
+      metadata: {
+        transferRef,
+        senderId,
+        recipientId: recipientUser.id,
+        assetCode: normalizedCoin
+      },
+      entries: [
+        { accountId: senderLedgerAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amountValue },
+        { accountId: recipientLedgerAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amountValue }
+      ]
+    });
+
+    const responseBody = {
+      status: 'success',
+      data: {
+        id: senderTransaction.id,
+        transfer_ref: transferRef,
+        coin: normalizedCoin,
+        amount: amountValue,
+        status: 'COMPLETED',
+        to: recipientUser.email,
+        created_at: now.toISOString()
+      }
+    };
+
+    if (idempotencyKey) {
+      await client.query(
+        `UPDATE idempotency_keys
+         SET status = 'SUCCEEDED', response_status = 200, response_body = $3::jsonb,
+             resource_type = 'WALLET_TRANSFER', resource_id = $4, updated_at = NOW()
+         WHERE scope = $1 AND idempotency_key = $2`,
+        [`wallet-transfer:${senderId}`, idempotencyKey, JSON.stringify(responseBody), transferRef]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at)
+       VALUES ($1, 'WALLET_TRANSFER_COMPLETED', $2, NOW())`,
+      [senderId, JSON.stringify({ transfer_ref: transferRef, recipient_id: recipientUser.id, coin: normalizedCoin, amount: amountValue })]
     );
 
     await client.query('COMMIT');
-
-    return res.status(200).json({
-      status: 'success',
-      data: {
-        id: null,
-        coin: normalizedCoin,
-        amount: transferAmount,
-        status: 'COMPLETED',
-        to: recipientUser.email,
-        created_at: now.toISOString(),
-      },
-    });
+    return res.status(200).json(responseBody);
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore rollback errors */ }
     console.error('transfer error:', err.message);
@@ -1076,103 +1179,108 @@ app.get('/api/v1/staking/plans', auth, async (_req, res) => {
 app.post('/api/v1/staking/stake', auth, async (req, res) => {
   const client = await pool.connect();
   try {
-    const userId = req.user.id;
-    const { coin, amount, plan_id } = req.body;
+    const userId = Number(req.user.id);
+    const { coin, amount, plan_id: planId } = req.body || {};
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
 
-    if (!coin || !amount || amount <= 0 || !plan_id) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'coin, positive amount and plan_id are required' },
-      });
+    if (!/^[A-Z0-9]{2,10}$/.test(normalizedCoin) || !isPositiveWalletAmount(amountValue) || !planId) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid coin, positive amount and plan_id are required' } });
     }
 
-    const normalizedCoin = coin.toUpperCase();
-
-    // Fetch the staking plan
     const { rows: [plan] } = await query(
       `SELECT id, coin, type, apy, min_amount, lock_period_days, early_withdrawal_penalty_pct
        FROM staking_plans WHERE id = $1 AND is_active = TRUE`,
-      [plan_id]
+      [planId]
     );
-    if (!plan) {
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Staking plan not found or inactive' },
-      });
-    }
-
+    if (!plan) return res.status(404).json({ status: 'error', message: { error: 'Staking plan not found or inactive' } });
     if (plan.coin !== normalizedCoin) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: `Coin mismatch: plan is for ${plan.coin}` },
-      });
+      return res.status(400).json({ status: 'error', message: { error: `Coin mismatch: plan is for ${plan.coin}` } });
     }
-
-    if (Number(amount) < Number(plan.min_amount)) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: `Minimum stake amount is ${plan.min_amount} ${normalizedCoin}` },
-      });
+    if (ledgerInternals.toAtomicUnits(amountValue) < ledgerInternals.toAtomicUnits(String(plan.min_amount))) {
+      return res.status(400).json({ status: 'error', message: { error: `Minimum stake amount is ${plan.min_amount} ${normalizedCoin}` } });
     }
 
     await client.query('BEGIN');
-
-    // Lock sender wallet row
     const { rows: [wallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [userId]
+      `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance
+       FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [userId, normalizedCoin]
     );
     if (!wallet) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Wallet not found' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
     }
-
-    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-    const currentBalance = Number(balances[normalizedCoin] || 0);
-    const stakeAmount = Number(amount).toFixed(8);
-
-    if (currentBalance < Number(stakeAmount)) {
+    if (ledgerInternals.toAtomicUnits(String(wallet.asset_balance || '0')) < ledgerInternals.toAtomicUnits(amountValue)) {
       await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Insufficient balance' },
-      });
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient balance' } });
     }
 
-    // Compute reward rate per hour from APY
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId,
+      assetCode: normalizedCoin,
+      openingBalance: String(wallet.asset_balance || '0'),
+      createdBy: userId
+    });
+    const stakingClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:staking-clearing',
+      assetCode: normalizedCoin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'active-staking-principal' }
+    });
+
     const rewardRatePerHour = Number((Number(plan.apy) / 100 / 365 / 24).toFixed(10));
     const lockedUntil = plan.type === 'locked'
       ? new Date(Date.now() + Number(plan.lock_period_days) * 24 * 60 * 60 * 1000)
       : null;
 
-    // Debit wallet
-    await client.query(
+    const { rows: [updatedWallet] } = await client.query(
       `UPDATE wallets
-       SET balances = $1, updated_at = $2
-       WHERE user_id = $3`,
-      [JSON.stringify({ ...balances, [normalizedCoin]: Number((currentBalance - Number(stakeAmount)).toFixed(8)) }), new Date(), userId]
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE((balances->>$1)::numeric, 0) - $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $3 AND COALESCE((balances->>$1)::numeric, 0) >= $2::numeric
+       RETURNING id`,
+      [normalizedCoin, amountValue, userId]
     );
+    if (!updatedWallet) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient balance' } });
+    }
 
-    // Create user stake
     const { rows: [stake] } = await client.query(
-      `INSERT INTO user_stakes (user_id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active',NOW(),NOW())
+      `INSERT INTO user_stakes
+         (user_id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,0,'active',NOW(),NOW())
        RETURNING id, user_id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at`,
-      [userId, normalizedCoin, plan.type, stakeAmount, plan.apy, lockedUntil, rewardRatePerHour, 0]
+      [userId, normalizedCoin, plan.type, amountValue, plan.apy, lockedUntil, rewardRatePerHour]
     );
 
-    // Log the stake as a transaction
     await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
        VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, NOW(), NOW())`,
-      [userId, normalizedCoin, stakeAmount, JSON.stringify({ direction: 'staked', plan_id: plan.id, plan_type: plan.type, apy: plan.apy })]
+      [userId, normalizedCoin, amountValue, JSON.stringify({ direction: 'staked', stake_id: stake.id, plan_id: plan.id, plan_type: plan.type, apy: plan.apy })]
     );
 
-    await client.query('COMMIT');
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `stake-reserve:${stake.id}`,
+      transactionType: 'STAKE_RESERVE',
+      scope: 'ledger:stake-reserve',
+      idempotencyKey: `stake-reserve:${stake.id}`,
+      description: 'Move wallet liability into staking principal clearing',
+      createdBy: userId,
+      metadata: { stakeId: stake.id, userId, assetCode: normalizedCoin },
+      entries: [
+        { accountId: userLedgerAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amountValue },
+        { accountId: stakingClearingAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amountValue }
+      ]
+    });
 
+    await client.query('COMMIT');
     return res.status(200).json({
       status: 'success',
       data: {
@@ -1183,13 +1291,16 @@ app.post('/api/v1/staking/stake', auth, async (req, res) => {
         apy: stake.apy,
         locked_until: stake.locked_until,
         status: stake.status,
-        created_at: stake.created_at,
-      },
+        created_at: stake.created_at
+      }
     });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('stake error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to stake funds' } });
+    return res.status(err.statusCode || 500).json({
+      status: 'error',
+      message: { error: err.statusCode ? err.message : 'Failed to stake funds' }
+    });
   } finally {
     client.release();
   }
@@ -1217,113 +1328,192 @@ app.get('/api/v1/staking/positions', auth, async (req, res) => {
 app.post('/api/v1/staking/unstake', auth, async (req, res) => {
   const client = await pool.connect();
   try {
-    const userId = req.user.id;
-    const { stake_id } = req.body;
-
-    if (!stake_id) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'stake_id is required' },
-      });
+    const userId = Number(req.user.id);
+    const stakeId = Number(req.body?.stake_id);
+    if (!Number.isSafeInteger(stakeId) || stakeId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid stake_id is required' } });
     }
 
     await client.query('BEGIN');
-
-    // Lock the stake row
     const { rows: [stake] } = await client.query(
       `SELECT * FROM user_stakes WHERE id = $1 AND user_id = $2 FOR UPDATE`,
-      [stake_id, userId]
+      [stakeId, userId]
     );
-    if (!stake) {
+    if (!stake || stake.status !== 'active') {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Stake not found' },
-      });
-    }
-
-    if (stake.status !== 'active') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Stake is not active' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Active stake not found' } });
     }
 
     const normalizedCoin = stake.coin;
-    const stakeAmount = Number(stake.amount);
-    const accumulatedReward = Number(stake.accumulated_reward || 0);
-
-    // Compute early withdrawal penalty for locked stakes unlocked before lock period ends
-    let penaltyPct = 0;
-    let payoutAmount = stakeAmount + accumulatedReward;
+    const stakeAmount = String(stake.amount);
+    const rewardAmount = String(stake.accumulated_reward || '0');
+    const stakeUnits = ledgerInternals.toAtomicUnits(stakeAmount);
+    const rewardUnits = ledgerInternals.toAtomicUnits(rewardAmount);
+    let penaltyPct = '0';
+    let penaltyUnits = 0n;
 
     if (stake.type === 'locked' && stake.locked_until && new Date() < new Date(stake.locked_until)) {
-      const { rows: [plan] } = await query(
-        `SELECT early_withdrawal_penalty_pct FROM staking_plans WHERE coin = $1 AND type = 'locked' LIMIT 1`,
+      const { rows: [plan] } = await client.query(
+        `SELECT early_withdrawal_penalty_pct FROM staking_plans
+         WHERE coin = $1 AND type = 'locked' LIMIT 1`,
         [normalizedCoin]
       );
       if (plan) {
-        penaltyPct = Number(plan.early_withdrawal_penalty_pct || 0);
-        const penalty = Number((stakeAmount * (penaltyPct / 100)).toFixed(8));
-        payoutAmount = Number((stakeAmount + accumulatedReward - penalty).toFixed(8));
+        penaltyPct = String(plan.early_withdrawal_penalty_pct || '0');
+        const penaltyPercentUnits = ledgerInternals.toAtomicUnits(penaltyPct);
+        const rawPenaltyUnits = (stakeUnits * penaltyPercentUnits) / (100n * (10n ** 18n));
+        const eightDecimalScale = 10n ** 10n;
+        penaltyUnits = (rawPenaltyUnits / eightDecimalScale) * eightDecimalScale;
       }
     }
 
-    // Lock user's wallet
+    const payoutUnits = stakeUnits + rewardUnits - penaltyUnits;
+    if (payoutUnits <= 0n) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Calculated payout is not positive' } });
+    }
+    const payoutAmount = ledgerInternals.fromAtomicUnits(payoutUnits);
+    const penaltyAmount = ledgerInternals.fromAtomicUnits(penaltyUnits);
+
     const { rows: [wallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [userId]
+      `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance
+       FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [userId, normalizedCoin]
     );
     if (!wallet) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Wallet not found' },
+      return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+    }
+
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId,
+      assetCode: normalizedCoin,
+      openingBalance: String(wallet.asset_balance || '0'),
+      createdBy: userId
+    });
+    const stakingClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:staking-clearing',
+      assetCode: normalizedCoin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'active-staking-principal' }
+    });
+
+    const { rows: [existingStakeLedger] } = await client.query(
+      `SELECT id FROM ledger_transactions
+       WHERE transaction_type = 'STAKE_RESERVE'
+         AND status = 'POSTED'
+         AND metadata->>'stakeId' = $1
+       LIMIT 1`,
+      [String(stakeId)]
+    );
+    if (!existingStakeLedger) {
+      const stakingOpeningSuspense = await ensureLedgerAccount(client, {
+        accountCode: 'platform:staking-opening-suspense',
+        assetCode: normalizedCoin,
+        accountType: 'SUSPENSE',
+        metadata: { accountPurpose: 'unverified-legacy-active-stakes' }
+      });
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `stake-opening:${stakeId}`,
+        transactionType: 'STAKE_OPENING_BALANCE',
+        scope: 'ledger:stake-opening',
+        idempotencyKey: `stake-opening:${stakeId}`,
+        description: 'Seed a legacy active stake into staking clearing pending reconciliation',
+        createdBy: userId,
+        actorType: 'SERVICE',
+        metadata: { stakeId, userId, assetCode: normalizedCoin, reconciliationStatus: 'UNVERIFIED' },
+        entries: [
+          { accountId: stakingOpeningSuspense.id, side: 'DEBIT', assetCode: normalizedCoin, amount: stakeAmount },
+          { accountId: stakingClearingAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: stakeAmount }
+        ]
       });
     }
 
-    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+    const ledgerEntries = [
+      { accountId: stakingClearingAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: stakeAmount },
+      { accountId: userLedgerAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: payoutAmount }
+    ];
 
-    // Credit wallet back (principal + reward - penalty)
+    if (rewardUnits > 0n) {
+      const rewardSuspenseAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:staking-reward-suspense',
+        assetCode: normalizedCoin,
+        accountType: 'SUSPENSE',
+        metadata: { accountPurpose: 'unverified-staking-reward-funding' }
+      });
+      ledgerEntries.push({ accountId: rewardSuspenseAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: rewardAmount });
+    }
+    if (penaltyUnits > 0n) {
+      const penaltyRevenueAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:staking-penalty-revenue',
+        assetCode: normalizedCoin,
+        accountType: 'FEE_REVENUE',
+        metadata: { accountPurpose: 'early-staking-withdrawal-penalty' }
+      });
+      ledgerEntries.push({ accountId: penaltyRevenueAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: penaltyAmount });
+    }
+
     await client.query(
       `UPDATE wallets
-       SET balances = $1, updated_at = $2
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE((balances->>$1)::numeric, 0) + $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
        WHERE user_id = $3`,
-      [JSON.stringify({ ...balances, [normalizedCoin]: Number((Number(balances[normalizedCoin] || 0) + payoutAmount).toFixed(8)) }), new Date(), userId]
+      [normalizedCoin, payoutAmount, userId]
     );
-
-    // Mark stake as unstaked
     await client.query(
       `UPDATE user_stakes SET status = 'unstaked', updated_at = NOW() WHERE id = $1`,
-      [stake_id]
+      [stakeId]
     );
-
-    // Log the unstake transaction
     await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
        VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, NOW(), NOW())`,
-      [userId, normalizedCoin, Number(payoutAmount).toFixed(8), JSON.stringify({ direction: 'unstaked', stake_id, principal: stakeAmount, reward: accumulatedReward, penalty_pct: penaltyPct })]
+      [userId, normalizedCoin, payoutAmount, JSON.stringify({
+        direction: 'unstaked',
+        stake_id: stakeId,
+        principal: stakeAmount,
+        reward: rewardAmount,
+        penalty_pct: penaltyPct,
+        penalty_amount: penaltyAmount
+      })]
     );
 
-    await client.query('COMMIT');
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `stake-release:${stakeId}`,
+      transactionType: 'STAKE_RELEASE',
+      scope: 'ledger:stake-release',
+      idempotencyKey: `stake-release:${stakeId}`,
+      description: 'Release staking principal and settle reward/penalty amounts',
+      createdBy: userId,
+      metadata: { stakeId, userId, assetCode: normalizedCoin, penaltyPct },
+      entries: ledgerEntries
+    });
 
+    await client.query('COMMIT');
     return res.status(200).json({
       status: 'success',
       data: {
-        id: stake_id,
+        id: stakeId,
         coin: normalizedCoin,
-        amount: Number(stakeAmount).toFixed(8),
-        reward: Number(accumulatedReward).toFixed(8),
-        penalty_pct: penaltyPct,
-        payout: Number(payoutAmount).toFixed(8),
-        status: 'unstaked',
-      },
+        amount: stakeAmount,
+        reward: rewardAmount,
+        penalty_pct: Number(penaltyPct),
+        penalty_amount: penaltyAmount,
+        payout: payoutAmount,
+        status: 'unstaked'
+      }
     });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('unstake error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to unstake funds' } });
+    return res.status(err.statusCode || 500).json({
+      status: 'error',
+      message: { error: err.statusCode ? err.message : 'Failed to unstake funds' }
+    });
   } finally {
     client.release();
   }
@@ -3176,18 +3366,54 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
 
     if (newStatus === 'COMPLETED') {
       const { rows: [wallet] } = await client.query(
-        `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-        [deposit.user_id]
+        `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
+        [deposit.user_id, deposit.coin]
       );
       if (!wallet) {
         await client.query('ROLLBACK');
         return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
       }
-      const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+      const userLedgerAccount = await ensureUserLedgerAccount(client, {
+        userId: deposit.user_id,
+        assetCode: deposit.coin,
+        openingBalance: String(wallet.asset_balance ?? '0'),
+        createdBy: req.user.id
+      });
+      const platformAssetAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:asset',
+        assetCode: deposit.coin,
+        accountType: 'PLATFORM_ASSET',
+        metadata: { accountPurpose: 'platform-asset-balance' }
+      });
+
       await client.query(
-        `UPDATE wallets SET balances = $1, total_deposited = total_deposited + $2, updated_at = NOW() WHERE user_id = $3`,
-        [JSON.stringify({ ...balances, [deposit.coin]: Number((Number(balances[deposit.coin] || 0) + Number(deposit.amount)).toFixed(8)) }), Number(deposit.amount), deposit.user_id]
+        `UPDATE wallets
+         SET balances = jsonb_set(
+           COALESCE(balances, '{}'::jsonb),
+           ARRAY[$1],
+           to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) + $2::numeric),
+           TRUE
+         ),
+         total_deposited = total_deposited + $2::numeric,
+         updated_at = NOW()
+         WHERE user_id = $3`,
+        [deposit.coin, String(deposit.amount), deposit.user_id]
       );
+
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `deposit:${depositId}`,
+        transactionType: 'DEPOSIT_CREDIT',
+        scope: 'ledger:deposit',
+        idempotencyKey: `deposit:${depositId}`,
+        description: 'Admin-approved external deposit',
+        createdBy: req.user.id,
+        actorType: 'ADMIN',
+        metadata: { depositId, userId: deposit.user_id, assetCode: deposit.coin },
+        entries: [
+          { accountId: platformAssetAccount.id, side: 'DEBIT', assetCode: deposit.coin, amount: String(deposit.amount) },
+          { accountId: userLedgerAccount.id, side: 'CREDIT', assetCode: deposit.coin, amount: String(deposit.amount) }
+        ]
+      });
     }
 
     await client.query(
@@ -3231,56 +3457,163 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
   const client = await pool.connect();
   try {
     const withdrawalId = Number(req.params.id);
-    const { status: newStatus } = req.body;
-    if (!newStatus || !['COMPLETED', 'REJECTED'].includes(newStatus)) {
-      return res.status(400).json({ status: 'error', message: { error: "status must be 'COMPLETED' or 'REJECTED'" } });
+    const { status: newStatus, txid } = req.body || {};
+    if (!Number.isSafeInteger(withdrawalId) || withdrawalId <= 0
+      || !['COMPLETED', 'REJECTED'].includes(newStatus)) {
+      return res.status(400).json({ status: 'error', message: { error: "A valid withdrawal id and status 'COMPLETED' or 'REJECTED' are required" } });
+    }
+    if (newStatus === 'COMPLETED' && (!txid || typeof txid !== 'string' || txid.trim().length < 10 || txid.trim().length > 255)) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid external transaction id is required to complete a withdrawal' } });
     }
 
     await client.query('BEGIN');
-
     const { rows: [withdrawal] } = await client.query(
       `SELECT * FROM transactions WHERE id = $1 AND type = 'WITHDRAWAL' FOR UPDATE`,
       [withdrawalId]
     );
-    if (!withdrawal) {
+    if (!withdrawal || withdrawal.status !== 'PENDING') {
       await client.query('ROLLBACK');
-      return res.status(404).json({ status: 'error', message: { error: 'Withdrawal not found' } });
-    }
-    if (withdrawal.status !== 'PENDING') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ status: 'error', message: { error: 'Withdrawal already processed' } });
+      return res.status(404).json({ status: 'error', message: { error: 'Pending withdrawal not found' } });
     }
 
-    await client.query(
-      `UPDATE transactions SET status = $1, updated_at = NOW() WHERE id = $2`,
-      [newStatus, withdrawalId]
+    const fundsReserved = withdrawal.metadata?.funds_reserved === true;
+    if (!fundsReserved) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Withdrawal has no recorded funds reservation and cannot be settled or refunded automatically' } });
+    }
+
+    const { rows: [wallet] } = await client.query(
+      `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [withdrawal.user_id, withdrawal.coin]
     );
+    if (!wallet) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Wallet not found for reserved withdrawal' } });
+    }
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId: withdrawal.user_id,
+      assetCode: withdrawal.coin,
+      openingBalance: String(wallet.asset_balance ?? '0'),
+      createdBy: req.user.id
+    });
+    const withdrawalClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:withdrawal-clearing',
+      assetCode: withdrawal.coin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'pending-withdrawal-reservations' }
+    });
 
-    if (newStatus === 'REJECTED') {
-      const { rows: [wallet] } = await client.query(
-        `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-        [withdrawal.user_id]
+    const { rows: [clearingBalance] } = await client.query(
+      `SELECT COALESCE(SUM(CASE WHEN e.entry_side = 'CREDIT' THEN e.amount ELSE -e.amount END), 0) >= $3::numeric AS sufficient
+       FROM ledger_entries e
+       JOIN ledger_transactions t ON t.id = e.ledger_transaction_id
+       WHERE e.ledger_account_id = $1
+         AND t.transaction_type = 'WITHDRAWAL_RESERVE'
+         AND t.status = 'POSTED'
+         AND t.metadata->>'withdrawalId' = $2`,
+      [withdrawalClearingAccount.id, String(withdrawalId), String(withdrawal.amount)]
+    );
+    if (!clearingBalance?.sufficient) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Ledger clearing balance does not cover this withdrawal reservation' } });
+    }
+
+    if (newStatus === 'COMPLETED') {
+      const platformAssetAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:asset',
+        assetCode: withdrawal.coin,
+        accountType: 'PLATFORM_ASSET',
+        metadata: { accountPurpose: 'platform-asset-balance' }
+      });
+      const { rows: [assetBalance] } = await client.query(
+        `SELECT COALESCE(SUM(CASE WHEN entry_side = 'DEBIT' THEN amount ELSE -amount END), 0) >= $2::numeric AS sufficient
+         FROM ledger_entries WHERE ledger_account_id = $1`,
+        [platformAssetAccount.id, String(withdrawal.amount)]
       );
-      if (wallet) {
-        const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-        await client.query(
-          `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-          [JSON.stringify({ ...balances, [withdrawal.coin]: Number((Number(balances[withdrawal.coin] || 0) + Number(withdrawal.amount)).toFixed(8)) }), withdrawal.user_id]
-        );
+      if (!assetBalance?.sufficient) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Platform asset ledger balance does not cover this withdrawal settlement' } });
       }
+
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `withdrawal-complete:${withdrawalId}`,
+        transactionType: 'WITHDRAWAL_SETTLEMENT',
+        scope: 'ledger:withdrawal-settlement',
+        idempotencyKey: `withdrawal-complete:${withdrawalId}`,
+        description: 'Settle a reserved external withdrawal',
+        createdBy: req.user.id,
+        actorType: 'ADMIN',
+        metadata: { withdrawalId, userId: withdrawal.user_id, txid: txid.trim() },
+        entries: [
+          { accountId: withdrawalClearingAccount.id, side: 'DEBIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) },
+          { accountId: platformAssetAccount.id, side: 'CREDIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) }
+        ]
+      });
+    } else {
+      await client.query(
+        `UPDATE wallets
+         SET balances = jsonb_set(
+           COALESCE(balances, '{}'::jsonb),
+           ARRAY[$1],
+           to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) + $2::numeric),
+           TRUE
+         ),
+         updated_at = NOW()
+         WHERE user_id = $3`,
+        [withdrawal.coin, String(withdrawal.amount), withdrawal.user_id]
+      );
+
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `withdrawal-reject:${withdrawalId}`,
+        transactionType: 'WITHDRAWAL_REFUND',
+        scope: 'ledger:withdrawal-refund',
+        idempotencyKey: `withdrawal-reject:${withdrawalId}`,
+        description: 'Release a rejected withdrawal reservation back to the customer',
+        createdBy: req.user.id,
+        actorType: 'ADMIN',
+        metadata: { withdrawalId, userId: withdrawal.user_id },
+        entries: [
+          { accountId: withdrawalClearingAccount.id, side: 'DEBIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) },
+          { accountId: userLedgerAccount.id, side: 'CREDIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) }
+        ]
+      });
     }
 
     await client.query(
-      `INSERT INTO audit_logs (user_id, action, details, created_at) VALUES ($1, 'WITHDRAWAL_REVIEWED', $2, NOW())`,
-      [withdrawal.user_id, JSON.stringify({ withdrawal_id: withdrawalId, decision: newStatus, reviewed_by: req.user.id })]
+      `UPDATE transactions
+       SET status = $1,
+           txid = CASE WHEN $1 = 'COMPLETED' THEN $2 ELSE txid END,
+           updated_at = NOW()
+       WHERE id = $3`,
+      [newStatus, newStatus === 'COMPLETED' ? txid.trim() : null, withdrawalId]
+    );
+    if (newStatus === 'COMPLETED') {
+      await client.query(
+        `UPDATE wallets
+         SET total_withdrawn = total_withdrawn + $1::numeric, updated_at = NOW()
+         WHERE user_id = $2`,
+        [String(withdrawal.amount), withdrawal.user_id]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at)
+       VALUES ($1, 'WITHDRAWAL_REVIEWED', $2, NOW())`,
+      [withdrawal.user_id, JSON.stringify({
+        withdrawal_id: withdrawalId,
+        decision: newStatus,
+        reviewed_by: req.user.id,
+        funds_reserved: true,
+        txid: newStatus === 'COMPLETED' ? txid.trim() : null
+      })]
     );
 
     await client.query('COMMIT');
     return res.status(200).json({ status: 'success', message: { message: `Withdrawal ${newStatus.toLowerCase()}` } });
   } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    try { await client.query('ROLLBACK'); } catch { /* ignore rollback errors */ }
     console.error('admin withdrawal review error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to review withdrawal' } });
+    return res.status(err.statusCode || 500).json({ status: 'error', message: { error: err.statusCode ? err.message : 'Failed to review withdrawal' } });
   } finally {
     client.release();
   }
@@ -4655,33 +4988,65 @@ app.get('/api/v1/deposits', auth, async (req, res) => {
   }
 });
 
-// POST /api/v1/deposits — submit a new deposit (create pending transaction record)
+// POST /api/v1/deposits — create an idempotent pending deposit record
 app.post('/api/v1/deposits', auth, async (req, res) => {
   try {
     const userId = req.user.id;
     const { coin, amount, address } = req.body;
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
+    const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
 
-    if (!coin || !amount || amount <= 0) {
+    if (
+      !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
+      || !/^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(amountValue)
+      || !isPositiveDecimalAmount(amountValue)
+    ) {
       return res.status(400).json({
         status: 'error',
-        message: { error: 'coin and positive amount are required' },
+        message: { error: 'A valid coin and positive amount with up to 8 decimal places are required' },
       });
     }
+    if (idempotencyKey && idempotencyKey.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key must be at most 128 characters' } });
+    }
 
-    const { rows } = await query(
-      `INSERT INTO transactions (user_id, coin, amount, address, status)
-       VALUES ($1,$2,$3,'pending', $4)
-       RETURNING id, user_id, coin, amount, address, status, created_at`,
-      [userId, coin, amount, address || null]
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ coin: normalizedCoin, amount: amountValue, address: address || null }))
+      .digest('hex');
+
+    let { rows } = await query(
+      `INSERT INTO transactions
+         (user_id, type, coin, amount, address, status, idempotency_key, request_hash)
+       VALUES ($1, 'DEPOSIT', $2, $3, $4, 'PENDING', $5, $6)
+       ON CONFLICT (user_id, type, idempotency_key)
+         WHERE idempotency_key IS NOT NULL DO NOTHING
+       RETURNING id, user_id, coin, amount, address, status, created_at, request_hash`,
+      [userId, normalizedCoin, amountValue, address || null, idempotencyKey, requestHash]
     );
 
-    res.status(200).json({
+    let deposit = rows[0];
+    if (!deposit && idempotencyKey) {
+      const existing = await query(
+        `SELECT id, user_id, coin, amount, address, status, created_at, request_hash
+         FROM transactions
+         WHERE user_id = $1 AND type = 'DEPOSIT' AND idempotency_key = $2`,
+        [userId, idempotencyKey]
+      );
+      deposit = existing.rows[0];
+      if (deposit && deposit.request_hash !== requestHash) {
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency-Key was already used for a different deposit request' } });
+      }
+    }
+    if (!deposit) throw new Error('Unable to create deposit request');
+
+    return res.status(201).json({
       status: 'success',
-      data: { id: rows[0].id, coin: rows[0].coin, amount: rows[0].amount, status: rows[0].status, created_at: rows[0].created_at },
+      data: { id: deposit.id, coin: deposit.coin, amount: deposit.amount, status: deposit.status, created_at: deposit.created_at },
     });
   } catch (err) {
     console.error('create deposit error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create deposit record' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create deposit record' } });
   }
 });
 
@@ -4717,41 +5082,143 @@ app.get('/api/v1/withdrawals', auth, async (req, res) => {
   }
 });
 
-// POST /api/v1/withdrawals — submit a withdrawal request
+// POST /api/v1/withdrawals — reserve wallet funds and create a pending request
 app.post('/api/v1/withdrawals', auth, async (req, res) => {
+  const client = await pool.connect();
   try {
     const userId = req.user.id;
     const { coin, amount, address } = req.body;
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
+    const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
 
-    if (!coin || !amount || amount <= 0) {
+    if (
+      !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
+      || !/^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(amountValue)
+      || !isPositiveDecimalAmount(amountValue)
+    ) {
       return res.status(400).json({
         status: 'error',
-        message: { error: 'coin and positive amount are required' },
+        message: { error: 'A valid coin and positive amount with up to 8 decimal places are required' },
       });
     }
-
-    if (!address) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'address is required' },
-      });
+    if (!address || typeof address !== 'string' || address.trim().length > 255) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal address is required' } });
+    }
+    if (idempotencyKey && idempotencyKey.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key must be at most 128 characters' } });
     }
 
-    // Mock withdrawal: create pending record
-    const { rows } = await query(
-      `INSERT INTO transactions (user_id, coin, amount, address, status)
-       VALUES ($1,$2,$3,$4,'pending')
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ coin: normalizedCoin, amount: amountValue, address: address.trim() }))
+      .digest('hex');
+
+    await client.query('BEGIN');
+
+    const { rows: insertedRows } = await client.query(
+      `INSERT INTO transactions
+         (user_id, type, coin, amount, address, status, idempotency_key, request_hash, metadata)
+       VALUES ($1, 'WITHDRAWAL', $2, $3, $4, 'PENDING', $5, $6, $7::jsonb)
+       ON CONFLICT (user_id, type, idempotency_key)
+         WHERE idempotency_key IS NOT NULL DO NOTHING
        RETURNING id, user_id, coin, amount, address, status, created_at`,
-      [userId, coin, amount, address]
+      [userId, normalizedCoin, amountValue, address.trim(), idempotencyKey, requestHash, JSON.stringify({ funds_reserved: true })]
     );
 
-    res.status(200).json({
+    let withdrawal = insertedRows[0];
+    if (!withdrawal && idempotencyKey) {
+      const { rows: [existing] } = await client.query(
+        `SELECT id, user_id, coin, amount, address, status, created_at, request_hash
+         FROM transactions
+         WHERE user_id = $1 AND type = 'WITHDRAWAL' AND idempotency_key = $2
+         FOR UPDATE`,
+        [userId, idempotencyKey]
+      );
+      if (existing && existing.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency-Key was already used for a different withdrawal request' } });
+      }
+      withdrawal = existing;
+      await client.query('COMMIT');
+      if (!withdrawal) throw new Error('Unable to create withdrawal request');
+      return res.status(200).json({
+        status: 'success',
+        data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, created_at: withdrawal.created_at },
+      });
+    }
+
+    const { rows: [wallet] } = await client.query(
+      `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [userId, normalizedCoin]
+    );
+    if (!wallet) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+    }
+
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId,
+      assetCode: normalizedCoin,
+      openingBalance: String(wallet.asset_balance ?? '0'),
+      createdBy: userId
+    });
+    const withdrawalClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:withdrawal-clearing',
+      assetCode: normalizedCoin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'pending-withdrawal-reservations' }
+    });
+
+    const { rows: updatedWallets } = await client.query(
+      `UPDATE wallets
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$2],
+         to_jsonb(COALESCE(NULLIF(balances->>$2, '')::numeric, 0) - $3::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $1
+         AND COALESCE(NULLIF(balances->>$2, '')::numeric, 0) >= $3::numeric
+       RETURNING id`,
+      [userId, normalizedCoin, amountValue]
+    );
+    if (!updatedWallets.length) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient available balance' } });
+    }
+
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `withdrawal-reserve:${withdrawal.id}`,
+      transactionType: 'WITHDRAWAL_RESERVE',
+      scope: `ledger:withdrawal-reserve:${userId}`,
+      idempotencyKey: `withdrawal:${withdrawal.id}`,
+      description: 'Reserve customer wallet funds for a withdrawal request',
+      createdBy: userId,
+      metadata: { withdrawalId: withdrawal.id, userId, assetCode: normalizedCoin },
+      entries: [
+        { accountId: userLedgerAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amountValue },
+        { accountId: withdrawalClearingAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amountValue }
+      ]
+    });
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at)
+       VALUES ($1, 'WITHDRAWAL_RESERVED', $2, NOW())`,
+      [userId, JSON.stringify({ withdrawal_id: withdrawal.id, coin: normalizedCoin, amount: amountValue })]
+    );
+
+    await client.query('COMMIT');
+    return res.status(201).json({
       status: 'success',
-      data: { id: rows[0].id, coin: rows[0].coin, amount: rows[0].amount, address: rows[0].address, status: rows[0].status, created_at: rows[0].created_at },
+      data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, created_at: withdrawal.created_at },
     });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('create withdrawal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create withdrawal record' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create withdrawal record' } });
+  } finally {
+    client.release();
   }
 });
 
@@ -6009,6 +6476,8 @@ async function start() {
     await initializeInstitutional();
     await initializeAlgo();
     await initializeMobile();
+    await initializeLedgerFoundation();
+    await initializeTransactionLifecycle();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
