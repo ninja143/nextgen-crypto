@@ -3854,12 +3854,12 @@ app.post('/api/v1/institutional/transfer', auth, async (req, res) => {
       const walletBalances = parseJsonBalances(wallet.balances);
       const parentHave = Number(walletBalances[normalizedCoin] || 0);
       parentWalletOpeningBalance = String(walletBalances[normalizedCoin] || '0');
+      const subBalances = parseJsonBalances(sub.balances);
       ledgerTargetSub = { id: sub.id, openingBalance: String(subBalances[normalizedCoin] || '0') };
       if (parentHave < Number(amt)) {
         await client.query('ROLLBACK');
         return res.status(400).json({ status: 'error', message: { error: 'Insufficient parent wallet balance' } });
       }
-      const subBalances = parseJsonBalances(sub.balances);
       await client.query('UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2', [
         JSON.stringify({ ...walletBalances, [normalizedCoin]: Number((parentHave - Number(amt)).toFixed(8)) }),
         req.user.id
