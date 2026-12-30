@@ -330,8 +330,18 @@ export const ensureInstitutionalSubAccountLedgerAccount = async (client, {
     'SELECT metadata FROM ledger_accounts WHERE id = $1 FOR UPDATE',
     [account.id]
   );
-  if (locked?.metadata?.opening_balance_seeded === true) return account;
   const amount = String(openingBalance ?? '0').trim();
+  if (locked?.metadata?.opening_balance_seeded === true) {
+    const { rows: [balance] } = await client.query(
+      `SELECT COALESCE(SUM(CASE WHEN entry_side = 'CREDIT' THEN amount ELSE -amount END), 0)::text AS balance
+       FROM ledger_entries WHERE ledger_account_id = $1 AND asset_code = $2`,
+      [account.id, asset]
+    );
+    if (ledgerInternals.toAtomicUnits(String(balance.balance)) !== ledgerInternals.toAtomicUnits(amount)) {
+      throw new Error(`Institutional sub-account/ledger mismatch for sub-account ${Number(subAccountId)} and ${asset}; reconcile before transfer`);
+    }
+    return account;
+  }
   if (!/^0(?:\\.0+)?$/.test(amount)) {
     const suspense = await ensureLedgerAccount(client, {
       accountCode: 'platform:institutional-opening-balance-suspense',
