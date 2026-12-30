@@ -7,10 +7,7 @@ import http from 'http';
 import cors from 'cors';
 import { Server as SocketIOServer } from 'socket.io';
 import { createSubscriptionPolicy, extractSocketToken, normalizeMarketPair } from './realtime/socketSecurity.js';
-import { createRequire } from 'module';
-
-const require = createRequire(import.meta.url);
-const LiquidityRouter = require('../src/services/LiquidityRouter.js');
+import LiquidityRouter from '../src/services/LiquidityRouter.js';
 import jwt from 'jsonwebtoken';
 import net from 'node:net';
 import { authenticateApiKeyCredentials, createApiKeyAuth, hasApiPermission, requireApiKeyPermission } from './middleware/apiKeyAuth.js';
@@ -563,6 +560,14 @@ const auth = (req, res, next) => {
   } catch {
     res.status(401).json({ status: 'error', message: { error: 'Invalid or expired token' } });
   }
+};
+
+// Role gate: only users with role 'admin' may access admin routes
+const isAdmin = (req, res, next) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ status: 'error', message: { error: 'Admin access required' } });
+  }
+  next();
 };
 
 // API Key authentication middleware
@@ -5354,6 +5359,7 @@ app.get('/api/v1/derivatives/options', auth, async (req, res) => {
 
 // ── Smart Order Router v1 ─────────────────────────────────────────
 const liquidityRouter = new LiquidityRouter();
+const smartOrderRouter = new SmartOrderRouter();
 const LQ_SYMBOLS = ['BTC', 'ETH', 'BNB'];
 
 const serializeRouterOrder = (order) => ({
