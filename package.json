@@ -19,7 +19,10 @@
     "lint": "eslint --ext .js,.jsx ./src",
     "lint:fix": "eslint --fix --ext .js,.jsx ./src",
     "test:ledger": "node --test server/services/ledger/ledgerService.test.js",
-    "test:ledger:integration": "node --test server/services/ledger/ledgerIntegration.test.js"
+    "test:ledger:integration": "node --test server/services/ledger/ledgerIntegration.test.js",
+    "test:realtime": "node --test server/realtime/socketSecurity.test.js",
+    "test:router": "node --test server/services/execution/smartOrderRouter.test.js",
+    "test:multisig": "node --test server/services/custody/multisigPolicy.test.js"
   },
   "config-overrides-path": "./config-overrides.cjs",
   "dependencies": {
@@ -110,7 +113,8 @@
     "workbox-precaching": "^6.6.0",
     "workbox-routing": "^6.6.0",
     "workbox-strategies": "^6.6.0",
-    "yup": "^0.32.11"
+    "yup": "^0.32.11",
+    "@sentry/react": "^11.29.0"
   },
   "devDependencies": {
     "@babel/core": "^7.15.5",

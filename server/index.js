@@ -6,6 +6,7 @@ import express from 'express';
 import http from 'http';
 import cors from 'cors';
 import { Server as SocketIOServer } from 'socket.io';
+import { createSubscriptionPolicy, extractSocketToken, normalizeMarketPair } from './realtime/socketSecurity.js';
 import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
@@ -14,6 +15,8 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import pool, { query } from './database/connections/database.js';
+import { SmartOrderRouter } from './services/execution/smartOrderRouter.js';
+import { recordSignerApproval } from './services/custody/multisigPolicy.js';
 import { initializeDatabase } from './database/migrations/001_init.js';
 import { up as initializeMultiSigCustody } from './database/migrations/002_multi_sig_custody.js';
 import { up as initializeKycCompliance } from './database/migrations/003_kyc_compliance.js';
@@ -25,6 +28,8 @@ import { up as initializeDexAggregator } from './database/migrations/008_dex_agg
 import { up as initializeGamification } from './database/migrations/009_gamification.js';
 import { up as initializeInsuranceFund } from './database/migrations/010_insurance_fund.js';
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
+import { up as initializeSmartOrderRouter } from './database/migrations/101_smart_order_router.js';
+import { up as initializeMultisigExecutionBoundary } from './database/migrations/102_multisig_execution_boundary.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
 import { ensureLedgerAccount, ensureUserLedgerAccount, postLedgerTransactionInTransaction } from './services/ledger/ledgerService.js';
@@ -67,6 +72,7 @@ redis.on('error', (err) => {
 });
 
 // ── PostgreSQL init ────────────────────────────────────────────────
+let executionNamespace = null;
 const app = express();
 
 const isPositiveDecimalAmount = (value) => {
@@ -3675,6 +3681,19 @@ app.post('/api/v1/orders', auth, async (req, res) => {
 
     const order = await createOrder(userId, { pair, side, type, price, amount });
 
+    if (executionNamespace) {
+      executionNamespace.to(`user:${userId}`).volatile.emit('execution:report', {
+        order_id: order.id,
+        pair: order.pair,
+        side: order.side,
+        type: order.type,
+        status: order.status,
+        price: order.price,
+        amount: order.amount,
+        created_at: order.created_at || new Date().toISOString()
+      });
+    }
+
     if (order.status === 'FILLED') {
       notifyMobileUser(userId, 'order_filled', 'Order filled', `${String(order.side).toUpperCase()} ${order.amount} ${order.pair} @ ${order.price}`);
     } else {
@@ -4440,90 +4459,260 @@ app.get('/api/v1/derivatives/options', auth, async (req, res) => {
   });
 });
 
-// ── Liquidity Router (Roadmap #3) ─────────────────────────────────
+// ── Smart Order Router v1 ─────────────────────────────────────────
 const liquidityRouter = new LiquidityRouter();
 const LQ_SYMBOLS = ['BTC', 'ETH', 'BNB'];
-const LIQUIDITY_PROVIDERS = [
-  { name: 'Binance Spot', type: 'cex', baseFeeRate: 0.001, liquidityDepth: 2500000, maxOrderSize: 5000000, speedScore: 0.95, riskScore: 0.12, makerRebate: 0 },
-  { name: 'Kraken Pro', type: 'cex', baseFeeRate: 0.0012, liquidityDepth: 900000, maxOrderSize: 2000000, speedScore: 0.85, riskScore: 0.18, makerRebate: 0 },
-  { name: 'Coinbase Advanced', type: 'cex', baseFeeRate: 0.004, liquidityDepth: 1200000, maxOrderSize: 3000000, speedScore: 0.9, riskScore: 0.1, makerRebate: 0 },
-  { name: 'Uniswap V3', type: 'dex', baseFeeRate: 0.003, liquidityDepth: 1800000, maxOrderSize: 4000000, speedScore: 0.65, riskScore: 0.35, makerRebate: 0 },
-  { name: 'dYdX', type: 'dex', baseFeeRate: 0.002, liquidityDepth: 700000, maxOrderSize: 1500000, speedScore: 0.75, riskScore: 0.3, makerRebate: 0.0002 },
-  { name: 'Osmosis', type: 'dex', baseFeeRate: 0.0025, liquidityDepth: 400000, maxOrderSize: 1000000, speedScore: 0.6, riskScore: 0.4, makerRebate: 0 },
-];
-for (const p of LIQUIDITY_PROVIDERS) liquidityRouter.registerProvider(p.name, p);
 
-// GET /api/v1/liquidity/providers — registered liquidity providers
+const serializeRouterOrder = (order) => ({
+  id: String(order.id),
+  client_order_id: order.client_order_id,
+  symbol: order.symbol,
+  side: order.side,
+  quantity: order.quantity,
+  status: order.status,
+  selected_venue: order.selected_venue,
+  quote_snapshot: order.quote_snapshot,
+  decision: order.decision,
+  created_at: order.created_at,
+  updated_at: order.updated_at
+});
+
+const csvValue = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+
+// GET /api/v1/liquidity/providers — venue adapter catalogue and health
 app.get('/api/v1/liquidity/providers', auth, async (_req, res) => {
   try {
-    const providers = Array.from(liquidityRouter.providers.values()).map((p) => ({
-      name: p.name,
-      type: p.type,
-      isActive: p.isActive,
-      baseFeeRate: p.baseFeeRate,
-      liquidityDepth: p.liquidityDepth,
-      maxOrderSize: p.maxOrderSize,
-      speedScore: p.speedScore,
-      riskScore: p.riskScore,
-      makerRebate: p.makerRebate,
-      lastHealthCheck: p.lastHealthCheck,
-    }));
-    res.status(200).json({ status: 'success', data: { providers } });
+    const health = await smartOrderRouter.getVenueHealth();
+    const providers = smartOrderRouter.adapters.map((adapter) => {
+      const healthInfo = health.find((item) => item.venue === adapter.name) || {};
+      return {
+        name: adapter.name,
+        type: adapter.mode,
+        isActive: Boolean(healthInfo.healthy),
+        health: healthInfo,
+        feeRate: adapter.feeRate ?? null,
+        liquidityDepth: adapter.depthUsd ?? null,
+        maxOrderSize: adapter.maxOrderUsd ?? null,
+        latencyMs: adapter.latencyMs ?? null
+      };
+    });
+    return res.status(200).json({ status: 'success', data: { providers } });
   } catch (err) {
     console.error('list liquidity providers error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to list liquidity providers' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to list liquidity providers' } });
   }
 });
 
-// POST /api/v1/liquidity/route — smart-route an order across providers
+// POST /api/v1/liquidity/route — calculate a transparent route preview only
 app.post('/api/v1/liquidity/route', auth, async (req, res) => {
   try {
-    const { symbol, side, quantity, useCase } = req.body || {};
-    const s = String(symbol || '').toUpperCase();
-    if (!LQ_SYMBOLS.includes(s)) {
-      return res.status(400).json({ status: 'error', message: { error: `Unsupported symbol. Supported: ${LQ_SYMBOLS.join(', ')}` } });
+    const { symbol, side, quantity } = req.body || {};
+    const quantityValue = String(quantity ?? '').trim();
+    if (!/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(quantityValue) || Number(quantityValue) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be positive with up to 8 decimal places' } });
     }
-    const sSide = String(side || 'BUY').toUpperCase();
-    if (!['BUY', 'SELL'].includes(sSide)) {
-      return res.status(400).json({ status: 'error', message: { error: "Side must be 'BUY' or 'SELL'" } });
-    }
-    const q = Number(quantity);
-    if (!Number.isFinite(q) || q <= 0) {
-      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be a positive number' } });
-    }
-    const result = await liquidityRouter.findOptimalRoute(s, sSide, q, useCase || 'institutional');
-    res.status(200).json({ status: 'success', data: result });
+    const decision = await smartOrderRouter.preview({ symbol, side, quantity: quantityValue });
+    await query(
+      'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
+      [req.user.id, 'LIQUIDITY_ROUTE_PREVIEW', JSON.stringify(decision), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: decision });
   } catch (err) {
-    if (String(err.message || '').startsWith('No liquidity')) {
-      return res.status(400).json({ status: 'error', message: { error: err.message } });
-    }
-    console.error('liquidity route error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to route order' } });
+    const status = err.statusCode || (String(err.message || '').startsWith('No healthy venue') ? 400 : 500);
+    if (status === 500) console.error('liquidity route preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to preview route' : err.message } });
   }
 });
 
-// POST /api/v1/liquidity/batch — batch-execute multiple orders
+// POST /api/v1/liquidity/orders — persist an idempotent route preview (does not submit a live order)
+app.post('/api/v1/liquidity/orders', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { symbol, side, quantity } = req.body || {};
+    const normalizedSymbol = String(symbol || '').trim().toUpperCase();
+    const normalizedSide = String(side || '').trim().toUpperCase();
+    const quantityValue = String(quantity ?? '').trim();
+    const clientOrderId = String(req.get('Idempotency-Key') || req.body?.clientOrderId || '').trim();
+
+    if (!clientOrderId || clientOrderId.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key or clientOrderId (max 128 characters) is required' } });
+    }
+    if (!/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(quantityValue) || Number(quantityValue) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be positive with up to 8 decimal places' } });
+    }
+
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ symbol: normalizedSymbol, side: normalizedSide, quantity: quantityValue }))
+      .digest('hex');
+
+    await client.query('BEGIN');
+    const { rows: [existing] } = await client.query(
+      `SELECT * FROM router_orders
+       WHERE user_id = $1 AND client_order_id = $2
+       FOR UPDATE`,
+      [req.user.id, clientOrderId]
+    );
+
+    if (existing) {
+      if (existing.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency key was already used for a different router request' } });
+      }
+      await client.query('COMMIT');
+      return res.status(200).json({ status: 'success', data: serializeRouterOrder(existing) });
+    }
+
+    const decision = await smartOrderRouter.preview({
+      symbol: normalizedSymbol,
+      side: normalizedSide,
+      quantity: quantityValue
+    });
+
+    const { rows: insertedRows } = await client.query(
+      `INSERT INTO router_orders
+         (user_id, client_order_id, request_hash, symbol, side, quantity, status,
+          selected_venue, quote_snapshot, decision)
+       VALUES ($1, $2, $3, $4, $5, $6, 'PREVIEWED', $7, $8::jsonb, $9::jsonb)
+       ON CONFLICT (user_id, client_order_id) DO NOTHING
+       RETURNING *`,
+      [
+        req.user.id,
+        clientOrderId,
+        requestHash,
+        decision.symbol,
+        decision.side,
+        String(decision.quantity),
+        decision.selectedVenue,
+        JSON.stringify(decision.selectedQuote),
+        JSON.stringify(decision)
+      ]
+    );
+
+    let order = insertedRows[0];
+    if (!order) {
+      const { rows: [concurrentOrder] } = await client.query(
+        `SELECT * FROM router_orders
+         WHERE user_id = $1 AND client_order_id = $2
+         FOR UPDATE`,
+        [req.user.id, clientOrderId]
+      );
+      if (!concurrentOrder || concurrentOrder.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency key conflicts with another router request' } });
+      }
+      order = concurrentOrder;
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'SMART_ROUTER_PREVIEW_CREATED', $2, $3)`,
+      [req.user.id, JSON.stringify({ router_order_id: order.id, client_order_id: clientOrderId, selected_venue: decision.selectedVenue }), req.ip]
+    );
+
+    await client.query('COMMIT');
+    return res.status(insertedRows.length ? 201 : 200).json({ status: 'success', data: serializeRouterOrder(order) });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    const status = err.statusCode || (String(err.message || '').startsWith('No healthy venue') ? 503 : 500);
+    if (status === 500) console.error('create router preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to create router preview' : err.message } });
+  } finally {
+    client.release();
+  }
+});
+
+// GET /api/v1/liquidity/orders/:id — fetch only the authenticated user's router order
+app.get('/api/v1/liquidity/orders/:id', auth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid router order id' } });
+    }
+    const { rows: [order] } = await query(
+      'SELECT * FROM router_orders WHERE id = $1 AND user_id = $2',
+      [id, req.user.id]
+    );
+    if (!order) return res.status(404).json({ status: 'error', message: { error: 'Router order not found' } });
+    return res.status(200).json({ status: 'success', data: serializeRouterOrder(order) });
+  } catch (err) {
+    console.error('fetch router order error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch router order' } });
+  }
+});
+
+// GET /api/v1/liquidity/orders/:id/report — JSON or CSV route decision report
+app.get('/api/v1/liquidity/orders/:id/report', auth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid router order id' } });
+    }
+    const { rows: [order] } = await query(
+      'SELECT * FROM router_orders WHERE id = $1 AND user_id = $2',
+      [id, req.user.id]
+    );
+    if (!order) return res.status(404).json({ status: 'error', message: { error: 'Router order not found' } });
+
+    const report = serializeRouterOrder(order);
+    if (String(req.query.format || '').toLowerCase() === 'csv') {
+      const quotes = [order.decision?.selectedQuote, ...(order.decision?.alternatives || []), ...(order.decision?.excludedVenues || [])].filter(Boolean);
+      const headers = ['venue', 'mode', 'eligible', 'rank', 'price', 'fee', 'totalCost', 'netProceeds', 'quoteAgeMs', 'selected', 'exclusionReason', 'reason'];
+      const rows = quotes.map((quote) => headers.map((header) => csvValue(quote[header])).join(','));
+      return res
+        .set('Content-Type', 'text/csv; charset=utf-8')
+        .set('Content-Disposition', `attachment; filename="router-order-${id}-report.csv"`)
+        .status(200)
+        .send([headers.join(','), ...rows].join('\n'));
+    }
+    return res.status(200).json({ status: 'success', data: { order: report, decision: order.decision } });
+  } catch (err) {
+    console.error('router report error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to generate router report' } });
+  }
+});
+
+// POST /api/v1/liquidity/batch — create route previews for a batch (no execution)
 app.post('/api/v1/liquidity/batch', auth, async (req, res) => {
   try {
     const { orders } = req.body || {};
     if (!Array.isArray(orders) || orders.length === 0 || orders.length > 20) {
       return res.status(400).json({ status: 'error', message: { error: 'orders must be a non-empty array of at most 20 entries' } });
     }
-    for (const o of orders) {
-      const s = String(o?.symbol || '').toUpperCase();
-      if (!LQ_SYMBOLS.includes(s) || !Number.isFinite(Number(o?.quantity)) || Number(o?.quantity) <= 0) {
-        return res.status(400).json({ status: 'error', message: { error: 'Each order needs a supported symbol and a positive quantity' } });
-      }
+
+    const results = {};
+    for (const order of orders) {
+      const symbol = String(order?.symbol || '').trim().toUpperCase();
+      const side = String(order?.side || '').trim().toUpperCase();
+      const decision = await smartOrderRouter.preview({ symbol, side, quantity: String(order?.quantity ?? '') });
+      if (!results[symbol]) results[symbol] = { route: decision, individualOrders: [] };
+      results[symbol].individualOrders.push({
+        ...order,
+        status: 'PREVIEWED',
+        executedQuantity: 0,
+        selectedVenue: decision.selectedVenue,
+        estimatedPrice: decision.selectedQuote.price
+      });
     }
-    const result = await liquidityRouter.batchExecute(orders);
+
+    const batchId = `BATCH_PREVIEW_${crypto.randomUUID()}`;
     await query(
       'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
-      [req.user.id, 'liquidity_batch', JSON.stringify({ batchId: result.batchId, totalOrders: result.totalOrders }), req.ip]
+      [req.user.id, 'LIQUIDITY_BATCH_PREVIEW', JSON.stringify({ batchId, totalOrders: orders.length, symbols: Object.keys(results) }), req.ip]
     );
-    res.status(201).json({ status: 'success', data: result });
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        batchId,
+        symbols: Object.keys(results),
+        totalOrders: orders.length,
+        results,
+        metadata: { executionMode: 'PREVIEW_ONLY', liveExecutionEnabled: false }
+      }
+    });
   } catch (err) {
-    console.error('liquidity batch error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to execute batch orders' } });
+    const status = err.statusCode || 400;
+    console.error('liquidity batch preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: err.message } });
   }
 });
 
@@ -4558,11 +4747,11 @@ app.get('/api/v1/liquidity/risk', auth, async (req, res) => {
 // GET /api/v1/liquidity/health — provider health check
 app.get('/api/v1/liquidity/health', auth, async (_req, res) => {
   try {
-    const results = await liquidityRouter.healthCheck();
-    res.status(200).json({ status: 'success', data: { health: results } });
+    const health = await smartOrderRouter.getVenueHealth();
+    return res.status(200).json({ status: 'success', data: { health } });
   } catch (err) {
     console.error('liquidity health error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to check provider health' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to check provider health' } });
   }
 });
 
@@ -5810,8 +5999,12 @@ app.get('/api/v1/multisig/vaults/:id', auth, async (req, res) => {
     const vaultId = Number(req.params.id);
 
     const { rows: [vault] } = await query(
-      `SELECT * FROM multi_sig_vaults WHERE id = $1`,
-      [vaultId]
+      `SELECT v.* FROM multi_sig_vaults v
+       WHERE v.id = $1
+         AND (v.owner_id = $2 OR EXISTS (
+           SELECT 1 FROM multi_sig_signers s WHERE s.vault_id = v.id AND s.user_id = $2
+         ))`,
+      [vaultId, userId]
     );
     if (!vault) {
       return res.status(404).json({ status: 'error', message: { error: 'Vault not found' } });
@@ -5846,11 +6039,11 @@ app.get('/api/v1/multisig/proposals', auth, async (req, res) => {
       `SELECT p.* FROM multi_sig_proposals p
        WHERE p.initiator_id = $1
           OR EXISTS (
-            SELECT 1 FROM jsonb_array_elements_text(p.signatures) s
-            WHERE s = $1::text
+            SELECT 1 FROM multi_sig_signers s
+            WHERE s.vault_id = p.vault_id AND s.user_id = $1
           )
        ORDER BY p.created_at DESC LIMIT 50`,
-      [userId, userId]
+      [userId]
     );
     res.status(200).json({ status: 'success', data: rows });
   } catch (err) {
@@ -5859,195 +6052,251 @@ app.get('/api/v1/multisig/proposals', auth, async (req, res) => {
   }
 });
 
-// POST /api/v1/multisig/proposals — new custody proposal (any signer)
-// { vaultId, coin, amount, destination, description }
+// POST /api/v1/multisig/proposals — create an immutable approval proposal
 app.post('/api/v1/multisig/proposals', auth, async (req, res) => {
+  const client = await pool.connect();
   try {
-    const userId = req.user.id;
+    const userId = Number(req.user.id);
     const { vaultId, coin, amount, destination, description } = req.body;
     const vid = Number(vaultId);
-    const amt = Number(amount);
+    const amountValue = String(amount ?? '').trim();
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const normalizedDestination = typeof destination === 'string' ? destination.trim() : '';
+    const normalizedDescription = typeof description === 'string' ? description.trim() : '';
 
-    if (!Number.isInteger(vid) || vid <= 0 || !Number.isFinite(amt) || amt <= 0) {
-      return res.status(400).json({ status: 'error', message: { error: 'vaultId and positive amount required' } });
+    if (!Number.isSafeInteger(vid) || vid <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid vaultId is required' } });
     }
-
-    const normalizedCoin = String(coin || '').toUpperCase();
+    if (!/^(0|[1-9]\d{0,9})(\.\d{1,8})?$/.test(amountValue) || Number(amountValue) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Amount must be positive with up to 8 decimal places and fit the custody amount limit' } });
+    }
     if (!MULTISIG_COINS.includes(normalizedCoin)) {
       return res.status(400).json({ status: 'error', message: { error: `Unsupported coin. Supported: ${MULTISIG_COINS.join(', ')}` } });
     }
+    if (!normalizedDestination || normalizedDestination.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'A destination of 1-128 characters is required' } });
+    }
+    if (normalizedDescription.length > 255) {
+      return res.status(400).json({ status: 'error', message: { error: 'Description must be at most 255 characters' } });
+    }
 
-    const { rows: [vault] } = await query('SELECT * FROM multi_sig_vaults WHERE id = $1 AND status = $2', [vid, 'active']);
+    await client.query('BEGIN');
+    const { rows: [vault] } = await client.query(
+      'SELECT * FROM multi_sig_vaults WHERE id = $1 AND status = $2 FOR UPDATE',
+      [vid, 'active']
+    );
     if (!vault) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ status: 'error', message: { error: 'Active vault not found' } });
     }
 
-    const { rows: [isSigner] } = await query(
-      `SELECT 1 FROM multi_sig_signers WHERE vault_id = $1 AND user_id = $2`,
+    const { rows: [isSigner] } = await client.query(
+      'SELECT 1 FROM multi_sig_signers WHERE vault_id = $1 AND user_id = $2',
       [vid, userId]
     );
     if (!isSigner) {
+      await client.query('ROLLBACK');
       return res.status(403).json({ status: 'error', message: { error: 'You are not a signer of this vault' } });
     }
 
+    const payloadSnapshot = {
+      vaultId: vid,
+      ownerId: Number(vault.owner_id),
+      initiatorId: userId,
+      coin: normalizedCoin,
+      amount: amountValue,
+      destination: normalizedDestination,
+      description: normalizedDescription
+    };
+    const payloadHash = crypto.createHash('sha256').update(JSON.stringify(payloadSnapshot)).digest('hex');
     const signatures = JSON.stringify([String(userId)]);
-    const { rows: [proposal] } = await query(
+    const thresholdMet = Number(vault.threshold) <= 1;
+    const initialStatus = thresholdMet ? 'ready' : 'pending';
+
+    const { rows: [proposal] } = await client.query(
       `INSERT INTO multi_sig_proposals
-         (vault_id, initiator_id, coin, amount, destination, description, status, signatures, signed_count)
-       VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7::jsonb, 1)
+         (vault_id, initiator_id, coin, amount, destination, description, status,
+          signatures, signed_count, payload_hash, payload_snapshot, ready_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 1, $9, $10::jsonb,
+               CASE WHEN $7 = 'ready' THEN NOW() ELSE NULL END)
        RETURNING *`,
-      [vid, userId, normalizedCoin, amt.toFixed(8), destination || null, description || null, signatures]
+      [
+        vid, userId, normalizedCoin, amountValue, normalizedDestination,
+        normalizedDescription || null, initialStatus, signatures,
+        payloadHash, JSON.stringify(payloadSnapshot)
+      ]
     );
 
-    // Initiator's own signature may satisfy threshold immediately
-    let status = 'pending';
-    if (Number(vault.threshold) <= 1) {
-      status = 'executed';
-      await query(`UPDATE multi_sig_proposals SET status = $1, executed_at = NOW(), updated_at = NOW() WHERE id = $2`, [status, proposal.id]);
-    }
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'MULTISIG_PROPOSAL_CREATED', $2, $3)`,
+      [userId, JSON.stringify({ proposal_id: proposal.id, vault_id: vid, payload_hash: payloadHash, status: initialStatus }), req.ip]
+    );
 
-    res.status(201).json({ status: 'success', data: { ...proposal, status } });
+    await client.query('COMMIT');
+    return res.status(201).json({
+      status: 'success',
+      data: {
+        ...proposal,
+        ready: thresholdMet,
+        executed: false,
+        executionRequired: true
+      }
+    });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('Create multisig proposal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create proposal' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create proposal' } });
+  } finally {
+    client.release();
   }
 });
 
-// POST /api/v1/multisig/proposals/:id/sign — co-sign (any signer, once each)
+// POST /api/v1/multisig/proposals/:id/sign — record an authenticated signer approval
 app.post('/api/v1/multisig/proposals/:id/sign', auth, async (req, res) => {
+  const userId = Number(req.user.id);
+  const proposalId = Number(req.params.id);
+  const client = await pool.connect();
+
   try {
-    const userId = req.user.id;
-    const proposalId = Number(req.params.id);
-
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-
-      const { rows: [proposal] } = await client.query(
-        `SELECT p.* FROM multi_sig_proposals p WHERE p.id = $1 FOR UPDATE`,
-        [proposalId]
-      );
-      if (!proposal) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ status: 'error', message: { error: 'Proposal not found' } });
-      }
-      if (proposal.status !== 'pending') {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ status: 'error', message: { error: `Proposal is ${proposal.status}, cannot sign` } });
-      }
-
-      const sigs = proposal.signatures || [];
-      if (sigs.includes(String(userId))) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ status: 'error', message: { error: 'Already signed this proposal' } });
-      }
-
-      const { rows: [isSigner] } = await client.query(
-        `SELECT 1 FROM multi_sig_signers WHERE vault_id = $1 AND user_id = $2`,
-        [proposal.vault_id, userId]
-      );
-      if (!isSigner) {
-        await client.query('ROLLBACK');
-        return res.status(403).json({ status: 'error', message: { error: 'You are not a signer of this vault' } });
-      }
-
-      const newSigs = [...sigs, String(userId)];
-      const signedCount = newSigs.length;
-
-      const { rows: [vault] } = await client.query(
-        `SELECT v.* FROM multi_sig_vaults v WHERE v.id = $1 FOR UPDATE`,
-        [proposal.vault_id]
-      );
-
-      if (signedCount >= Number(vault.threshold)) {
-        // Execute: debit the owner's wallet atomically
-        const { rows: [owner] } = await client.query(
-          `SELECT w.* FROM wallets w WHERE w.user_id = $1 FOR UPDATE`,
-          [vault.owner_id]
-        );
-        if (!owner) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({ status: 'error', message: { error: 'Vault owner wallet not found' } });
-        }
-
-        const balances = JSON.parse(JSON.stringify(owner.balances));
-        const bal = Number(balances[proposal.coin] || 0);
-        if (bal < Number(proposal.amount)) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({ status: 'error', message: { error: 'Insufficient owner balance to execute' } });
-        }
-
-        balances[proposal.coin] = (bal - Number(proposal.amount)).toFixed(8);
-        await client.query(`UPDATE wallets SET balances = $1::jsonb WHERE user_id = $2`, [JSON.stringify(balances), vault.owner_id]);
-
-        await client.query(
-          `UPDATE multi_sig_proposals SET status = 'executed', signatures = $1::jsonb, signed_count = $2, executed_at = NOW(), updated_at = NOW() WHERE id = $3`,
-          [JSON.stringify(newSigs), signedCount, proposal.id]
-        );
-
-        await client.query(
-          `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
-          [vault.owner_id, 'multisig_execute', JSON.stringify({ proposalId, coin: proposal.coin, amount: proposal.amount, destination: proposal.destination, signers: newSigs }), req.ip]
-        );
-
-        await client.query('COMMIT');
-        return res.status(200).json({ status: 'success', data: { proposalId, executed: true, signatures: newSigs } });
-      }
-
-      await client.query(
-        `UPDATE multi_sig_proposals SET signatures = $1::jsonb, signed_count = $2, updated_at = NOW() WHERE id = $3`,
-        [JSON.stringify(newSigs), signedCount, proposal.id]
-      );
-      await client.query('COMMIT');
-
-      res.status(200).json({
-        status: 'success',
-        data: {
-          proposalId,
-          executed: false,
-          signatures: newSigs,
-          signedCount,
-          threshold: Number(vault.threshold),
-          signaturesRemaining: Number(vault.threshold) - signedCount,
-        },
-      });
-    } catch (txErr) {
-      await client.query('ROLLBACK');
-      throw txErr;
-    } finally {
-      client.release();
+    if (!Number.isSafeInteger(proposalId) || proposalId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid proposal id' } });
     }
-  } catch (err) {
-    console.error('Sign multisig proposal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to sign proposal' } });
-  }
-});
 
-// POST /api/v1/multisig/proposals/:id/reject — owner or initiator cancels
-app.post('/api/v1/multisig/proposals/:id/reject', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const proposalId = Number(req.params.id);
-
-    const { rows: [proposal] } = await query(
-      `SELECT p.*, v.owner_id FROM multi_sig_proposals p JOIN multi_sig_vaults v ON v.id = p.vault_id WHERE p.id = $1`,
+    await client.query('BEGIN');
+    const { rows: [proposal] } = await client.query(
+      'SELECT * FROM multi_sig_proposals WHERE id = $1 FOR UPDATE',
       [proposalId]
     );
     if (!proposal) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Proposal not found' } });
+    }
+    if (proposal.status !== 'pending') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: `Proposal is ${proposal.status}, cannot approve` } });
+    }
+
+    const { rows: [vault] } = await client.query(
+      'SELECT * FROM multi_sig_vaults WHERE id = $1 FOR UPDATE',
+      [proposal.vault_id]
+    );
+    if (!vault || vault.status !== 'active') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Vault is not active' } });
+    }
+
+    const { rows: [isSigner] } = await client.query(
+      'SELECT 1 FROM multi_sig_signers WHERE vault_id = $1 AND user_id = $2',
+      [proposal.vault_id, userId]
+    );
+    if (!isSigner) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', message: { error: 'You are not a signer of this vault' } });
+    }
+
+    const approval = recordSignerApproval({
+      approvals: proposal.signatures,
+      signerId: userId,
+      threshold: vault.threshold,
+      authorized: true
+    });
+    const nextApprovals = approval.approvals;
+    const signedCount = approval.approvalCount;
+    const ready = approval.ready;
+    const nextStatus = approval.status;
+
+    await client.query(
+      `UPDATE multi_sig_proposals
+       SET signatures = $1::jsonb,
+           signed_count = $2,
+           status = $3,
+           ready_at = CASE WHEN $3 = 'ready' THEN NOW() ELSE ready_at END,
+           updated_at = NOW()
+       WHERE id = $4`,
+      [JSON.stringify(nextApprovals), signedCount, nextStatus, proposalId]
+    );
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'MULTISIG_APPROVAL_RECORDED', $2, $3)`,
+      [userId, JSON.stringify({ proposal_id: proposalId, payload_hash: proposal.payload_hash, approval_count: signedCount, threshold: Number(vault.threshold), status: nextStatus }), req.ip]
+    );
+
+    await client.query('COMMIT');
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        proposalId,
+        status: nextStatus,
+        approvals: nextApprovals,
+        signedCount,
+        threshold: Number(vault.threshold),
+        ready,
+        executed: false,
+        executionRequired: true
+      }
+    });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    const status = err.statusCode || 500;
+    if (status === 500) console.error('Multisig approval error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to record approval' : err.message } });
+  } finally {
+    client.release();
+  }
+});
+
+// POST /api/v1/multisig/proposals/:id/reject — cancel a proposal before external execution
+app.post('/api/v1/multisig/proposals/:id/reject', auth, async (req, res) => {
+  const userId = Number(req.user.id);
+  const proposalId = Number(req.params.id);
+  const client = await pool.connect();
+
+  try {
+    if (!Number.isSafeInteger(proposalId) || proposalId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid proposal id' } });
+    }
+
+    await client.query('BEGIN');
+    const { rows: [proposal] } = await client.query(
+      `SELECT p.*, v.owner_id
+       FROM multi_sig_proposals p
+       JOIN multi_sig_vaults v ON v.id = p.vault_id
+       WHERE p.id = $1
+       FOR UPDATE OF p`,
+      [proposalId]
+    );
+    if (!proposal) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ status: 'error', message: { error: 'Proposal not found' } });
     }
     if (userId !== Number(proposal.initiator_id) && userId !== Number(proposal.owner_id)) {
+      await client.query('ROLLBACK');
       return res.status(403).json({ status: 'error', message: { error: 'Only the initiator or vault owner may reject' } });
     }
-    if (proposal.status !== 'pending') {
+    if (!['pending', 'ready'].includes(proposal.status)) {
+      await client.query('ROLLBACK');
       return res.status(400).json({ status: 'error', message: { error: `Proposal is ${proposal.status}, cannot reject` } });
     }
 
-    await query(`UPDATE multi_sig_proposals SET status = 'rejected', updated_at = NOW() WHERE id = $1`, [proposalId]);
-    res.status(200).json({ status: 'success', data: { proposalId, status: 'rejected' } });
+    await client.query(
+      `UPDATE multi_sig_proposals SET status = 'rejected', updated_at = NOW() WHERE id = $1`,
+      [proposalId]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'MULTISIG_PROPOSAL_REJECTED', $2, $3)`,
+      [userId, JSON.stringify({ proposal_id: proposalId, payload_hash: proposal.payload_hash }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', data: { proposalId, status: 'rejected', executed: false } });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('Reject multisig proposal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to reject proposal' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to reject proposal' } });
+  } finally {
+    client.release();
   }
 });
 
@@ -6474,6 +6723,8 @@ async function start() {
     await initializeGamification();
     await initializeInsuranceFund();
     await initializeInstitutional();
+    await initializeSmartOrderRouter();
+    await initializeMultisigExecutionBoundary();
     await initializeAlgo();
     await initializeMobile();
     await initializeLedgerFoundation();
@@ -6492,7 +6743,7 @@ async function start() {
   const port = Number(process.env.PORT) || 5001;
   const server = http.createServer(app);
 
-  // ── WebSocket (Socket.io) ─────────────────────────────────────────
+  // ── WebSocket transport and authenticated channels ─────────────────
   const io = new SocketIOServer(server, {
     cors: {
       origin: process.env.FRONTEND_URL || 'http://localhost:3000',
@@ -6500,73 +6751,133 @@ async function start() {
       credentials: true,
     },
     path: '/socket.io',
+    pingInterval: 25000,
+    pingTimeout: 20000,
+    connectTimeout: 10000,
+    maxHttpBufferSize: 1e6,
+    perMessageDeflate: false,
+    connectionStateRecovery: {
+      maxDisconnectionDuration: 120000,
+      skipMiddlewares: false
+    }
   });
 
-  // ── Liquidity Router price streaming ──────────────────────────────
-  liquidityRouter.onPriceUpdate = (symbol, priceData) => {
-    broadcastPriceUpdate(io, symbol, priceData);
+  const authenticateSocket = (socket, next) => {
+    try {
+      const token = extractSocketToken(socket.handshake);
+      if (!token) return next(new Error('Authentication required'));
+      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      const userId = Number(decoded.id);
+      if (!Number.isSafeInteger(userId) || userId <= 0) return next(new Error('Invalid socket identity'));
+      socket.userId = userId;
+      socket.role = decoded.role;
+      return next();
+    } catch {
+      return next(new Error('Invalid or expired token'));
+    }
   };
 
-  // Helper to broadcast price updates to all subscribers
+  io.use(authenticateSocket);
+
+  const subscriptionPolicy = createSubscriptionPolicy({ maxSubscriptions: 10, minIntervalMs: 100 });
+
+  // ── Liquidity Router price streaming ──────────────────────────────
+  let marketDataPublisher = null;
+  let marketDataSubscriber = null;
+  let marketDataNamespace = null;
+
   const broadcastPriceUpdate = (ioInstance, symbol, priceData) => {
-    ioInstance.to(`price-${symbol}`).emit('price-update', {
+    ioInstance.to(`price-${symbol}`).volatile.emit('price-update', {
       symbol,
       ...priceData,
       timestamp: Date.now(),
     });
   };
 
-  // ── WebSocket event handlers ─────────────────────────────────────
-  io.on('connection', (socket) => {
-    console.log('WebSocket client connected:', socket.id);
+  const publishMarketData = (update) => {
+    const pair = normalizeMarketPair(update?.pair, SUPPORTED_PAIRS);
+    if (!pair || !marketDataNamespace) return;
 
-    socket.on('join-price-room', (symbol) => {
-      socket.join(`price-${symbol}`);
-      console.log(`Client joined price room for ${symbol}`);
-    });
-
-    socket.on('leave-price-room', (symbol) => {
-      socket.leave(`price-${symbol}`);
-      console.log(`Client left price room for ${symbol}`);
-    });
-
-    socket.on('disconnect', () => {
-      console.log('WebSocket client disconnected:', socket.id);
-    });
-  });
-
-  // Authenticate socket connections via JWT query param ?token=...
-  io.use((socket, next) => {
-    try {
-      const token = socket.handshake.query.token || socket.handshake.auth?.token;
-      if (!token) return next(new Error('Authentication required'));
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      socket.userId = decoded.id;
-      socket.role = decoded.role;
-      next();
-    } catch {
-      next(new Error('Invalid or expired token'));
+    const payload = { ...update, pair, timestamp: Date.now() };
+    if (marketDataPublisher && marketDataSubscriber) {
+      marketDataPublisher.publish('nextgen:market-data', JSON.stringify(payload)).catch((err) => {
+        console.warn('Market data publish failed; using local delivery:', err.message);
+        marketDataNamespace.to(`market:${pair}`).volatile.emit('market:update', payload);
+      });
+      return;
     }
+    marketDataNamespace.to(`market:${pair}`).volatile.emit('market:update', payload);
+  };
+
+  liquidityRouter.onPriceUpdate = (symbol, priceData) => {
+    const pair = normalizeMarketPair(symbol, SUPPORTED_PAIRS);
+    if (!pair) return;
+    smartOrderRouter.setReferencePrice(pair.split('/')[0], priceData.midPrice ?? priceData.price);
+    broadcastPriceUpdate(io, pair, priceData);
+    publishMarketData({ pair, quote: priceData });
+  };
+
+  // ── Default namespace compatibility channel ───────────────────────
+  io.on('connection', (socket) => {
+    socket.on('join-price-room', (value) => {
+      const pair = normalizeMarketPair(value, SUPPORTED_PAIRS);
+      if (!pair) {
+        socket.emit('subscription:error', { code: 'INVALID_PAIR', message: 'Unsupported market pair' });
+        return;
+      }
+      const decision = subscriptionPolicy(socket, pair);
+      if (!decision.allowed) {
+        socket.emit('subscription:error', { code: decision.reason, message: 'Subscription limit reached; slow down or unsubscribe' });
+        return;
+      }
+      socket.join(`price-${pair}`);
+    });
+
+    socket.on('leave-price-room', (value) => {
+      const pair = normalizeMarketPair(value, SUPPORTED_PAIRS);
+      if (!pair) return;
+      socket.leave(`price-${pair}`);
+      socket.data.marketSubscriptions?.delete(pair);
+    });
   });
 
-  // Order book namespace — clients subscribe to a trading pair
+  // ── Order book namespace ──────────────────────────────────────────
   const nsp = io.of('/orderbook');
+  nsp.use(authenticateSocket);
 
   nsp.on('connection', (socket) => {
     let currentPair = null;
 
-    socket.on('subscribe', (pair) => {
-      if (currentPair) socket.leave(currentPair);
+    socket.on('subscribe', (value, acknowledge) => {
+      const pair = normalizeMarketPair(typeof value === 'string' ? value : value?.pair, SUPPORTED_PAIRS);
+      if (!pair) {
+        socket.emit('subscription:error', { code: 'INVALID_PAIR', message: 'Unsupported market pair' });
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: 'INVALID_PAIR' });
+        return;
+      }
+
+      const decision = subscriptionPolicy(socket, pair);
+      if (!decision.allowed) {
+        socket.emit('subscription:error', { code: decision.reason, message: 'Subscription limit reached; slow down or unsubscribe' });
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: decision.reason });
+        return;
+      }
+
+      if (currentPair && currentPair !== pair) {
+        socket.leave(currentPair);
+        socket.data.marketSubscriptions?.delete(currentPair);
+      }
       currentPair = pair;
       socket.join(pair);
-      // Send latest snapshot immediately
       const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
-      socket.emit('snapshot', { pair, bids: book.bids, asks: book.asks });
+      socket.emit('snapshot', { pair, bids: book.bids, asks: book.asks, timestamp: Date.now() });
+      if (typeof acknowledge === 'function') acknowledge({ ok: true, pair });
     });
 
     socket.on('unsubscribe', () => {
       if (currentPair) {
         socket.leave(currentPair);
+        socket.data.marketSubscriptions?.delete(currentPair);
         currentPair = null;
       }
     });
@@ -6576,10 +6887,9 @@ async function start() {
     });
   });
 
-  // Broadcast order book update to all subscribers of a pair
   const broadcastOrderBook = (pair) => {
     const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
-    nsp.to(pair).emit('update', {
+    nsp.to(pair).volatile.emit('update', {
       pair,
       bids: book.bids.slice().sort((a, b) => b[0] - a[0]).slice(0, 10).map(([p, a]) => [Number(p).toFixed(8), Number(a).toFixed(4)]),
       asks: book.asks.slice().sort((a, b) => a[0] - b[0]).slice(0, 10).map(([p, a]) => [Number(p).toFixed(8), Number(a).toFixed(4)]),
@@ -6587,15 +6897,18 @@ async function start() {
     });
   };
 
-  // Price feed namespace — simulated ticker updates
+  // ── Price feed namespace ──────────────────────────────────────────
   const priceNsp = io.of('/prices');
+  priceNsp.use(authenticateSocket);
   const PRICE_FEED = {
     'BTC/USDT': 97250.50,
     'ETH/USDT': 3450.25,
     'BNB/USDT': 595.30,
   };
+  Object.entries(PRICE_FEED).forEach(([pair, price]) => {
+    smartOrderRouter.setReferencePrice(pair.split('/')[0], price);
+  });
 
-  // Public REST quotes — mirrors the live PRICE_FEED for clients without sockets (e.g. mobile)
   app.get('/api/v1/markets/quotes', (_req, res) => {
     res.status(200).json({
       status: 'success',
@@ -6609,13 +6922,94 @@ async function start() {
     socket.join('ticker');
   });
 
+  // ── Canonical market-data namespace ───────────────────────────────
+  marketDataNamespace = io.of('/market-data');
+  marketDataNamespace.use(authenticateSocket);
+
+  marketDataNamespace.on('connection', (socket) => {
+    socket.on('market:subscribe', (value, acknowledge) => {
+      const pair = normalizeMarketPair(typeof value === 'string' ? value : value?.pair, SUPPORTED_PAIRS);
+      if (!pair) {
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: 'INVALID_PAIR' });
+        socket.emit('market:error', { code: 'INVALID_PAIR', message: 'Unsupported market pair' });
+        return;
+      }
+
+      const decision = subscriptionPolicy(socket, pair);
+      if (!decision.allowed) {
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: decision.reason });
+        socket.emit('market:error', { code: decision.reason, message: 'Subscription limit reached; slow down or unsubscribe' });
+        return;
+      }
+
+      socket.join(`market:${pair}`);
+      const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
+      socket.emit('market:snapshot', {
+        pair,
+        quote: { price: PRICE_FEED[pair] ?? null },
+        orderbook: { bids: book.bids, asks: book.asks },
+        timestamp: Date.now()
+      });
+      if (typeof acknowledge === 'function') acknowledge({ ok: true, pair });
+    });
+
+    socket.on('market:unsubscribe', (value) => {
+      const pair = normalizeMarketPair(typeof value === 'string' ? value : value?.pair, SUPPORTED_PAIRS);
+      if (!pair) return;
+      socket.leave(`market:${pair}`);
+      socket.data.marketSubscriptions?.delete(pair);
+    });
+  });
+
+  // Private execution reports are always scoped to the authenticated user.
+  executionNamespace = io.of('/execution');
+  executionNamespace.use(authenticateSocket);
+  executionNamespace.on('connection', (socket) => {
+    socket.join(`user:${socket.userId}`);
+    socket.emit('execution:ready', { user_id: socket.userId, timestamp: Date.now() });
+  });
+
+  // Redis Pub/Sub fans market events out to sockets connected to every app instance.
+  try {
+    marketDataPublisher = redis.duplicate();
+    marketDataSubscriber = redis.duplicate();
+    await Promise.all([marketDataPublisher.connect(), marketDataSubscriber.connect()]);
+    await marketDataSubscriber.subscribe('nextgen:market-data');
+    marketDataSubscriber.on('message', (channel, rawMessage) => {
+      if (channel !== 'nextgen:market-data') return;
+      try {
+        const update = JSON.parse(rawMessage);
+        const pair = normalizeMarketPair(update?.pair, SUPPORTED_PAIRS);
+        if (pair) marketDataNamespace.to(`market:${pair}`).volatile.emit('market:update', update);
+      } catch {
+        console.warn('Ignoring malformed market data pub/sub message');
+      }
+    });
+  } catch (err) {
+    if (marketDataPublisher) marketDataPublisher.disconnect();
+    if (marketDataSubscriber) marketDataSubscriber.disconnect();
+    marketDataPublisher = null;
+    marketDataSubscriber = null;
+    console.warn('Market data Redis Pub/Sub unavailable; using local socket delivery:', err.message);
+  }
+
   // Simulate price ticks every 2 seconds
   setInterval(async () => {
     for (const pair of Object.keys(PRICE_FEED)) {
       const drift = (Math.random() - 0.5) * 0.004; // ±0.2%
       PRICE_FEED[pair] = Number((PRICE_FEED[pair] * (1 + drift)).toFixed(2));
+      smartOrderRouter.setReferencePrice(pair.split('/')[0], PRICE_FEED[pair]);
     }
     priceNsp.to('ticker').emit('tick', Object.entries(PRICE_FEED).map(([pair, price]) => ({ pair, price })));
+
+    for (const pair of Object.keys(PRICE_FEED)) {
+      const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
+      publishMarketData({
+        pair,
+        quote: { price: PRICE_FEED[pair] },
+        orderbook: { bids: book.bids, asks: book.asks }
+      });
+    }
 
     // Evaluate stop / trailing-stop triggers against latest mark prices
     for (const pair of Object.keys(PRICE_FEED)) {
