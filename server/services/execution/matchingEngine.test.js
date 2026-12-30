@@ -67,3 +67,22 @@ test('uses exact decimal arithmetic for partial fills', () => {
   assert.equal(result.filledQuantity, '0.30000001');
   assert.equal(result.status, 'FILLED');
 });
+
+test('FOK ignores resting liquidity outside the limit price', () => {
+  const result = matchOrder({
+    incomingOrder: { id: 't7', userId: 'buyer', pair: 'BTC/USDT', side: 'BUY', type: 'LIMIT', price: '99', quantity: '1', timeInForce: 'FOK' },
+    restingOrders: [maker('s10', 'SELL', '100', '5', 1)]
+  });
+  assert.equal(result.status, 'REJECTED');
+  assert.equal(result.reason, 'FOK_NOT_FULLY_EXECUTABLE');
+});
+
+test('self-trade rejection leaves resting quantities unchanged', () => {
+  const ownOrder = maker('s11', 'SELL', '100', '1', 1, 'same-user');
+  const result = matchOrder({
+    incomingOrder: { id: 't8', userId: 'same-user', pair: 'BTC/USDT', side: 'BUY', type: 'LIMIT', price: '101', quantity: '1' },
+    restingOrders: [ownOrder]
+  });
+  assert.equal(result.status, 'REJECTED');
+  assert.equal(ownOrder.quantity, '1');
+});
