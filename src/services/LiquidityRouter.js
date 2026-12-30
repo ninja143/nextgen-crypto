@@ -21,7 +21,7 @@ class LiquidityRouter {
   }
 
   // Get optimal route for a given order
-  async findOptimalRoute(symbol, side, quantity, useCase = 'institutional') {
+  async findOptimalRoute(symbol, side, quantity) {
     const startTime = Date.now();
     const priceInfo = await this.getCurrentPrice(symbol);
     const quantityUsd = quantity * priceInfo.midPrice;
@@ -48,7 +48,7 @@ class LiquidityRouter {
 
     // Score routes based on institutional criteria
     const scoredRoutes = validQuotes.map((quote) => {
-      const score = LiquidityRouter.scoreRoute(quote, symbol, quantityUsd);
+      const score = LiquidityRouter.scoreRoute(quote, quantityUsd);
       return { ...quote, score };
     });
 
@@ -57,7 +57,7 @@ class LiquidityRouter {
     const bestRoute = scoredRoutes[0];
 
     // Calculate execution details
-    const execution = LiquidityRouter.calculateExecution(bestRoute, symbol, quantity);
+    const execution = LiquidityRouter.calculateExecution(bestRoute, quantity);
 
     return {
       symbol,
@@ -104,7 +104,7 @@ class LiquidityRouter {
   }
 
   // Score a route based on institutional criteria
-  static scoreRoute(route, symbol, quantityUsd) {
+  static scoreRoute(route, quantityUsd) {
     let score = 0;
 
     // Fee optimization (40% weight)
@@ -127,7 +127,7 @@ class LiquidityRouter {
   }
 
   // Calculate actual execution details
-  static calculateExecution(route, symbol, originalQuantity) {
+  static calculateExecution(route, originalQuantity) {
     // Simulate execution with slippage
     const slippageMultiplier = 1 + route.slippage * 1.2; // 20% buffer for execution risk
     const executedQuantity = originalQuantity * (1 - route.impact) * slippageMultiplier;
@@ -284,7 +284,7 @@ class LiquidityRouter {
         const hasBuy = symbolOrders.some((order) => order.side === 'BUY');
         const hasSell = symbolOrders.some((order) => order.side === 'SELL');
         const avgSide = hasBuy && hasSell ? 'BUY' : symbolOrders[0].side;
-        const route = await this.findOptimalRoute(symbol, avgSide, totalQuantity, 'batch');
+        const route = await this.findOptimalRoute(symbol, avgSide, totalQuantity);
         return [symbol, {
           route,
           individualOrders: symbolOrders.map((order) => ({
