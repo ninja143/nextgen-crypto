@@ -1,4 +1,4 @@
-import { LedgerValidationError, validateLedgerTransaction } from './ledgerValidation.js';
+import { LedgerValidationError, ledgerInternals, validateLedgerTransaction } from './ledgerValidation.js';
 
 /** Create or retrieve a chart-of-accounts entry with immutable identity. */
 export const ensureLedgerAccount = async (client, {
@@ -231,3 +231,75 @@ export const postLedgerTransaction = async (input, poolArg = null) => {
     client.release();
   }
 };
+
+
+/** Apply a wallet delta and balanced ledger posting inside a caller-owned transaction. */
+export const postWalletBalanceDeltaInTransaction(client, {
+  userId,
+  assetCode,
+  delta,
+  transactionRef,
+  transactionType,
+  description,
+  createdBy = null,
+  metadata = {}
+}) {
+  const asset = String(assetCode || '').trim().toUpperCase();
+  const deltaText = String(delta);
+  const isCredit = !deltaText.startsWith('-');
+  const amountText = isCredit ? deltaText : deltaText.slice(1);
+  const amountUnits = ledgerInternals.toAtomicUnits(amountText);
+  if (amountUnits <= 0n) throw new Error('Wallet ledger delta must be non-zero');
+
+  const { rows: [wallet] } = await client.query(
+    'SELECT balances FROM wallets WHERE user_id = $1 FOR UPDATE',
+    [userId]
+  );
+  if (!wallet) throw new Error('Wallet not found');
+  const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+  const currentText = String(balances[asset] ?? '0');
+  const currentUnits = ledgerInternals.toAtomicUnits(currentText);
+  const nextUnits = isCredit ? currentUnits + amountUnits : currentUnits - amountUnits;
+  if (nextUnits < 0n) throw new Error(`Insufficient ${asset} wallet balance`);
+
+  const userAccount = await ensureUserLedgerAccount(client, {
+    userId,
+    assetCode: asset,
+    openingBalance: currentText,
+    createdBy
+  });
+  const clearingAccount = await ensureLedgerAccount(client, {
+    accountCode: 'platform:wallet-clearing',
+    assetCode: asset,
+    accountType: 'CLEARING',
+    metadata: { accountPurpose: 'wallet-balance-adjustment' }
+  });
+  await postLedgerTransactionInTransaction(client, {
+    transactionRef,
+    transactionType,
+    scope: `ledger:wallet:${userId}`,
+    idempotencyKey: transactionRef,
+    description,
+    createdBy,
+    metadata: { userId, assetCode: asset, delta: deltaText, ...metadata },
+    entries: isCredit
+      ? [
+        { accountId: clearingAccount.id, side: 'DEBIT', assetCode: asset, amount: amountText },
+        { accountId: userAccount.id, side: 'CREDIT', assetCode: asset, amount: amountText }
+      ]
+      : [
+        { accountId: userAccount.id, side: 'DEBIT', assetCode: asset, amount: amountText },
+        { accountId: clearingAccount.id, side: 'CREDIT', assetCode: asset, amount: amountText }
+      ]
+  });
+
+  const nextBalance = ledgerInternals.fromAtomicUnits(nextUnits);
+  await client.query(
+    `UPDATE wallets
+     SET balances = jsonb_set(COALESCE(balances, '{}'::jsonb), ARRAY[$1], to_jsonb($2::numeric), TRUE),
+         updated_at = NOW()
+     WHERE user_id = $3`,
+    [asset, nextBalance, userId]
+  );
+  return nextBalance;
+}
