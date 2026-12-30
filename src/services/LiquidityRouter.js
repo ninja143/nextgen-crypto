@@ -230,7 +230,7 @@ class LiquidityRouter {
 
   // Get fee tier label
   getFeeTier(provider, volume) {
-    const rate = this.getTieredFeeRate(provider, volume);
+    const rate = LiquidityRouter.getTieredFeeRate(provider, volume);
     if (rate >= 0.003) return 'Standard';
     if (rate >= 0.002) return 'Premium';
     if (rate >= 0.0015) return 'VIP';
@@ -244,12 +244,13 @@ class LiquidityRouter {
         try {
           const start = Date.now();
           const quote = await this.getQuote(provider, 'BTC', 'BUY', 0.001, 50000);
+          const uptime = Date.now() - provider.lastHealthCheck;
           provider.lastHealthCheck = Date.now();
           return [name, {
             status: 'healthy',
             latencyMs: Date.now() - start,
             lastQuote: quote,
-            uptime: Date.now() - provider.lastHealthCheck
+            uptime
           }];
         } catch (err) {
           provider.isActive = false;
