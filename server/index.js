@@ -6351,106 +6351,216 @@ app.post('/api/v1/withdrawals', auth, async (req, res) => {
 
 // ── API Key Management endpoints ──────────────────────────────────
 // POST /api/v1/api-keys — create a new API key
+const API_KEY_SCOPES = ['account:read', 'orders:read', 'orders:preview', 'fix:read'];
+
+const createInstitutionalApiKeySecret = () => {
+  const keyId = `ngc_${crypto.randomBytes(12).toString('hex')}`;
+  const secret = `ngc_secret_${crypto.randomBytes(32).toString('hex')}`;
+  return { keyId, secret, secretHash: crypto.createHash('sha256').update(secret).digest('hex'), secretPrefix: secret.slice(0, 18) };
+};
+
+// POST /api/v1/api-keys — create a key; the raw secret is returned only once
 app.post('/api/v1/api-keys', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { name, ip_whitelist = [], permissions = ['read'] } = req.body;
+    const name = String(req.body?.name || '').trim();
+    const ipWhitelist = req.body?.ip_whitelist === undefined ? [] : req.body.ip_whitelist;
+    const permissions = req.body?.permissions === undefined ? ['account:read', 'orders:read'] : req.body.permissions;
+    const rateLimit = Number(req.body?.rate_limit_per_minute ?? 60);
+    const expiresAt = req.body?.expires_at ? new Date(req.body.expires_at) : null;
 
-    if (!name) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'name is required' },
-      });
+    if (!name || name.length > 100) {
+      return res.status(400).json({ status: 'error', message: { error: 'Name must contain 1-100 characters' } });
+    }
+    if (!Array.isArray(ipWhitelist) || ipWhitelist.length > 20 || ipWhitelist.some((ip) => typeof ip !== 'string' || net.isIP(ip) === 0)) {
+      return res.status(400).json({ status: 'error', message: { error: 'IP allowlist must contain up to 20 valid IP addresses' } });
+    }
+    if (!Array.isArray(permissions) || !permissions.length || permissions.some((scope) => !API_KEY_SCOPES.includes(scope))) {
+      return res.status(400).json({ status: 'error', message: { error: `Permissions must be selected from: ${API_KEY_SCOPES.join(', ')}` } });
+    }
+    if (!Number.isSafeInteger(rateLimit) || rateLimit < 1 || rateLimit > 10000) {
+      return res.status(400).json({ status: 'error', message: { error: 'Rate limit must be between 1 and 10000 requests per minute' } });
+    }
+    if (expiresAt && (Number.isNaN(expiresAt.getTime()) || expiresAt <= new Date())) {
+      return res.status(400).json({ status: 'error', message: { error: 'Expiry must be a valid future date' } });
     }
 
-    // Generate API key pair
-    const keyId = crypto.randomBytes(32).toString('hex');
-    const secretKey = crypto.randomBytes(64).toString('hex');
-
-    // Store API key
+    const generated = createInstitutionalApiKeySecret();
     const { rows: [apiKey] } = await query(
-      `INSERT INTO api_keys (user_id, key_id, secret_key, name, ip_whitelist, permissions)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, key_id, name, ip_whitelist, permissions, is_active, created_at`,
-      [userId, keyId, secretKey, name, ip_whitelist, permissions]
+      `INSERT INTO api_keys
+         (user_id, key_id, secret_key, secret_key_hash, secret_prefix, name, ip_whitelist,
+          permissions, rate_limit_per_minute, expires_at)
+       VALUES ($1, $2, NULL, $3, $4, $5, $6, $7::jsonb, $8, $9)
+       RETURNING id, key_id, secret_prefix, name, ip_whitelist, permissions,
+                 rate_limit_per_minute, expires_at, created_at`,
+      [
+        req.user.id,
+        generated.keyId,
+        generated.secretHash,
+        generated.secretPrefix,
+        name,
+        ipWhitelist,
+        JSON.stringify([...new Set(permissions)]),
+        rateLimit,
+        expiresAt
+      ]
     );
-
-    // Only return key_id and secret_key once
-    res.status(201).json({
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'INSTITUTIONAL_API_KEY_CREATED', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ api_key_id: apiKey.id, key_id: apiKey.key_id, permissions: apiKey.permissions }), req.ip]
+    );
+    return res.status(201).json({
       status: 'success',
-      data: {
-        key_id: apiKey.key_id,
-        secret_key: secretKey,
-        name: apiKey.name,
-        permissions: apiKey.permissions,
-        created_at: apiKey.created_at,
-      },
+      data: { ...apiKey, secret_key: generated.secret, warning: 'Copy this secret now. It cannot be retrieved again.' }
     });
   } catch (err) {
     console.error('create API key error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create API key' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create API key' } });
   }
 });
 
-// GET /api/v1/api-keys — list user's API keys
+// GET /api/v1/api-keys — list user's keys without secrets
 app.get('/api/v1/api-keys', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
     const { rows } = await query(
-      `SELECT id, key_id, name, ip_whitelist, permissions, last_used, is_active, created_at
-       FROM api_keys
-       WHERE user_id = $1
-       ORDER BY created_at DESC`,
-      [userId]
+      `SELECT id, key_id, secret_prefix, name, ip_whitelist, permissions, last_used,
+              last_used_ip, is_active, expires_at, revoked_at, last_rotated_at,
+              rate_limit_per_minute, (secret_key_hash IS NULL) AS requires_rotation, created_at
+       FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
     );
-
-    // Remove secret key from response
-    const safeKeys = rows.map(key => ({
-      id: key.id,
-      key_id: key.key_id,
-      name: key.name,
-      ip_whitelist: key.ip_whitelist,
-      permissions: key.permissions,
-      last_used: key.last_used,
-      is_active: key.is_active,
-      created_at: key.created_at,
-    }));
-
-    res.status(200).json({
-      status: 'success',
-      data: { api_keys: safeKeys },
-    });
+    return res.status(200).json({ status: 'success', data: { api_keys: rows } });
   } catch (err) {
     console.error('list API keys error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch API keys' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch API keys' } });
   }
 });
 
-// DELETE /api/v1/api-keys/:id — delete an API key
-app.delete('/api/v1/api-keys/:id', auth, async (req, res) => {
+// POST /api/v1/api-keys/:id/rotate — revoke the previous secret immediately
+app.post('/api/v1/api-keys/:id/rotate', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { id } = req.params;
-
+    const keyId = Number(req.params.id);
+    const generated = createInstitutionalApiKeySecret();
     const { rows: [apiKey] } = await query(
-      `SELECT id FROM api_keys WHERE id = $1 AND user_id = $2`,
-      [id, userId]
+      `UPDATE api_keys
+       SET secret_key = NULL, secret_key_hash = $1, secret_prefix = $2,
+           last_rotated_at = NOW(), is_active = TRUE, revoked_at = NULL
+       WHERE id = $3 AND user_id = $4
+       RETURNING id, key_id, name, permissions, secret_prefix, last_rotated_at`,
+      [generated.secretHash, generated.secretPrefix, keyId, req.user.id]
     );
-
-    if (!apiKey) {
-      return res.status(404).json({ status: 'error', message: { error: 'API key not found' } });
-    }
-
-    await query(`DELETE FROM api_keys WHERE id = $1`, [id]);
-
-    res.status(200).json({
+    if (!apiKey) return res.status(404).json({ status: 'error', message: { error: 'API key not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'INSTITUTIONAL_API_KEY_ROTATED', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ api_key_id: keyId, key_id: apiKey.key_id }), req.ip]
+    );
+    return res.status(200).json({
       status: 'success',
-      data: { id, deleted: true },
+      data: { ...apiKey, secret_key: generated.secret, warning: 'Copy this secret now. The previous secret is invalid.' }
     });
   } catch (err) {
-    console.error('delete API key error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to delete API key' } });
+    console.error('rotate API key error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to rotate API key' } });
   }
+});
+
+// DELETE /api/v1/api-keys/:id — revoke instead of deleting audit history
+app.delete('/api/v1/api-keys/:id', auth, async (req, res) => {
+  try {
+    const keyId = Number(req.params.id);
+    const { rows: [apiKey] } = await query(
+      `UPDATE api_keys SET is_active = FALSE, revoked_at = NOW()
+       WHERE id = $1 AND user_id = $2 AND is_active = TRUE
+       RETURNING id, key_id, revoked_at`,
+      [keyId, req.user.id]
+    );
+    if (!apiKey) return res.status(404).json({ status: 'error', message: { error: 'Active API key not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'INSTITUTIONAL_API_KEY_REVOKED', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ api_key_id: keyId, key_id: apiKey.key_id }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: { ...apiKey, revoked: true } });
+  } catch (err) {
+    console.error('revoke API key error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to revoke API key' } });
+  }
+});
+
+// API-key protected institutional read and preview endpoints. No live order route is exposed.
+app.get('/api/v1/institutional/api/account', apiKeyAuth, requireApiKeyPermission('account:read'), async (req, res) => {
+  try {
+    const { rows: [user] } = await query(
+      `SELECT id, name, email, kyc_level, created_at FROM users WHERE id = $1`,
+      [req.apiKey.userId]
+    );
+    if (!user) return res.status(404).json({ status: 'error', message: { error: 'API key owner not found' } });
+    return res.status(200).json({ status: 'success', data: { user, api_key_id: req.apiKey.keyId } });
+  } catch (err) {
+    console.error('institutional API account error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch institutional account' } });
+  }
+});
+
+app.get('/api/v1/institutional/api/orders', apiKeyAuth, requireApiKeyPermission('orders:read'), async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, symbol, side, order_type, price, original_quantity, filled_quantity,
+              average_price, status, created_at, updated_at
+       FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+      [req.apiKey.userId]
+    );
+    return res.status(200).json({ status: 'success', data: { orders: rows } });
+  } catch (err) {
+    console.error('institutional API orders error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch institutional orders' } });
+  }
+});
+
+app.post('/api/v1/institutional/api/orders/preview', apiKeyAuth, requireApiKeyPermission('orders:preview'), async (req, res) => {
+  try {
+    const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+    const side = String(req.body?.side || '').trim().toUpperCase();
+    const quantity = Number(req.body?.quantity);
+    const price = Number(req.body?.price);
+    if (!/^[A-Z0-9._/-]{2,20}$/.test(symbol) || !['BUY', 'SELL'].includes(side)
+      || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(price) || price <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid symbol, side, positive quantity and price are required' } });
+    }
+    const notional = quantity * price;
+    if (!Number.isFinite(notional) || notional > 1000000) {
+      return res.status(400).json({ status: 'error', message: { error: 'Preview notional exceeds the institutional API limit' } });
+    }
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        symbol, side, quantity, price,
+        estimated_notional: Number(notional.toFixed(8)),
+        requires_separate_authorization: true,
+        execution_enabled: false,
+        message: 'Preview only. No exchange order was submitted.'
+      }
+    });
+  } catch (err) {
+    console.error('institutional API order preview error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to preview institutional order' } });
+  }
+});
+
+app.get('/api/v1/institutional/fix/conformance', apiKeyAuth, requireApiKeyPermission('fix:read'), async (_req, res) => {
+  return res.status(200).json({
+    status: 'success',
+    data: {
+      protocol: 'FIX.4.4',
+      profile_version: '1.0',
+      production_session_enabled: false,
+      supported_message_types: ['A', '0', '1', 'D', 'F', '8'],
+      required_sessions: ['Logon', 'Heartbeat', 'TestRequest', 'Logout'],
+      order_flow: ['NewOrderSingle', 'ExecutionReport', 'OrderCancelRequest'],
+      limitations: ['No production FIX engine is enabled.', 'This endpoint publishes the conformance profile only.']
+    }
+  });
 });
 
 // ── API Key authentication middleware (already defined above)
