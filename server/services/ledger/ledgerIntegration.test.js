@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import pool from '../../database/connections/database.js';
+import { initializeDatabase } from '../../database/migrations/001_init.js';
+import { up as initializeLedger } from '../../database/migrations/014_ledger_foundation.js';
+import { up as initializeLifecycle } from '../../database/migrations/015_transaction_lifecycle_hardening.js';
+import {
+  ensureUserLedgerAccount,
+  postLedgerTransactionInTransaction
+} from './ledgerService.js';
+
+test('PostgreSQL migrations, atomic ledger posting, idempotency and immutability', async () => {
+  try {
+    await initializeDatabase(pool);
+    await initializeLedger(pool);
+    await initializeLifecycle(pool);
+
+    const client = await pool.connect();
+    let firstUserId;
+    let secondUserId;
+    let firstAccount;
+    let secondAccount;
+    let input;
+    let posted;
+
+    try {
+      await client.query('BEGIN');
+      const suffix = crypto.randomUUID();
+      const { rows: [firstUser] } = await client.query(
+        `INSERT INTO users (name, email, password)
+         VALUES ('Ledger Integration A', $1, 'test-password') RETURNING id`,
+        [`ledger-a-${suffix}@example.test`]
+      );
+      const { rows: [secondUser] } = await client.query(
+        `INSERT INTO users (name, email, password)
+         VALUES ('Ledger Integration B', $1, 'test-password') RETURNING id`,
+        [`ledger-b-${suffix}@example.test`]
+      );
+      firstUserId = firstUser.id;
+      secondUserId = secondUser.id;
+      await client.query(
+        `INSERT INTO wallets (user_id, balances)
+         VALUES ($1, '{"USDT":100}'::jsonb), ($2, '{"USDT":0}'::jsonb)`,
+        [firstUserId, secondUserId]
+      );
+
+      firstAccount = await ensureUserLedgerAccount(client, {
+        userId: firstUserId,
+        assetCode: 'USDT',
+        openingBalance: '100'
+      });
+      secondAccount = await ensureUserLedgerAccount(client, {
+        userId: secondUserId,
+        assetCode: 'USDT',
+        openingBalance: '0'
+      });
+
+      input = {
+        transactionRef: `integration-transfer:${suffix}`,
+        transactionType: 'WALLET_TRANSFER',
+        scope: `integration-transfer:${firstUserId}`,
+        idempotencyKey: `transfer:${suffix}`,
+        createdBy: firstUserId,
+        metadata: { recipientId: secondUserId, assetCode: 'USDT' },
+        entries: [
+          { accountId: firstAccount.id, side: 'DEBIT', assetCode: 'USDT', amount: '10.25' },
+          { accountId: secondAccount.id, side: 'CREDIT', assetCode: 'USDT', amount: '10.25' }
+        ]
+      };
+      posted = await postLedgerTransactionInTransaction(client, input);
+      await client.query('COMMIT');
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* preserve original failure */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    assert.equal(posted.status, 'POSTED');
+
+    const { rows: balances } = await pool.query(
+      `SELECT a.account_code,
+              SUM(CASE WHEN e.entry_side = 'CREDIT' THEN e.amount ELSE -e.amount END)::text AS balance
+       FROM ledger_accounts a
+       JOIN ledger_entries e ON e.ledger_account_id = a.id
+       WHERE a.id = ANY($1::bigint[])
+       GROUP BY a.account_code
+       ORDER BY a.account_code`,
+      [[firstAccount.id, secondAccount.id]]
+    );
+    assert.deepEqual(balances.map((row) => row.balance), ['89.750000000000000000', '10.250000000000000000']);
+
+    const replayClient = await pool.connect();
+    try {
+      await replayClient.query('BEGIN');
+      const replay = await postLedgerTransactionInTransaction(replayClient, input);
+      await replayClient.query('COMMIT');
+      assert.deepEqual(replay, posted);
+    } catch (err) {
+      try { await replayClient.query('ROLLBACK'); } catch { /* preserve original failure */ }
+      throw err;
+    } finally {
+      replayClient.release();
+    }
+
+    await assert.rejects(
+      () => pool.query('UPDATE ledger_entries SET memo = $1 WHERE ledger_transaction_id = $2', ['tampered', posted.id]),
+      /ledger entries are immutable/
+    );
+
+    await assert.rejects(
+      () => pool.query(
+        `INSERT INTO ledger_entries (ledger_transaction_id, ledger_account_id, entry_side, amount, asset_code)
+         VALUES ($1, $2, 'DEBIT', 1, 'USDT')`,
+        [posted.id, firstAccount.id]
+      ),
+      /only be added to draft transactions/
+    );
+
+    await assert.rejects(
+      () => pool.query('UPDATE ledger_transactions SET description = $1 WHERE id = $2', ['tampered', posted.id]),
+      /posted ledger transaction headers are immutable/
+    );
+    await assert.rejects(
+      () => pool.query('UPDATE audit_events SET details = \'{}\'::jsonb WHERE resource_id = $1', [posted.id]),
+      /audit events are immutable/
+    );
+    await assert.rejects(
+      () => pool.query('UPDATE ledger_accounts SET account_code = $1 WHERE id = $2', ['changed-account', firstAccount.id]),
+      /ledger account identity is immutable/
+    );
+
+    const triggerClient = await pool.connect();
+    try {
+      await triggerClient.query('BEGIN');
+      const { rows: [draft] } = await triggerClient.query(
+        `INSERT INTO ledger_transactions (transaction_ref, transaction_type, status)
+         VALUES ($1, 'UNBALANCED_TEST', 'DRAFT') RETURNING id`,
+        [`unbalanced:${crypto.randomUUID()}`]
+      );
+      await triggerClient.query(
+        `INSERT INTO ledger_entries (ledger_transaction_id, ledger_account_id, entry_side, amount, asset_code)
+         VALUES ($1, $2, 'DEBIT', 1, 'USDT'), ($1, $3, 'CREDIT', 2, 'USDT')`,
+        [draft.id, firstAccount.id, secondAccount.id]
+      );
+      await assert.rejects(
+        () => triggerClient.query(
+          `UPDATE ledger_transactions SET status = 'POSTED', posted_at = NOW() WHERE id = $1`,
+          [draft.id]
+        ),
+        /not balanced/
+      );
+    } finally {
+      try { await triggerClient.query('ROLLBACK'); } catch { /* expected after trigger rejection */ }
+      triggerClient.release();
+    }
+  } finally {
+    await pool.end();
+  }
+});
