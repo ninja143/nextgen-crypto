@@ -96,11 +96,17 @@ export default function Router() {
           ]
         },
         { path: 'faq', element: <FAQ /> },
+        { path: 'progressive-custody', element: <ProgressiveCustody /> },
+        { path: 'ai-execution-agent', element: <AgentExecution /> },
+        { path: 'strategy-allocations', element: <StrategyAllocations /> },
         { path: 'ai-copilot', element: <AITradingCopilot /> },
         { path: 'proof-of-reserves', element: <ZKPProofOfReserves /> },
+        { path: 'execution-transparency', element: <ExecutionTransparency /> },
         { path: 'portfolio-margin', element: <PortfolioMargin /> },
         { path: 'multi-sig-custody', element: <MultiSigCustody /> },
         { path: 'kyc-compliance', element: <KycCompliance /> },
+        { path: 'institutional-api', element: <InstitutionalApiKeys /> },
+        { path: 'compliance-admin', element: <ComplianceAdmin /> },
         { path: 'derivatives-desk', element: <DerivativesDesk /> },
         { path: 'liquidity-router', element: <LiquidityRouter /> },
         { path: 'copy-trading', element: <CopyTrading /> },
@@ -148,11 +154,17 @@ const Withdraw = Loadable(lazy(() => import('../pages/Withdraw')));
 const FriendlyTransfer = Loadable(lazy(() => import('../pages/FriendlyTransfer')));
 const MemberTier = Loadable(lazy(() => import('../pages/MemberTier')));
 const FAQ = Loadable(lazy(() => import('../pages/FAQ')));
+const ProgressiveCustody = Loadable(lazy(() => import('../pages/ProgressiveCustody')));
+const AgentExecution = Loadable(lazy(() => import('../pages/AgentExecution')));
+const StrategyAllocations = Loadable(lazy(() => import('../pages/StrategyAllocations')));
 const AITradingCopilot = Loadable(lazy(() => import('../pages/AITradingCopilot')));
 const ZKPProofOfReserves = Loadable(lazy(() => import('../pages/ZKPProofOfReserves')));
+const ExecutionTransparency = Loadable(lazy(() => import('../pages/ExecutionTransparency')));
 const PortfolioMargin = Loadable(lazy(() => import('../pages/PortfolioMargin')));
 const MultiSigCustody = Loadable(lazy(() => import('../pages/MultiSigCustody')));
 const KycCompliance = Loadable(lazy(() => import('../pages/KycCompliance')));
+const InstitutionalApiKeys = Loadable(lazy(() => import('../pages/InstitutionalApiKeys')));
+const ComplianceAdmin = Loadable(lazy(() => import('../pages/ComplianceAdmin')));
 const DerivativesDesk = Loadable(lazy(() => import('../pages/DerivativesDesk')));
 const LiquidityRouter = Loadable(lazy(() => import('../pages/LiquidityRouter')));
 const CopyTrading = Loadable(lazy(() => import('../pages/CopyTrading')));

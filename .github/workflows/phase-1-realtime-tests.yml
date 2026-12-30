@@ -1,0 +1,67 @@
+name: Phase 1 Realtime Validation
+# Revalidated with Phase 2 dashboard navigation changes
+# Revalidated after release/dev integration
+
+on:
+  pull_request:
+    branches:
+      - release/dev
+    paths:
+      - 'server/realtime/**'
+      - 'server/index.js'
+      - 'package.json'
+      - '.github/workflows/phase-1-realtime-tests.yml'
+  push:
+    branches:
+      - feature/phase-1-execution
+    paths:
+      - 'server/realtime/**'
+      - 'server/index.js'
+      - 'package.json'
+      - '.github/workflows/phase-1-realtime-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  realtime-validation:
+    name: Realtime security and syntax tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install project dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Check backend JavaScript syntax
+        run: |
+          node --check server/index.js
+          node --check server/database/migrations/101_smart_order_router.js
+          node --check server/database/migrations/102_multisig_execution_boundary.js
+          node --check server/realtime/socketSecurity.js
+          node --check server/realtime/socketSecurity.test.js
+          node --check server/services/execution/smartOrderRouter.js
+          node --check server/services/execution/smartOrderRouter.test.js
+          node --check server/services/custody/multisigPolicy.js
+          node --check server/services/custody/multisigPolicy.test.js
+
+      - name: Run realtime security tests
+        run: npm run test:realtime
+
+      - name: Run smart router tests
+        run: npm run test:router
+
+      - name: Run multisig policy tests
+        run: npm run test:multisig
+
+      - name: Lint frontend files
+        run: npx eslint src/pages/LiquidityRouter.js src/pages/MultiSigCustody.js
+
+      - name: Build frontend
+        run: npm run build

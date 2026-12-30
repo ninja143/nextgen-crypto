@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Phase 2 · Transparency and verification</title>
+<style>
+:root{--ink:#172033;--muted:#64748b;--line:#e2e8f0;--blue:#2855c7;--green:#087e63;--amber:#9b5a12}
+*{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:var(--ink);font:15px/1.65 Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1080px;margin:38px auto;padding:0 22px}.hero{padding:36px;border-radius:18px;color:#fff;background:linear-gradient(135deg,#101b35,#294a7d)}
+.eyebrow{font-size:12px;letter-spacing:.13em;text-transform:uppercase;color:#c9d8ff;font-weight:700}.hero h1{font-size:32px;line-height:1.2;margin:10px 0}.hero p{max-width:820px;color:#e2eaff;margin:0}
+section,aside{background:#fff;border:1px solid var(--line);border-radius:14px;padding:24px;margin-top:18px}h2{font-size:20px;margin:0 0 12px}h3{font-size:15px;margin:0 0 7px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}.tile{background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:16px}.muted{color:var(--muted)}
+.pill{display:inline-block;padding:3px 9px;border-radius:99px;background:#eaf0ff;color:#214db5;font-size:12px;font-weight:700}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;vertical-align:top;padding:11px;border-bottom:1px solid var(--line)}th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+code{font-family:ui-monospace,monospace;background:#eef2f7;padding:2px 5px;border-radius:4px}
+.warning{border-left:4px solid var(--amber);background:#fffaf2}.safe{border-left:4px solid var(--green);background:#f2fbf8}ul{padding-left:21px;margin-bottom:0}.footer{font-size:12px;color:var(--muted);margin:22px 4px}
+</style>
+</head>
+<body><main>
+<header class="hero">
+<div class="eyebrow">Product delivery · Phase 2</div>
+<h1>Execution transparency and verifiable reserves</h1>
+<p>Make execution decisions inspectable and build a proof system that is mathematically verifiable without overstating what the platform can prove about external assets.</p>
+</header>
+<section>
+<span class="pill">Two feature workstreams</span>
+<h2>Phase 2 scope</h2>
+<div class="grid">
+<div class="tile"><h3>4. Execution Transparency Dashboard</h3><p class="muted">Searchable routing and execution history, venue decision explanations, margin health timelines, liquidation scenario simulation, P2P counterparty risk signals and membership-tier execution settings.</p></div>
+<div class="tile"><h3>5. Proof of Reserves and Liabilities</h3><p class="muted">Persisted Merkle snapshots, per-user inclusion proofs, asset-by-asset liabilities, reserve-source evidence, public snapshot artifacts, checksums and an independent verifier.</p></div>
+</div>
+</section>
+<section>
+<h2>Execution transparency data model</h2>
+<ul>
+<li>Store the quote set, selected route, excluded venues, fee/settlement assumptions and decision reason with each router preview.</li>
+<li>Expose user-scoped history and reports with stable filters, pagination and CSV export.</li>
+<li>Keep margin health and liquidation simulations explicitly labelled as estimates based on the supplied scenario.</li>
+<li>Counterparty risk labels use internal platform signals only; they are not identity verification or a guarantee.</li>
+<li>Membership tiers may affect platform fees or queue priority, but never bypass risk, authorization or venue safety checks.</li>
+</ul>
+</section>
+<section>
+<h2>Proof construction and verification</h2>
+<table><thead><tr><th>Layer</th><th>Design</th><th>Verification</th></tr></thead><tbody>
+<tr><td>Liabilities</td><td>Per-user, per-asset wallet balances plus active staked principal and accrued rewards.</td><td>Asset-by-asset totals; no summing BTC, ETH and stablecoins into one meaningless number.</td></tr>
+<tr><td>Merkle leaves</td><td>Canonical sorted balance vector, user identifier and cryptographic salt.</td><td>Recompute leaf hash and verify inclusion path to published root.</td></tr>
+<tr><td>Reserves</td><td>Explicit chain/address observations with chain, block, timestamp and source evidence.</td><td>Only confirmed, fresh observations count; missing assets remain unverified.</td></tr>
+<tr><td>Snapshot</td><td>Persisted root, totals, source status, generated time and SHA-256 artifact checksum.</td><td>Public JSON artifact plus independent command-line verifier.</td></tr>
+</tbody></table>
+</section>
+<section>
+<h2>Implemented execution transparency dashboard</h2>
+<table><thead><tr><th>Endpoint</th><th>Purpose</th><th>Limit</th></tr></thead><tbody>
+<tr><td><code>GET /api/v1/transparency/executions</code></td><td>Authenticated order history with filters, fills and any recorded routing evidence.</td><td>25 default / 100 max per page</td></tr>
+<tr><td><code>GET /api/v1/transparency/executions/export</code></td><td>CSV export using the same user-scoped filters.</td><td>5,000 rows per export</td></tr>
+<tr><td><code>GET /api/v1/transparency/margin-health</code></td><td>Read stored collateral and position data.</td><td>Explicitly unvalued without live mark prices</td></tr>
+<tr><td><code>POST /api/v1/transparency/margin-health/snapshots</code></td><td>Persist a point-in-time margin account/position snapshot.</td><td>Stored values only; not a solvency assertion</td></tr>
+<tr><td><code>GET /api/v1/transparency/margin-health/history</code></td><td>Read the user's saved margin history.</td><td>Latest 50 snapshots</td></tr>
+<tr><td><code>POST /api/v1/transparency/liquidation-simulator</code></td><td>Calculate a simplified long/short liquidation scenario.</td><td>Scenario only; no live position is read or changed</td></tr>
+</tbody></table>
+<p>The new dashboard is available at <code>/en-US/execution-transparency</code>. It provides execution filters, pagination, CSV export, stored margin snapshots and a liquidation scenario calculator. Legacy orders without an explicit route audit record are labelled as such rather than being assigned a fabricated venue decision.</p>
+<p>Margin snapshots are marked <code>UNVALUED</code> because there is no verified mark-price and collateral valuation feed in this phase. The liquidation simulator excludes funding, fee schedules, tiered maintenance brackets and cross-collateral offsets; its output is labelled as a simplified estimate.</p>
+</section>
+<section>
+<h2>Implemented persisted proof workflow</h2>
+<table><thead><tr><th>Endpoint / tool</th><th>Purpose</th><th>Access</th></tr></thead><tbody>
+<tr><td><code>POST /api/v1/admin/por/snapshots</code></td><td>Build and persist a new liability snapshot and Merkle root.</td><td>Admin only</td></tr>
+<tr><td><code>GET /api/v1/por/proof</code></td><td>Read the latest public snapshot summary and per-asset totals.</td><td>Public</td></tr>
+<tr><td><code>GET /api/v1/por/snapshots/:id/artifact</code></td><td>Download the public JSON artifact and checksum.</td><td>Public</td></tr>
+<tr><td><code>GET /api/v1/por/my-proof</code></td><td>Fetch the authenticated user's balance vector, salt and Merkle path.</td><td>Authenticated user</td></tr>
+<tr><td><code>POST /api/v1/por/verify</code></td><td>Recompute the user's leaf and verify inclusion against the persisted root.</td><td>Authenticated user</td></tr>
+<tr><td><code>GET /api/v1/por/history</code></td><td>List persisted snapshots that include the user.</td><td>Authenticated user</td></tr>
+<tr><td><code>node scripts/verify-por-proof.js proof.json</code></td><td>Independently verify a downloaded user proof without contacting the platform.</td><td>Local CLI</td></tr>
+</tbody></table>
+<p>Migration <code>103_proof_of_reserves_snapshots.js</code> stores snapshot headers, per-user leaves and reserve observations. The liability vector includes wallet balances, active staking principal plus accrued rewards, and pending withdrawals whose funds were reserved. Totals are kept separate by asset.</p>
+<p>Reserve observations are accepted only when marked confirmed and fresh within 24 hours; the latest observation per chain/address is used to avoid double-counting repeated samples. No chain-specific observer or full reserve-address coverage is configured in this implementation, so the public solvency state remains <code>INCOMPLETE</code> even when a partial observation exists.</p>
+<p>The dashboard shows liability totals by asset, reserve evidence status, Merkle root, checksum, user inclusion proof, proof export and an admin-only snapshot publishing action.</p>
+</section>
+<aside class="warning">
+<h2>Critical proof boundary</h2>
+<p>A Merkle tree proves that a published liability record is included in a snapshot. It does not prove that the platform controls sufficient external assets. Until chain-specific reserve observations are configured and independently checked, the public result must say <strong>INCOMPLETE / RESERVES NOT VERIFIED</strong>, not “solvent” or “1:1 backed”.</p>
+</aside>
+<aside class="safe">
+<h2>Acceptance criteria</h2>
+<ul>
+<li>Users can independently verify their own inclusion proof using a standalone verifier.</li>
+<li>Snapshot root, checksum, totals and asset breakdown are stable and reproducible.</li>
+<li>Liabilities are calculated by asset and include active staking obligations.</li>
+<li>Reserve observations include chain, address, block number, timestamp and verification state.</li>
+<li>Missing or stale reserve observations make the status incomplete, never implicitly solvent.</li>
+<li>Execution history is user-scoped, explainable and exportable.</li>
+<li>Margin and P2P risk indicators include their inputs, timestamp and limitations.</li>
+</ul>
+</aside>
+<div class="footer">Engineering implementation note · NextGen Crypto · Phase 2</div>
+</main></body></html>

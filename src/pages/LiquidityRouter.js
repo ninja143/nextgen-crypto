@@ -3,6 +3,7 @@
 // execution, and risk analysis for institutional-grade fills.
 
 import { useEffect, useState, useCallback } from 'react';
+import { io } from 'socket.io-client';
 import {
   Box,
   Card,
@@ -30,11 +31,16 @@ import axios from '../utils/axios';
 import Page from '../components/Page';
 
 const LQ_SYMBOLS = ['BTC', 'ETH', 'BNB'];
+const REALTIME_SERVER =
+  process.env.REACT_APP_NODE_CLIENT_ENV === 'production' ? 'https://api-cr.onrender.com' : 'http://localhost:5001';
 
 export default function LiquidityRouter() {
   const [providers, setProviders] = useState([]);
   const [health, setHealth] = useState({});
   const [route, setRoute] = useState(null);
+  const [savedOrder, setSavedOrder] = useState(null);
+  const [liveQuotes, setLiveQuotes] = useState({});
+  const [socketStatus, setSocketStatus] = useState('connecting');
   const [risk, setRisk] = useState(null);
   const [batch, setBatch] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -45,7 +51,6 @@ export default function LiquidityRouter() {
   const [fSymbol, setFSymbol] = useState('BTC');
   const [fSide, setFSide] = useState('BUY');
   const [fQty, setFQty] = useState('');
-  const [fUseCase, setFUseCase] = useState('institutional');
 
   // risk form
   const [rSymbol, setRSymbol] = useState('BTC');
@@ -69,6 +74,53 @@ export default function LiquidityRouter() {
     if (msg) setSuccess(msg);
   };
 
+  useEffect(() => {
+    const token = window.localStorage.getItem('accessToken');
+    if (!token) {
+      setSocketStatus('disconnected');
+      return undefined;
+    }
+
+    const socket = io(`${REALTIME_SERVER}/market-data`, {
+      auth: { token },
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 500,
+      reconnectionDelayMax: 5000,
+      timeout: 10000
+    });
+
+    const updateQuote = (payload) => {
+      if (!payload?.pair) return;
+      setLiveQuotes((current) => ({
+        ...current,
+        [payload.pair]: {
+          ...(current[payload.pair] || {}),
+          ...payload,
+          quote: payload.quote || current[payload.pair]?.quote,
+          orderbook: payload.orderbook || current[payload.pair]?.orderbook
+        }
+      }));
+    };
+
+    socket.on('connect', () => {
+      setSocketStatus('connected');
+      ['BTC/USDT', 'ETH/USDT', 'BNB/USDT'].forEach((pair) => {
+        socket.emit('market:subscribe', { pair });
+      });
+    });
+    socket.on('disconnect', () => setSocketStatus('disconnected'));
+    socket.on('connect_error', () => setSocketStatus('disconnected'));
+    socket.on('market:snapshot', updateQuote);
+    socket.on('market:update', updateQuote);
+    socket.on('market:error', (payload) => setError(payload?.message || 'Market data subscription failed'));
+
+    return () => {
+      socket.removeAllListeners();
+      socket.disconnect();
+    };
+  }, []);
+
   const fetchProviders = useCallback(async () => {
     try {
       const res = await axios.get('/api/v1/liquidity/providers');
@@ -81,7 +133,8 @@ export default function LiquidityRouter() {
   const fetchHealth = useCallback(async () => {
     try {
       const res = await axios.get('/api/v1/liquidity/health');
-      setHealth(res.data.data?.health || {});
+      const rows = res.data.data?.health || [];
+      setHealth(rows.reduce((result, item) => ({ ...result, [item.venue]: item }), {}));
     } catch {
       setHealth({});
     }
@@ -97,18 +150,46 @@ export default function LiquidityRouter() {
     setLoading(true);
     setError(null);
     setRoute(null);
+    setSavedOrder(null);
     try {
-      const res = await axios.post('/api/v1/liquidity/route', {
-        symbol: fSymbol,
-        side: fSide,
-        quantity: fQty,
-        useCase: fUseCase
-      });
-      setRoute(res.data.data);
+      const clientOrderId = `router-ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const res = await axios.post(
+        '/api/v1/liquidity/orders',
+        {
+          symbol: fSymbol,
+          side: fSide,
+          quantity: fQty
+        },
+        {
+          headers: { 'Idempotency-Key': clientOrderId }
+        }
+      );
+      setSavedOrder(res.data.data);
+      setRoute(res.data.data.decision);
+      flash('Route preview saved. No order was submitted and no funds were moved.');
     } catch (err) {
       setError(err.response?.data?.message?.error || 'Routing failed');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const downloadReport = async () => {
+    if (!savedOrder?.id) return;
+    try {
+      const res = await axios.get(`/api/v1/liquidity/orders/${savedOrder.id}/report?format=csv`, {
+        responseType: 'blob'
+      });
+      const url = window.URL.createObjectURL(res.data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `router-order-${savedOrder.id}-report.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch {
+      setError('Unable to download the route report');
     }
   };
 
@@ -147,7 +228,7 @@ export default function LiquidityRouter() {
       const res = await axios.post('/api/v1/liquidity/batch', { orders });
       setBatch(res.data.data);
       setBatchOpen(false);
-      flash('Batch executed');
+      flash('Batch route previews created. No orders were submitted.');
     } catch (err) {
       if (err instanceof SyntaxError) {
         setError('Each batch line must be valid JSON, one order per line');
@@ -159,8 +240,6 @@ export default function LiquidityRouter() {
     }
   };
 
-  const typeColor = { cex: 'primary', dex: 'info' };
-  const healthColor = { healthy: 'success', unhealthy: 'error' };
   const recColor = { RED: 'error', YELLOW: 'warning', GREEN: 'success' };
 
   return (
@@ -171,6 +250,53 @@ export default function LiquidityRouter() {
             {error}
           </Alert>
         )}
+        <Card sx={{ mb: 3 }}>
+          <CardHeader
+            title="Live Market Data"
+            subheader="Authenticated real-time quotes and order-book snapshots"
+            action={
+              <Chip size="small" label={socketStatus} color={socketStatus === 'connected' ? 'success' : 'default'} />
+            }
+          />
+          <CardContent>
+            <TableContainer>
+              <Table size="small">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Pair</TableCell>
+                    <TableCell>Last / Mid</TableCell>
+                    <TableCell>Bid</TableCell>
+                    <TableCell>Ask</TableCell>
+                    <TableCell>Updated</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {['BTC/USDT', 'ETH/USDT', 'BNB/USDT'].map((pair) => {
+                    const quote = liveQuotes[pair]?.quote || {};
+                    return (
+                      <TableRow key={pair}>
+                        <TableCell>{pair}</TableCell>
+                        <TableCell>
+                          {quote.price ?? quote.midPrice
+                            ? Number(quote.price ?? quote.midPrice).toLocaleString()
+                            : 'Waiting for feed…'}
+                        </TableCell>
+                        <TableCell>{quote.bid == null ? '—' : Number(quote.bid).toLocaleString()}</TableCell>
+                        <TableCell>{quote.ask == null ? '—' : Number(quote.ask).toLocaleString()}</TableCell>
+                        <TableCell>
+                          {liveQuotes[pair]?.timestamp
+                            ? new Date(liveQuotes[pair].timestamp).toLocaleTimeString()
+                            : '—'}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          </CardContent>
+        </Card>
+
         {success && (
           <Alert severity="success" sx={{ mb: 2 }}>
             {success}
@@ -180,7 +306,10 @@ export default function LiquidityRouter() {
         <Grid container spacing={3} sx={{ mb: 3 }}>
           <Grid item xs={12} md={7}>
             <Card>
-              <CardHeader title="Order Routing" subheader="Smart-route an order across all active venues" />
+              <CardHeader
+                title="Smart Order Router"
+                subheader="Compare healthy venue quotes and save an auditable preview"
+              />
               <CardContent>
                 <Box component="form" onSubmit={runRoute} sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', mb: 2 }}>
                   <TextField
@@ -217,88 +346,112 @@ export default function LiquidityRouter() {
                     inputProps={{ min: 0 }}
                     sx={{ width: 140 }}
                   />
-                  <TextField
-                    select
-                    size="small"
-                    label="Use Case"
-                    value={fUseCase}
-                    onChange={(e) => setFUseCase(e.target.value)}
-                    sx={{ width: 150 }}
-                  >
-                    <MenuItem value="institutional">Institutional</MenuItem>
-                    <MenuItem value="retail">Retail</MenuItem>
-                    <MenuItem value="batch">Batch</MenuItem>
-                  </TextField>
+
                   <Button type="submit" size="small" variant="contained" disabled={loading || !fQty}>
-                    Route Order
+                    Save Route Preview
                   </Button>
                 </Box>
                 {route && (
                   <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+                    <Alert severity="info">
+                      Preview only. No exchange order has been submitted and no funds have moved.
+                    </Alert>
                     <Box sx={{ display: 'flex', gap: 3, flexWrap: 'wrap' }}>
                       <Box>
                         <Typography variant="body2" color="text.secondary">
-                          Best Venue
+                          Selected Venue
                         </Typography>
-                        <Typography variant="subtitle1">{route.route?.provider}</Typography>
+                        <Typography variant="subtitle1">{route.selectedVenue}</Typography>
                       </Box>
                       <Box>
                         <Typography variant="body2" color="text.secondary">
-                          Avg Price
+                          Indicative Price
                         </Typography>
                         <Typography variant="subtitle1">
-                          {Number(route.execution?.averagePrice || 0).toLocaleString()}
-                        </Typography>
-                      </Box>
-                      <Box>
-                        <Typography variant="body2" color="text.secondary">
-                          Executed
-                        </Typography>
-                        <Typography variant="subtitle1">
-                          {Number(route.execution?.executedQuantity || 0).toLocaleString()}
+                          {Number(route.selectedQuote?.price || 0).toLocaleString()}
                         </Typography>
                       </Box>
                       <Box>
                         <Typography variant="body2" color="text.secondary">
-                          Total Cost
+                          Estimated Fee
                         </Typography>
                         <Typography variant="subtitle1">
-                          {Number(route.execution?.totalCost || 0).toLocaleString()} USDT
+                          {Number(route.selectedQuote?.fee || 0).toLocaleString()} USDT
                         </Typography>
+                      </Box>
+                      <Box>
+                        <Typography variant="body2" color="text.secondary">
+                          {route.side === 'BUY' ? 'Estimated Total Cost' : 'Estimated Net Proceeds'}
+                        </Typography>
+                        <Typography variant="subtitle1">
+                          {Number(
+                            route.side === 'BUY'
+                              ? route.selectedQuote?.totalCost
+                              : route.selectedQuote?.netProceeds || 0
+                          ).toLocaleString()}{' '}
+                          USDT
+                        </Typography>
+                      </Box>
+                      <Box>
+                        <Typography variant="body2" color="text.secondary">
+                          Estimated Impact
+                        </Typography>
+                        <Typography variant="subtitle1">
+                          {Number(route.selectedQuote?.impactBps || 0).toFixed(2)} bps
+                        </Typography>
+                      </Box>
+                      <Box>
+                        <Typography variant="body2" color="text.secondary">
+                          Quote Age
+                        </Typography>
+                        <Typography variant="subtitle1">{route.selectedQuote?.quoteAgeMs} ms</Typography>
                       </Box>
                     </Box>
-                    <Box sx={{ display: 'flex', gap: 3, flexWrap: 'wrap' }}>
-                      <Box>
-                        <Typography variant="body2" color="text.secondary">
-                          Slippage
-                        </Typography>
-                        <Typography variant="subtitle1">{route.metadata?.slippageBps?.toFixed(2)}</Typography>
+                    {savedOrder?.id && (
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                        <Chip size="small" color="info" label={`Preview #${savedOrder.id}`} />
+                        <Button size="small" variant="outlined" onClick={downloadReport}>
+                          Download routing report (CSV)
+                        </Button>
                       </Box>
-                      <Box>
-                        <Typography variant="body2" color="text.secondary">
-                          Fee Cost
-                        </Typography>
-                        <Typography variant="subtitle1">
-                          {Number(route.metadata?.feeCostUsd || 0).toLocaleString()} USDT
-                        </Typography>
-                      </Box>
-                      <Box>
-                        <Typography variant="body2" color="text.secondary">
-                          Route Score
-                        </Typography>
-                        <Typography variant="subtitle1">
-                          {Number(route.metadata?.bestRouteScore || 0).toFixed(2)}
-                        </Typography>
-                      </Box>
-                      <Box>
-                        <Typography variant="body2" color="text.secondary">
-                          Venues Quoted
-                        </Typography>
-                        <Typography variant="subtitle1">{route.metadata?.providerCount}</Typography>
-                      </Box>
-                    </Box>
-                    <Typography variant="body2" color="text.secondary">
-                      Order ref: {route.execution?.orderId} · Execution time {route.execution?.executionTimeMs}ms
+                    )}
+                    <Typography variant="subtitle2">Eligible alternatives</Typography>
+                    <TableContainer>
+                      <Table size="small">
+                        <TableHead>
+                          <TableRow>
+                            <TableCell>Rank</TableCell>
+                            <TableCell>Venue</TableCell>
+                            <TableCell>Price</TableCell>
+                            <TableCell>Fee</TableCell>
+                            <TableCell>Score</TableCell>
+                            <TableCell>Quote Age</TableCell>
+                            <TableCell>Decision</TableCell>
+                          </TableRow>
+                        </TableHead>
+                        <TableBody>
+                          {[route.selectedQuote, ...(route.alternatives || [])].map((quote) => (
+                            <TableRow key={quote.venue}>
+                              <TableCell>{quote.rank}</TableCell>
+                              <TableCell>{quote.venue}</TableCell>
+                              <TableCell>{Number(quote.price).toLocaleString()}</TableCell>
+                              <TableCell>{Number(quote.fee).toLocaleString()}</TableCell>
+                              <TableCell>{Number(quote.score).toFixed(2)}</TableCell>
+                              <TableCell>{quote.quoteAgeMs} ms</TableCell>
+                              <TableCell>{quote.selected ? 'Selected' : 'Alternative'}</TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </TableContainer>
+                    {(route.excludedVenues || []).length > 0 && (
+                      <Typography variant="caption" color="text.secondary">
+                        Excluded venues:{' '}
+                        {route.excludedVenues.map((venue) => `${venue.venue} (${venue.exclusionReason})`).join(', ')}
+                      </Typography>
+                    )}
+                    <Typography variant="caption" color="text.secondary">
+                      Method: {route.methodology} · Generated {new Date(route.generatedAt).toLocaleString()}
                     </Typography>
                   </Box>
                 )}
@@ -417,13 +570,12 @@ export default function LiquidityRouter() {
                 <Table>
                   <TableHead>
                     <TableRow>
-                      <TableCell>Provider</TableCell>
-                      <TableCell>Type</TableCell>
-                      <TableCell>Base Fee</TableCell>
-                      <TableCell>Liquidity Depth</TableCell>
+                      <TableCell>Venue</TableCell>
+                      <TableCell>Mode</TableCell>
+                      <TableCell>Fee Rate</TableCell>
+                      <TableCell>Depth</TableCell>
                       <TableCell>Max Order</TableCell>
-                      <TableCell>Speed</TableCell>
-                      <TableCell>Risk</TableCell>
+                      <TableCell>Latency</TableCell>
                       <TableCell>Health</TableCell>
                     </TableRow>
                   </TableHead>
@@ -432,25 +584,20 @@ export default function LiquidityRouter() {
                       <TableRow key={p.name}>
                         <TableCell>{p.name}</TableCell>
                         <TableCell>
-                          <Chip size="small" label={p.type.toUpperCase()} color={typeColor[p.type] || 'default'} />
+                          <Chip size="small" label={p.type} color={p.type === 'MOCK' ? 'info' : 'default'} />
                         </TableCell>
-                        <TableCell>{(p.baseFeeRate * 100).toFixed(2)}%</TableCell>
-                        <TableCell>{Number(p.liquidityDepth).toLocaleString()}</TableCell>
-                        <TableCell>{Number(p.maxOrderSize).toLocaleString()}</TableCell>
-                        <TableCell>{Number(p.speedScore).toFixed(2)}</TableCell>
-                        <TableCell>{Number(p.riskScore).toFixed(2)}</TableCell>
+                        <TableCell>{p.feeRate == null ? '—' : `${(p.feeRate * 100).toFixed(3)}%`}</TableCell>
                         <TableCell>
-                          {health[p.name] ? (
-                            <Chip
-                              size="small"
-                              label={health[p.name].status}
-                              color={healthColor[health[p.name].status] || 'default'}
-                            />
-                          ) : (
-                            <Typography variant="body2" color="text.secondary">
-                              not checked
-                            </Typography>
-                          )}
+                          {p.liquidityDepth == null ? '—' : Number(p.liquidityDepth).toLocaleString()}
+                        </TableCell>
+                        <TableCell>{p.maxOrderSize == null ? '—' : Number(p.maxOrderSize).toLocaleString()}</TableCell>
+                        <TableCell>{p.latencyMs == null ? '—' : `${p.latencyMs} ms`}</TableCell>
+                        <TableCell>
+                          <Chip
+                            size="small"
+                            label={health[p.name]?.healthy ?? p.health?.healthy ? 'Healthy' : 'Disabled'}
+                            color={health[p.name]?.healthy ?? p.health?.healthy ? 'success' : 'default'}
+                          />
                         </TableCell>
                       </TableRow>
                     ))}
@@ -463,30 +610,14 @@ export default function LiquidityRouter() {
 
         {batch && (
           <Card>
-            <CardHeader title="Batch Execution Result" subheader={batch.batchId} />
+            <CardHeader title="Batch Route Preview" subheader={batch.batchId} />
             <CardContent>
-              <Box sx={{ display: 'flex', gap: 3, flexWrap: 'wrap', mb: 2 }}>
-                <Box>
-                  <Typography variant="body2" color="text.secondary">
-                    Orders
-                  </Typography>
-                  <Typography variant="subtitle1">{batch.totalOrders}</Typography>
-                </Box>
-                <Box>
-                  <Typography variant="body2" color="text.secondary">
-                    Avg Slippage
-                  </Typography>
-                  <Typography variant="subtitle1">{batch.metadata?.averageSlippage?.toFixed(2)}</Typography>
-                </Box>
-                <Box>
-                  <Typography variant="body2" color="text.secondary">
-                    Total Fee
-                  </Typography>
-                  <Typography variant="subtitle1">
-                    {Number(batch.metadata?.totalFee || 0).toLocaleString()} USDT
-                  </Typography>
-                </Box>
-              </Box>
+              <Alert severity="info" sx={{ mb: 2 }}>
+                Preview only. Batch orders are not submitted to venues.
+              </Alert>
+              <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+                {batch.totalOrders} requested orders · {batch.metadata?.executionMode || 'PREVIEW_ONLY'}
+              </Typography>
               <TableContainer>
                 <Table size="small">
                   <TableHead>
@@ -494,26 +625,22 @@ export default function LiquidityRouter() {
                       <TableCell>Symbol</TableCell>
                       <TableCell>Orders</TableCell>
                       <TableCell>Side</TableCell>
-                      <TableCell>Executed Qty</TableCell>
-                      <TableCell>Avg Price</TableCell>
-                      <TableCell>Order Ref</TableCell>
+                      <TableCell>Selected Venue</TableCell>
+                      <TableCell>Indicative Price</TableCell>
+                      <TableCell>Status</TableCell>
                     </TableRow>
                   </TableHead>
                   <TableBody>
-                    {Object.entries(batch.results || {}).map(([sym, r]) => (
+                    {Object.entries(batch.results || {}).map(([sym, result]) => (
                       <TableRow key={sym}>
                         <TableCell>{sym}</TableCell>
-                        <TableCell>{(r?.individualOrders || []).length}</TableCell>
+                        <TableCell>{(result?.individualOrders || []).length}</TableCell>
+                        <TableCell>{result?.route?.side || '—'}</TableCell>
+                        <TableCell>{result?.route?.selectedVenue || '—'}</TableCell>
+                        <TableCell>{Number(result?.route?.selectedQuote?.price || 0).toLocaleString()}</TableCell>
                         <TableCell>
-                          <Chip
-                            size="small"
-                            label={r?.route?.side || '—'}
-                            color={r?.route?.side === 'BUY' ? 'success' : 'error'}
-                          />
+                          <Chip size="small" label="PREVIEWED" color="info" />
                         </TableCell>
-                        <TableCell>{Number(r?.route?.execution?.executedQuantity || 0).toLocaleString()}</TableCell>
-                        <TableCell>{Number(r?.route?.execution?.averagePrice || 0).toLocaleString()}</TableCell>
-                        <TableCell>{r?.route?.execution?.orderId}</TableCell>
                       </TableRow>
                     ))}
                   </TableBody>

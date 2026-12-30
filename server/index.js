@@ -6,12 +6,24 @@ import express from 'express';
 import http from 'http';
 import cors from 'cors';
 import { Server as SocketIOServer } from 'socket.io';
+import { createSubscriptionPolicy, extractSocketToken, normalizeMarketPair } from './realtime/socketSecurity.js';
+import { createRequire } from 'module';
+
+const require = createRequire(import.meta.url);
+const LiquidityRouter = require('../src/services/LiquidityRouter.js');
 import jwt from 'jsonwebtoken';
-const LiquidityRouterModule = await import('../src/services/LiquidityRouter.js');
-const LiquidityRouter = LiquidityRouterModule.default;
+import net from 'node:net';
+import { authenticateApiKeyCredentials, createApiKeyAuth, hasApiPermission, requireApiKeyPermission } from './middleware/apiKeyAuth.js';
+import { createKycProvider } from './services/compliance/kycProvider.js';
+import { runInternalTransactionMonitoring } from './services/compliance/transactionMonitoring.js';
 import bcrypt from 'bcryptjs';
+import { evaluateAgentIntent } from './services/agents/intentPolicy.js';
+import { buildAndPersistPorSnapshot, getLatestPorSnapshot, getUserPorProof, getPorHistoryForUser, getPorPublicArtifact } from './services/proofOfReserves/proofOfReservesService.js';
+import { simulateLiquidation } from './services/transparency/liquidationSimulator.js';
 import crypto from 'crypto';
 import pool, { query } from './database/connections/database.js';
+import { SmartOrderRouter } from './services/execution/smartOrderRouter.js';
+import { recordSignerApproval } from './services/custody/multisigPolicy.js';
 import { initializeDatabase } from './database/migrations/001_init.js';
 import { up as initializeMultiSigCustody } from './database/migrations/002_multi_sig_custody.js';
 import { up as initializeKycCompliance } from './database/migrations/003_kyc_compliance.js';
@@ -23,8 +35,18 @@ import { up as initializeDexAggregator } from './database/migrations/008_dex_agg
 import { up as initializeGamification } from './database/migrations/009_gamification.js';
 import { up as initializeInsuranceFund } from './database/migrations/010_insurance_fund.js';
 import { up as initializeInstitutional } from './database/migrations/011_institutional.js';
+import { up as initializePhase4Compliance } from './database/migrations/106_compliance_and_api_keys.js';
+import { up as initializeCustodyAgentGuardrails } from './database/migrations/105_custody_and_agent_guardrails.js';
+import { up as initializeProofOfReserves } from './database/migrations/103_proof_of_reserves_snapshots.js';
+import { up as initializeMarginHealthSnapshots } from './database/migrations/104_margin_health_snapshots.js';
+import { up as initializeSmartOrderRouter } from './database/migrations/101_smart_order_router.js';
+import { up as initializeMultisigExecutionBoundary } from './database/migrations/102_multisig_execution_boundary.js';
 import { up as initializeAlgo } from './database/migrations/012_algo.js';
 import { up as initializeMobile } from './database/migrations/013_mobile.js';
+import { ensureLedgerAccount, ensureUserLedgerAccount, postLedgerTransactionInTransaction } from './services/ledger/ledgerService.js';
+import { ledgerInternals } from './services/ledger/ledgerValidation.js';
+import { up as initializeLedgerFoundation } from './database/migrations/014_ledger_foundation.js';
+import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -61,7 +83,23 @@ redis.on('error', (err) => {
 });
 
 // ── PostgreSQL init ────────────────────────────────────────────────
+const apiKeyAuth = createApiKeyAuth(pool);
+const kycProvider = createKycProvider();
+let executionNamespace = null;
 const app = express();
+
+const isPositiveDecimalAmount = (value) => {
+  try {
+    return ledgerInternals.toAtomicUnits(String(value)) > 0n;
+  } catch {
+    return false;
+  }
+};
+
+const isPositiveWalletAmount = (value) => {
+  const raw = String(value ?? '').trim();
+  return /^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(raw) && isPositiveDecimalAmount(raw);
+};
 
 // CORS — allow the CRA dev origin (and any FRONTEND_URL) to call the API
 app.use(
@@ -69,7 +107,7 @@ app.use(
     origin: process.env.FRONTEND_URL || 'http://localhost:3000',
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-bypass-2fa', 'x-2fa-verified'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'x-bypass-2fa', 'x-2fa-verified'],
   })
 );
 
@@ -918,26 +956,32 @@ app.get('/api/v1/wallets/getBalance', auth, async (req, res) => {
   }
 });
 
-// ── Internal Friendly Transfers #14 ───────────────────────────────────
-// Instant, fee-free peer-to-peer transfer between users by email/username/QR handle.
-// Debits sender wallet and credits recipient wallet atomically inside a DB transaction,
-// with a transaction record logged for both parties.
+// ── Internal Friendly Transfers ────────────────────────────────────
+// Atomic peer-to-peer wallet transfer with deterministic locking and retry safety.
 app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
   const client = await pool.connect();
   try {
-    const senderId = req.user.id;
+    const senderId = Number(req.user.id);
     const { recipient, coin, amount } = req.body;
-
-    if (!recipient || !coin || !amount || amount <= 0) {
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
+    const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
+    if (
+      typeof recipient !== 'string'
+      || !recipient.trim()
+      || !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
+      || !/^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(amountValue)
+      || !isPositiveDecimalAmount(amountValue)
+    ) {
       return res.status(400).json({
         status: 'error',
-        message: { error: 'recipient, coin and positive amount are required' },
+        message: { error: 'A valid recipient, coin and positive amount with up to 8 decimal places are required' },
       });
     }
+    if (idempotencyKey && idempotencyKey.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key must be at most 128 characters' } });
+    }
 
-    const normalizedCoin = coin.toUpperCase();
-
-    // Resolve recipient by email, username (name), or QR handle.
     const { rows: [recipientUser] } = await query(
       `SELECT id, name, email FROM users
        WHERE lower(email) = lower($1) OR lower(name) = lower($1)
@@ -945,111 +989,794 @@ app.post('/api/v1/wallets/transfer', auth, async (req, res) => {
       [recipient.trim()]
     );
     if (!recipientUser) {
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Recipient not found' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Recipient not found' } });
+    }
+    if (recipientUser.id === senderId) {
+      return res.status(400).json({ status: 'error', message: { error: 'Cannot transfer to yourself' } });
     }
 
-    if (recipientUser.id === senderId) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Cannot transfer to yourself' },
-      });
-    }
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ recipientId: recipientUser.id, coin: normalizedCoin, amount: amountValue }))
+      .digest('hex');
 
     await client.query('BEGIN');
 
-    // Lock sender wallet row for the duration of the transaction
-    const { rows: [senderWallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [senderId]
+    if (idempotencyKey) {
+      await client.query(
+        `INSERT INTO idempotency_keys (scope, idempotency_key, request_hash)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (scope, idempotency_key) DO NOTHING`,
+        [`wallet-transfer:${senderId}`, idempotencyKey, requestHash]
+      );
+
+      const { rows: [idempotency] } = await client.query(
+        `SELECT request_hash, status, response_status, response_body
+         FROM idempotency_keys
+         WHERE scope = $1 AND idempotency_key = $2
+         FOR UPDATE`,
+        [`wallet-transfer:${senderId}`, idempotencyKey]
+      );
+
+      if (!idempotency) throw new Error('Unable to reserve transfer idempotency key');
+      if (idempotency.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency-Key was already used for a different transfer' } });
+      }
+      if (idempotency.status === 'SUCCEEDED') {
+        await client.query('COMMIT');
+        return res.status(idempotency.response_status || 200).json(idempotency.response_body);
+      }
+    }
+
+    // Lock both wallets in ascending user-id order to avoid opposite-transfer deadlocks.
+    const { rows: wallets } = await client.query(
+      `SELECT user_id, COALESCE((balances->>$1)::numeric, 0)::text AS asset_balance FROM wallets
+       WHERE user_id = ANY($2::int[])
+       ORDER BY user_id
+       FOR UPDATE`,
+      [normalizedCoin, [senderId, recipientUser.id]]
     );
-    if (!senderWallet) {
+    const walletIds = new Set(wallets.map((wallet) => Number(wallet.user_id)));
+    if (!walletIds.has(senderId)) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Sender wallet not found' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Sender wallet not found' } });
+    }
+    if (!walletIds.has(recipientUser.id)) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Recipient wallet not found' } });
     }
 
-    const senderBalances = typeof senderWallet.balances === 'object'
-      ? senderWallet.balances
-      : JSON.parse(senderWallet.balances || '{}');
-    const senderBalance = Number(senderBalances[normalizedCoin] || 0);
-    if (senderBalance < Number(amount)) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Insufficient balance' },
-      });
-    }
+    const walletByUser = new Map(wallets.map((wallet) => [Number(wallet.user_id), wallet]));
+    const getOpeningBalance = (wallet) => String(wallet.asset_balance ?? '0');
+    const senderLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId: senderId,
+      assetCode: normalizedCoin,
+      openingBalance: getOpeningBalance(walletByUser.get(senderId)),
+      createdBy: senderId
+    });
+    const recipientLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId: recipientUser.id,
+      assetCode: normalizedCoin,
+      openingBalance: getOpeningBalance(walletByUser.get(recipientUser.id)),
+      createdBy: senderId
+    });
 
-    // Lock recipient wallet row
-    const { rows: [recipientWallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [recipientUser.id]
+    const { rows: debited } = await client.query(
+      `UPDATE wallets
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) - $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $3
+         AND COALESCE(NULLIF(balances->>$1, '')::numeric, 0) >= $2::numeric
+       RETURNING id`,
+      [normalizedCoin, amountValue, senderId]
     );
-    if (!recipientWallet) {
+    if (!debited.length) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Recipient wallet not found' },
-      });
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient available balance' } });
     }
 
-    const recipientBalances = typeof recipientWallet.balances === 'object'
-      ? recipientWallet.balances
-      : JSON.parse(recipientWallet.balances || '{}');
+    await client.query(
+      `UPDATE wallets
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) + $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $3`,
+      [normalizedCoin, amountValue, recipientUser.id]
+    );
 
+    const transferRef = crypto.randomUUID();
     const now = new Date();
-    const transferAmount = Number(amount).toFixed(8);
-
-    // Debit sender, credit recipient
-    await client.query(
-      `UPDATE wallets
-       SET balances = $1, updated_at = $2
-       WHERE user_id = $3`,
-      [JSON.stringify({ ...senderBalances, [normalizedCoin]: Number((senderBalance - transferAmount).toFixed(8)) }), now, senderId]
-    );
-    await client.query(
-      `UPDATE wallets
-       SET balances = $1, updated_at = $2
-       WHERE user_id = $3`,
-      [JSON.stringify({ ...recipientBalances, [normalizedCoin]: Number((Number(recipientBalances[normalizedCoin] || 0) + transferAmount).toFixed(8)) }), now, recipientUser.id]
-    );
-
-    // Log the transfer for both parties
-    await client.query(
+    const { rows: [senderTransaction] } = await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
-       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, $5, $5)`,
-      [senderId, normalizedCoin, transferAmount, JSON.stringify({ direction: 'sent', counterparty_id: recipientUser.id, counterparty: recipientUser.email }), now]
+       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4::jsonb, $5, $5)
+       RETURNING id`,
+      [senderId, normalizedCoin, amountValue, JSON.stringify({
+        transfer_ref: transferRef,
+        direction: 'sent',
+        counterparty_id: recipientUser.id,
+        counterparty: recipientUser.email
+      }), now]
     );
     await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
-       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, $5, $5)`,
-      [recipientUser.id, normalizedCoin, transferAmount, JSON.stringify({ direction: 'received', counterparty_id: senderId, counterparty: req.user.email }), now]
+       VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4::jsonb, $5, $5)`,
+      [recipientUser.id, normalizedCoin, amountValue, JSON.stringify({
+        transfer_ref: transferRef,
+        direction: 'received',
+        counterparty_id: senderId,
+        counterparty: req.user.email
+      }), now]
+    );
+
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `transfer:${transferRef}`,
+      transactionType: 'WALLET_TRANSFER',
+      scope: `ledger:wallet-transfer:${senderId}`,
+      idempotencyKey: `transfer:${idempotencyKey || transferRef}`,
+      description: 'Internal wallet transfer',
+      createdBy: senderId,
+      metadata: {
+        transferRef,
+        senderId,
+        recipientId: recipientUser.id,
+        assetCode: normalizedCoin
+      },
+      entries: [
+        { accountId: senderLedgerAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amountValue },
+        { accountId: recipientLedgerAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amountValue }
+      ]
+    });
+
+    const responseBody = {
+      status: 'success',
+      data: {
+        id: senderTransaction.id,
+        transfer_ref: transferRef,
+        coin: normalizedCoin,
+        amount: amountValue,
+        status: 'COMPLETED',
+        to: recipientUser.email,
+        created_at: now.toISOString()
+      }
+    };
+
+    if (idempotencyKey) {
+      await client.query(
+        `UPDATE idempotency_keys
+         SET status = 'SUCCEEDED', response_status = 200, response_body = $3::jsonb,
+             resource_type = 'WALLET_TRANSFER', resource_id = $4, updated_at = NOW()
+         WHERE scope = $1 AND idempotency_key = $2`,
+        [`wallet-transfer:${senderId}`, idempotencyKey, JSON.stringify(responseBody), transferRef]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at)
+       VALUES ($1, 'WALLET_TRANSFER_COMPLETED', $2, NOW())`,
+      [senderId, JSON.stringify({ transfer_ref: transferRef, recipient_id: recipientUser.id, coin: normalizedCoin, amount: amountValue })]
     );
 
     await client.query('COMMIT');
-
-    return res.status(200).json({
-      status: 'success',
-      data: {
-        id: null,
-        coin: normalizedCoin,
-        amount: transferAmount,
-        status: 'COMPLETED',
-        to: recipientUser.email,
-        created_at: now.toISOString(),
-      },
-    });
+    return res.status(200).json(responseBody);
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore rollback errors */ }
     console.error('transfer error:', err.message);
     return res.status(500).json({ status: 'error', message: { error: 'Failed to process transfer' } });
   } finally {
     client.release();
+  }
+});
+
+// ── Progressive custody profile and policy ────────────────────────
+const ensureCustodyProfile = async (userId) => {
+  const { rows: [profile] } = await query(
+    `INSERT INTO custody_profiles (user_id)
+     VALUES ($1)
+     ON CONFLICT (user_id) DO UPDATE SET updated_at = custody_profiles.updated_at
+     RETURNING *`,
+    [userId]
+  );
+  return profile;
+};
+
+app.get('/api/v1/custody/profile', auth, async (req, res) => {
+  try {
+    const profile = await ensureCustodyProfile(req.user.id);
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        ...profile,
+        passkey_integration: 'NOT_CONFIGURED',
+        hardware_signer_integration: 'NOT_CONFIGURED',
+        stage_advance_available: false,
+        note: 'Passkey attestation and hardware signer verification are not configured; the backend will not accept client-supplied verification flags.'
+      }
+    });
+  } catch (err) {
+    console.error('custody profile fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch custody profile' } });
+  }
+});
+
+app.patch('/api/v1/custody/profile', auth, async (req, res) => {
+  try {
+    const current = await ensureCustodyProfile(req.user.id);
+    const body = req.body || {};
+    const allowlist = body.withdrawalAllowlist === undefined
+      ? current.withdrawal_allowlist
+      : body.withdrawalAllowlist;
+    const recoveryContacts = body.recoveryContacts === undefined
+      ? current.recovery_contacts
+      : body.recoveryContacts;
+    const recoveryThreshold = body.recoveryThreshold === undefined
+      ? Number(current.recovery_threshold)
+      : Number(body.recoveryThreshold);
+    const timelockSeconds = body.timelockSeconds === undefined
+      ? Number(current.timelock_seconds)
+      : Number(body.timelockSeconds);
+    const smartWalletAddress = body.smartWalletAddress === undefined
+      ? current.smart_wallet_address
+      : String(body.smartWalletAddress || '').trim() || null;
+
+    if (!Array.isArray(allowlist) || allowlist.length > 20
+      || allowlist.some((address) => typeof address !== 'string' || address.trim().length < 3 || address.trim().length > 160 || /\s/.test(address))) {
+      return res.status(400).json({ status: 'error', message: { error: 'Withdrawal allowlist must contain at most 20 valid address strings' } });
+    }
+    if (!Array.isArray(recoveryContacts) || recoveryContacts.length > 5
+      || recoveryContacts.some((contact) => typeof contact !== 'string' || !/^[^\s@]+@[^\s@]+\\.[^\s@]+$/.test(contact))) {
+      return res.status(400).json({ status: 'error', message: { error: 'Recovery contacts must contain at most 5 valid email addresses' } });
+    }
+    if (!Number.isSafeInteger(recoveryThreshold) || recoveryThreshold < 0 || recoveryThreshold > recoveryContacts.length) {
+      return res.status(400).json({ status: 'error', message: { error: 'Recovery threshold must be between zero and the number of configured contacts' } });
+    }
+    if (!Number.isSafeInteger(timelockSeconds) || timelockSeconds < 0 || timelockSeconds > 2592000) {
+      return res.status(400).json({ status: 'error', message: { error: 'Timelock must be between 0 and 30 days' } });
+    }
+    if (smartWalletAddress && (smartWalletAddress.length > 160 || /\s/.test(smartWalletAddress))) {
+      return res.status(400).json({ status: 'error', message: { error: 'Smart wallet address is invalid' } });
+    }
+
+    const { rows: [profile] } = await query(
+      `UPDATE custody_profiles
+       SET smart_wallet_address = $1,
+           recovery_contacts = $2::jsonb,
+           recovery_threshold = $3,
+           withdrawal_allowlist = $4::jsonb,
+           timelock_seconds = $5,
+           policy_version = policy_version + 1,
+           updated_at = NOW()
+       WHERE user_id = $6
+       RETURNING *`,
+      [
+        smartWalletAddress,
+        JSON.stringify(recoveryContacts),
+        recoveryThreshold,
+        JSON.stringify(allowlist.map((address) => address.trim())),
+        timelockSeconds,
+        req.user.id
+      ]
+    );
+
+    await query(
+      `INSERT INTO custody_events (user_id, actor_user_id, event_type, details)
+       VALUES ($1, $1, 'CUSTODY_POLICY_UPDATED', $2::jsonb)`,
+      [req.user.id, JSON.stringify({
+        policy_version: profile.policy_version,
+        recovery_contact_count: recoveryContacts.length,
+        recovery_threshold: recoveryThreshold,
+        allowlist_count: allowlist.length,
+        timelock_seconds: timelockSeconds
+      })]
+    );
+    return res.status(200).json({ status: 'success', data: profile });
+  } catch (err) {
+    console.error('custody profile update error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update custody profile' } });
+  }
+});
+
+app.post('/api/v1/custody/stage', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const requestedStage = String(req.body?.stage || '').trim().toUpperCase();
+    if (req.body?.confirm !== true || !['SELF_CUSTODY_READY', 'INSTITUTIONAL'].includes(requestedStage)) {
+      return res.status(400).json({ status: 'error', message: { error: 'A supported stage and explicit confirm=true are required' } });
+    }
+
+    await client.query('BEGIN');
+    const { rows: [profile] } = await client.query(
+      'SELECT * FROM custody_profiles WHERE user_id = $1 FOR UPDATE',
+      [req.user.id]
+    );
+    if (!profile) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Custody profile not found; load the profile first' } });
+    }
+
+    const missing = [];
+    if (requestedStage === 'SELF_CUSTODY_READY') {
+      if (profile.stage !== 'PLATFORM_MANAGED') missing.push('Current stage must be PLATFORM_MANAGED');
+      if (!profile.passkey_verified) missing.push('Verified passkey enrollment is required');
+      if (!profile.smart_wallet_address) missing.push('Smart wallet address is required');
+      if (!Array.isArray(profile.recovery_contacts) || profile.recovery_contacts.length < 2) missing.push('At least two recovery contacts are required');
+      if (Number(profile.recovery_threshold) < 2) missing.push('Recovery threshold must be at least 2');
+    } else {
+      if (profile.stage !== 'SELF_CUSTODY_READY') missing.push('Current stage must be SELF_CUSTODY_READY');
+      if (!profile.hardware_signer_registered) missing.push('Verified hardware signer registration is required');
+      if (Number(profile.recovery_threshold) < 2) missing.push('Recovery threshold must be at least 2');
+      if (Number(profile.timelock_seconds) <= 0) missing.push('A withdrawal timelock is required');
+      if (!Array.isArray(profile.withdrawal_allowlist) || profile.withdrawal_allowlist.length === 0) missing.push('Withdrawal allowlist is required');
+    }
+
+    if (missing.length) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        status: 'error',
+        message: { error: 'Custody stage requirements are not met', missing }
+      });
+    }
+
+    const { rows: [updated] } = await client.query(
+      'UPDATE custody_profiles SET stage = $1, updated_at = NOW() WHERE user_id = $2 RETURNING *',
+      [requestedStage, req.user.id]
+    );
+    await client.query(
+      `INSERT INTO custody_events (user_id, actor_user_id, event_type, from_stage, to_stage, details)
+       VALUES ($1, $1, 'CUSTODY_STAGE_CHANGED', $2, $3, $4::jsonb)`,
+      [req.user.id, profile.stage, requestedStage, JSON.stringify({ policy_version: profile.policy_version })]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', data: updated });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('custody stage transition error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update custody stage' } });
+  } finally {
+    client.release();
+  }
+});
+
+app.get('/api/v1/custody/events', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, event_type, from_stage, to_stage, details, created_at
+       FROM custody_events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { events: rows } });
+  } catch (err) {
+    console.error('custody events fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch custody events' } });
+  }
+});
+
+// ── Guarded AI execution agent ─────────────────────────────────────
+const AGENT_ASSETS = ['BTC', 'ETH', 'BNB', 'SOL', 'USDT', 'USDC'];
+
+app.get('/api/v1/agent/subaccounts', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, label, status, allowed_assets, max_order_notional, daily_notional_limit,
+              max_actions_per_day, max_loss_budget, created_at, updated_at
+       FROM agent_subaccounts WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { subaccounts: rows } });
+  } catch (err) {
+    console.error('agent subaccounts error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch agent subaccounts' } });
+  }
+});
+
+app.post('/api/v1/agent/subaccounts', auth, async (req, res) => {
+  try {
+    const {
+      label,
+      allowedAssets = ['BTC', 'ETH'],
+      maxOrderNotional = 1000,
+      dailyNotionalLimit = 5000,
+      maxActionsPerDay = 5,
+      maxLossBudget = 100
+    } = req.body || {};
+    const normalizedLabel = String(label || '').trim();
+    const assets = Array.isArray(allowedAssets) ? [...new Set(allowedAssets.map((asset) => String(asset).trim().toUpperCase()))] : [];
+    const orderLimit = Number(maxOrderNotional);
+    const dailyLimit = Number(dailyNotionalLimit);
+    const actionLimit = Number(maxActionsPerDay);
+    const lossBudget = Number(maxLossBudget);
+
+    if (!normalizedLabel || normalizedLabel.length > 80) {
+      return res.status(400).json({ status: 'error', message: { error: 'Label must contain 1-80 characters' } });
+    }
+    if (!assets.length || assets.length > 6 || assets.some((asset) => !AGENT_ASSETS.includes(asset))) {
+      return res.status(400).json({ status: 'error', message: { error: `Choose 1-6 supported assets: ${AGENT_ASSETS.join(', ')}` } });
+    }
+    if (!Number.isFinite(orderLimit) || orderLimit <= 0 || !Number.isFinite(dailyLimit) || dailyLimit < orderLimit) {
+      return res.status(400).json({ status: 'error', message: { error: 'Daily notional limit must be at least the positive per-order limit' } });
+    }
+    if (!Number.isSafeInteger(actionLimit) || actionLimit < 1 || actionLimit > 100 || !Number.isFinite(lossBudget) || lossBudget < 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Action limit must be 1-100 and loss budget cannot be negative' } });
+    }
+
+    const { rows: [subaccount] } = await query(
+      `INSERT INTO agent_subaccounts
+         (user_id, label, allowed_assets, max_order_notional, daily_notional_limit, max_actions_per_day, max_loss_budget)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, label, status, allowed_assets, max_order_notional, daily_notional_limit,
+                 max_actions_per_day, max_loss_budget, created_at`,
+      [req.user.id, normalizedLabel, assets, orderLimit, dailyLimit, actionLimit, lossBudget]
+    );
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_SUBACCOUNT_CREATED', $2, $3)`,
+      [req.user.id, JSON.stringify({ subaccount_id: subaccount.id, policy: subaccount }), req.ip]
+    );
+    return res.status(201).json({ status: 'success', data: subaccount });
+  } catch (err) {
+    if (err.code === '23505') return res.status(409).json({ status: 'error', message: { error: 'A subaccount with this label already exists' } });
+    console.error('create agent subaccount error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create agent subaccount' } });
+  }
+});
+
+app.get('/api/v1/agent/kill-switch', auth, async (req, res) => {
+  try {
+    const { rows: [state] } = await query(
+      'SELECT enabled, reason, updated_at FROM agent_kill_switches WHERE user_id = $1',
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: state || { enabled: false, reason: null } });
+  } catch (err) {
+    console.error('agent kill switch fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch agent kill switch' } });
+  }
+});
+
+app.post('/api/v1/agent/kill-switch', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { enabled, reason, confirm } = req.body || {};
+    if (typeof enabled !== 'boolean' || confirm !== true) {
+      return res.status(400).json({ status: 'error', message: { error: 'enabled and explicit confirm=true are required' } });
+    }
+    await client.query('BEGIN');
+    const { rows: [state] } = await client.query(
+      `INSERT INTO agent_kill_switches (user_id, enabled, reason, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (user_id) DO UPDATE
+       SET enabled = EXCLUDED.enabled, reason = EXCLUDED.reason, updated_at = NOW()
+       RETURNING enabled, reason, updated_at`,
+      [req.user.id, enabled, String(reason || (enabled ? 'User activated kill switch' : 'User re-enabled agent proposals')).slice(0, 255)]
+    );
+
+    let killedCount = 0;
+    if (enabled) {
+      const result = await client.query(
+        `UPDATE agent_intents SET status = 'KILLED', updated_at = NOW()
+         WHERE user_id = $1 AND status IN ('PREVIEWED', 'APPROVED')`,
+        [req.user.id]
+      );
+      killedCount = result.rowCount || 0;
+    }
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_KILL_SWITCH_CHANGED', $2, $3)`,
+      [req.user.id, JSON.stringify({ enabled, reason: state.reason, killed_intents: killedCount }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', data: { ...state, killed_intents: killedCount } });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('agent kill switch update error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update agent kill switch' } });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/v1/agent/intents/preview', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const subaccountId = Number(req.body?.subaccountId);
+    const clientRequestId = String(req.get('Idempotency-Key') || req.body?.clientRequestId || '').trim();
+    if (!Number.isSafeInteger(subaccountId) || subaccountId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid subaccountId is required' } });
+    }
+    if (!clientRequestId || clientRequestId.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key or clientRequestId (max 128 characters) is required' } });
+    }
+
+    await client.query('BEGIN');
+    const { rows: [subaccount] } = await client.query(
+      'SELECT * FROM agent_subaccounts WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [subaccountId, req.user.id]
+    );
+    if (!subaccount) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Agent subaccount not found' } });
+    }
+    if (subaccount.status !== 'ACTIVE') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Agent subaccount is not active' } });
+    }
+
+    const { rows: [killSwitch] } = await client.query(
+      'SELECT enabled FROM agent_kill_switches WHERE user_id = $1 FOR UPDATE',
+      [req.user.id]
+    );
+    if (killSwitch?.enabled) {
+      await client.query('ROLLBACK');
+      return res.status(423).json({ status: 'error', message: { error: 'Agent kill switch is enabled' } });
+    }
+
+    const evaluated = evaluateAgentIntent({ input: req.body, policy: subaccount });
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ subaccountId, intent: evaluated.intent }))
+      .digest('hex');
+
+    const { rows: [existing] } = await client.query(
+      'SELECT * FROM agent_intents WHERE user_id = $1 AND client_request_id = $2 FOR UPDATE',
+      [req.user.id, clientRequestId]
+    );
+    if (existing) {
+      if (existing.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency key was used for a different agent intent' } });
+      }
+      await client.query('COMMIT');
+      return res.status(200).json({ status: 'success', data: existing });
+    }
+
+    const { rows: [usage] } = await client.query(
+      `SELECT COUNT(*)::int AS actions,
+              COALESCE(SUM((preview->>'estimatedNotional')::numeric), 0)::text AS notional
+       FROM agent_intents
+       WHERE user_id = $1 AND subaccount_id = $2
+         AND created_at >= date_trunc('day', NOW())
+         AND status IN ('PREVIEWED', 'APPROVED')`,
+      [req.user.id, subaccountId]
+    );
+    const result = evaluateAgentIntent({
+      input: evaluated.intent,
+      policy: subaccount,
+      dailyUsage: { actions: usage.actions, notional: usage.notional }
+    });
+
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+    const { rows: [intent] } = await client.query(
+      `INSERT INTO agent_intents
+         (user_id, subaccount_id, client_request_id, request_hash, intent, preview, policy_version, status, expires_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, 1, 'PREVIEWED', $7)
+       RETURNING *`,
+      [
+        req.user.id,
+        subaccountId,
+        clientRequestId,
+        requestHash,
+        JSON.stringify(result.intent),
+        JSON.stringify({ ...result.preview, expiresAt: expiresAt.toISOString() }),
+        expiresAt
+      ]
+    );
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_INTENT_PREVIEWED', $2, $3)`,
+      [req.user.id, JSON.stringify({ intent_id: intent.id, subaccount_id: subaccountId, intent: result.intent, preview: result.preview }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(201).json({ status: 'success', data: intent });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    const status = err.statusCode || 500;
+    if (status === 500) console.error('agent intent preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to preview agent intent' : err.message } });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/v1/agent/intents/:id/approve', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const intentId = Number(req.params.id);
+    if (!Number.isSafeInteger(intentId) || intentId <= 0 || req.body?.confirm !== true) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid intent id and explicit confirm=true are required' } });
+    }
+    await client.query('BEGIN');
+    const { rows: [intent] } = await client.query(
+      'SELECT * FROM agent_intents WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [intentId, req.user.id]
+    );
+    if (!intent) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Agent intent not found' } });
+    }
+    if (intent.status !== 'PREVIEWED' || new Date(intent.expires_at) <= new Date()) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Agent intent is not previewable or has expired' } });
+    }
+
+    const { rows: [subaccount] } = await client.query(
+      'SELECT * FROM agent_subaccounts WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [intent.subaccount_id, req.user.id]
+    );
+    const { rows: [killSwitch] } = await client.query(
+      'SELECT enabled FROM agent_kill_switches WHERE user_id = $1 FOR UPDATE',
+      [req.user.id]
+    );
+    if (!subaccount || subaccount.status !== 'ACTIVE' || killSwitch?.enabled) {
+      await client.query('ROLLBACK');
+      return res.status(423).json({ status: 'error', message: { error: 'Subaccount is inactive or agent kill switch is enabled' } });
+    }
+
+    const { rows: [usage] } = await client.query(
+      `SELECT COUNT(*)::int AS actions,
+              COALESCE(SUM((preview->>'estimatedNotional')::numeric), 0)::text AS notional
+       FROM agent_intents
+       WHERE user_id = $1 AND subaccount_id = $2 AND id <> $3
+         AND created_at >= date_trunc('day', NOW())
+         AND status IN ('PREVIEWED', 'APPROVED')`,
+      [req.user.id, intent.subaccount_id, intentId]
+    );
+    const result = evaluateAgentIntent({
+      input: intent.intent,
+      policy: subaccount,
+      dailyUsage: { actions: usage.actions, notional: usage.notional }
+    });
+
+    const { rows: [updated] } = await client.query(
+      `UPDATE agent_intents
+       SET status = 'APPROVED', preview = $1::jsonb, approved_at = NOW(), updated_at = NOW()
+       WHERE id = $2
+       RETURNING *`,
+      [JSON.stringify({ ...result.preview, expiresAt: intent.expires_at, requiresUserApproval: false, executionEnabled: false }), intentId]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_INTENT_APPROVED', $2, $3)`,
+      [req.user.id, JSON.stringify({ intent_id: intentId, subaccount_id: intent.subaccount_id, executed: false }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({
+      status: 'success',
+      data: { intent: updated, executed: false, executionEnabled: false, message: 'Approved proposal only; no order was submitted.' }
+    });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    const status = err.statusCode || 500;
+    if (status === 500) console.error('agent intent approval error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to approve agent intent' : err.message } });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/v1/agent/intents/:id/reject', auth, async (req, res) => {
+  try {
+    const intentId = Number(req.params.id);
+    const { rows: [intent] } = await query(
+      `UPDATE agent_intents SET status = 'REJECTED', updated_at = NOW()
+       WHERE id = $1 AND user_id = $2 AND status IN ('PREVIEWED', 'APPROVED')
+       RETURNING id, status`,
+      [intentId, req.user.id]
+    );
+    if (!intent) return res.status(404).json({ status: 'error', message: { error: 'Active agent intent not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'AGENT_INTENT_REJECTED', $2, $3)`,
+      [req.user.id, JSON.stringify({ intent_id: intentId }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: intent });
+  } catch (err) {
+    console.error('agent intent rejection error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to reject agent intent' } });
+  }
+});
+
+app.get('/api/v1/agent/intents', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, subaccount_id, client_request_id, intent, preview, policy_version, status, expires_at, approved_at, created_at, updated_at
+       FROM agent_intents WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { intents: rows } });
+  } catch (err) {
+    console.error('agent intents fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch agent intents' } });
+  }
+});
+
+// ── Institutional strategy allocation controls ────────────────────
+app.get('/api/v1/institutional/allocations', auth, async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, strategy_id, allocation_amount, max_exposure, max_drawdown_pct,
+              max_correlation, status, created_at, updated_at
+       FROM strategy_allocations WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { allocations: rows } });
+  } catch (err) {
+    console.error('strategy allocation fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch strategy allocations' } });
+  }
+});
+
+app.post('/api/v1/institutional/allocations', auth, async (req, res) => {
+  try {
+    const strategyId = String(req.body?.strategyId || '').trim();
+    const allocationAmount = Number(req.body?.allocationAmount);
+    const maxExposure = Number(req.body?.maxExposure);
+    const maxDrawdownPct = Number(req.body?.maxDrawdownPct);
+    const maxCorrelation = Number(req.body?.maxCorrelation);
+
+    if (!strategyId || strategyId.length > 100
+      || !Number.isFinite(allocationAmount) || allocationAmount <= 0
+      || !Number.isFinite(maxExposure) || maxExposure <= 0 || allocationAmount > maxExposure
+      || !Number.isFinite(maxDrawdownPct) || maxDrawdownPct < 0 || maxDrawdownPct > 100
+      || !Number.isFinite(maxCorrelation) || maxCorrelation < -1 || maxCorrelation > 1) {
+      return res.status(400).json({ status: 'error', message: { error: 'Strategy id, allocation, exposure and risk limits are invalid' } });
+    }
+
+    const { rows: [allocation] } = await query(
+      `INSERT INTO strategy_allocations
+         (user_id, strategy_id, allocation_amount, max_exposure, max_drawdown_pct, max_correlation)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (user_id, strategy_id) DO NOTHING
+       RETURNING *`,
+      [req.user.id, strategyId, allocationAmount, maxExposure, maxDrawdownPct, maxCorrelation]
+    );
+    if (!allocation) {
+      return res.status(409).json({ status: 'error', message: { error: 'An allocation for this strategy already exists' } });
+    }
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'STRATEGY_ALLOCATION_CREATED', $2, $3)`,
+      [req.user.id, JSON.stringify({ allocation_id: allocation.id, strategy_id: strategyId, allocation_amount: allocationAmount, max_exposure: maxExposure }), req.ip]
+    );
+    return res.status(201).json({ status: 'success', data: allocation });
+  } catch (err) {
+    console.error('strategy allocation create error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create strategy allocation' } });
+  }
+});
+
+app.patch('/api/v1/institutional/allocations/:id/status', auth, async (req, res) => {
+  try {
+    const allocationId = Number(req.params.id);
+    const status = String(req.body?.status || '').trim().toUpperCase();
+    if (!Number.isSafeInteger(allocationId) || allocationId <= 0 || !['ACTIVE', 'PAUSED', 'REVOKED'].includes(status)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid allocation id and status are required' } });
+    }
+
+    const { rows: [allocation] } = await query(
+      `UPDATE strategy_allocations
+       SET status = $1, updated_at = NOW()
+       WHERE id = $2 AND user_id = $3 AND status <> 'REVOKED'
+       RETURNING *`,
+      [status, allocationId, req.user.id]
+    );
+    if (!allocation) return res.status(404).json({ status: 'error', message: { error: 'Active allocation not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'STRATEGY_ALLOCATION_STATUS_CHANGED', $2, $3)`,
+      [req.user.id, JSON.stringify({ allocation_id: allocationId, status }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: allocation });
+  } catch (err) {
+    console.error('strategy allocation update error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update strategy allocation' } });
   }
 });
 
@@ -1074,103 +1801,108 @@ app.get('/api/v1/staking/plans', auth, async (_req, res) => {
 app.post('/api/v1/staking/stake', auth, async (req, res) => {
   const client = await pool.connect();
   try {
-    const userId = req.user.id;
-    const { coin, amount, plan_id } = req.body;
+    const userId = Number(req.user.id);
+    const { coin, amount, plan_id: planId } = req.body || {};
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
 
-    if (!coin || !amount || amount <= 0 || !plan_id) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'coin, positive amount and plan_id are required' },
-      });
+    if (!/^[A-Z0-9]{2,10}$/.test(normalizedCoin) || !isPositiveWalletAmount(amountValue) || !planId) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid coin, positive amount and plan_id are required' } });
     }
 
-    const normalizedCoin = coin.toUpperCase();
-
-    // Fetch the staking plan
     const { rows: [plan] } = await query(
       `SELECT id, coin, type, apy, min_amount, lock_period_days, early_withdrawal_penalty_pct
        FROM staking_plans WHERE id = $1 AND is_active = TRUE`,
-      [plan_id]
+      [planId]
     );
-    if (!plan) {
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Staking plan not found or inactive' },
-      });
-    }
-
+    if (!plan) return res.status(404).json({ status: 'error', message: { error: 'Staking plan not found or inactive' } });
     if (plan.coin !== normalizedCoin) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: `Coin mismatch: plan is for ${plan.coin}` },
-      });
+      return res.status(400).json({ status: 'error', message: { error: `Coin mismatch: plan is for ${plan.coin}` } });
     }
-
-    if (Number(amount) < Number(plan.min_amount)) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: `Minimum stake amount is ${plan.min_amount} ${normalizedCoin}` },
-      });
+    if (ledgerInternals.toAtomicUnits(amountValue) < ledgerInternals.toAtomicUnits(String(plan.min_amount))) {
+      return res.status(400).json({ status: 'error', message: { error: `Minimum stake amount is ${plan.min_amount} ${normalizedCoin}` } });
     }
 
     await client.query('BEGIN');
-
-    // Lock sender wallet row
     const { rows: [wallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [userId]
+      `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance
+       FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [userId, normalizedCoin]
     );
     if (!wallet) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Wallet not found' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
     }
-
-    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-    const currentBalance = Number(balances[normalizedCoin] || 0);
-    const stakeAmount = Number(amount).toFixed(8);
-
-    if (currentBalance < Number(stakeAmount)) {
+    if (ledgerInternals.toAtomicUnits(String(wallet.asset_balance || '0')) < ledgerInternals.toAtomicUnits(amountValue)) {
       await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Insufficient balance' },
-      });
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient balance' } });
     }
 
-    // Compute reward rate per hour from APY
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId,
+      assetCode: normalizedCoin,
+      openingBalance: String(wallet.asset_balance || '0'),
+      createdBy: userId
+    });
+    const stakingClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:staking-clearing',
+      assetCode: normalizedCoin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'active-staking-principal' }
+    });
+
     const rewardRatePerHour = Number((Number(plan.apy) / 100 / 365 / 24).toFixed(10));
     const lockedUntil = plan.type === 'locked'
       ? new Date(Date.now() + Number(plan.lock_period_days) * 24 * 60 * 60 * 1000)
       : null;
 
-    // Debit wallet
-    await client.query(
+    const { rows: [updatedWallet] } = await client.query(
       `UPDATE wallets
-       SET balances = $1, updated_at = $2
-       WHERE user_id = $3`,
-      [JSON.stringify({ ...balances, [normalizedCoin]: Number((currentBalance - Number(stakeAmount)).toFixed(8)) }), new Date(), userId]
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE((balances->>$1)::numeric, 0) - $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $3 AND COALESCE((balances->>$1)::numeric, 0) >= $2::numeric
+       RETURNING id`,
+      [normalizedCoin, amountValue, userId]
     );
+    if (!updatedWallet) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient balance' } });
+    }
 
-    // Create user stake
     const { rows: [stake] } = await client.query(
-      `INSERT INTO user_stakes (user_id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active',NOW(),NOW())
+      `INSERT INTO user_stakes
+         (user_id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,0,'active',NOW(),NOW())
        RETURNING id, user_id, coin, type, amount, apy, locked_until, reward_rate_per_hour, accumulated_reward, status, created_at`,
-      [userId, normalizedCoin, plan.type, stakeAmount, plan.apy, lockedUntil, rewardRatePerHour, 0]
+      [userId, normalizedCoin, plan.type, amountValue, plan.apy, lockedUntil, rewardRatePerHour]
     );
 
-    // Log the stake as a transaction
     await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
        VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, NOW(), NOW())`,
-      [userId, normalizedCoin, stakeAmount, JSON.stringify({ direction: 'staked', plan_id: plan.id, plan_type: plan.type, apy: plan.apy })]
+      [userId, normalizedCoin, amountValue, JSON.stringify({ direction: 'staked', stake_id: stake.id, plan_id: plan.id, plan_type: plan.type, apy: plan.apy })]
     );
 
-    await client.query('COMMIT');
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `stake-reserve:${stake.id}`,
+      transactionType: 'STAKE_RESERVE',
+      scope: 'ledger:stake-reserve',
+      idempotencyKey: `stake-reserve:${stake.id}`,
+      description: 'Move wallet liability into staking principal clearing',
+      createdBy: userId,
+      metadata: { stakeId: stake.id, userId, assetCode: normalizedCoin },
+      entries: [
+        { accountId: userLedgerAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amountValue },
+        { accountId: stakingClearingAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amountValue }
+      ]
+    });
 
+    await client.query('COMMIT');
     return res.status(200).json({
       status: 'success',
       data: {
@@ -1181,13 +1913,16 @@ app.post('/api/v1/staking/stake', auth, async (req, res) => {
         apy: stake.apy,
         locked_until: stake.locked_until,
         status: stake.status,
-        created_at: stake.created_at,
-      },
+        created_at: stake.created_at
+      }
     });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('stake error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to stake funds' } });
+    return res.status(err.statusCode || 500).json({
+      status: 'error',
+      message: { error: err.statusCode ? err.message : 'Failed to stake funds' }
+    });
   } finally {
     client.release();
   }
@@ -1215,113 +1950,192 @@ app.get('/api/v1/staking/positions', auth, async (req, res) => {
 app.post('/api/v1/staking/unstake', auth, async (req, res) => {
   const client = await pool.connect();
   try {
-    const userId = req.user.id;
-    const { stake_id } = req.body;
-
-    if (!stake_id) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'stake_id is required' },
-      });
+    const userId = Number(req.user.id);
+    const stakeId = Number(req.body?.stake_id);
+    if (!Number.isSafeInteger(stakeId) || stakeId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid stake_id is required' } });
     }
 
     await client.query('BEGIN');
-
-    // Lock the stake row
     const { rows: [stake] } = await client.query(
       `SELECT * FROM user_stakes WHERE id = $1 AND user_id = $2 FOR UPDATE`,
-      [stake_id, userId]
+      [stakeId, userId]
     );
-    if (!stake) {
+    if (!stake || stake.status !== 'active') {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Stake not found' },
-      });
-    }
-
-    if (stake.status !== 'active') {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'Stake is not active' },
-      });
+      return res.status(404).json({ status: 'error', message: { error: 'Active stake not found' } });
     }
 
     const normalizedCoin = stake.coin;
-    const stakeAmount = Number(stake.amount);
-    const accumulatedReward = Number(stake.accumulated_reward || 0);
-
-    // Compute early withdrawal penalty for locked stakes unlocked before lock period ends
-    let penaltyPct = 0;
-    let payoutAmount = stakeAmount + accumulatedReward;
+    const stakeAmount = String(stake.amount);
+    const rewardAmount = String(stake.accumulated_reward || '0');
+    const stakeUnits = ledgerInternals.toAtomicUnits(stakeAmount);
+    const rewardUnits = ledgerInternals.toAtomicUnits(rewardAmount);
+    let penaltyPct = '0';
+    let penaltyUnits = 0n;
 
     if (stake.type === 'locked' && stake.locked_until && new Date() < new Date(stake.locked_until)) {
-      const { rows: [plan] } = await query(
-        `SELECT early_withdrawal_penalty_pct FROM staking_plans WHERE coin = $1 AND type = 'locked' LIMIT 1`,
+      const { rows: [plan] } = await client.query(
+        `SELECT early_withdrawal_penalty_pct FROM staking_plans
+         WHERE coin = $1 AND type = 'locked' LIMIT 1`,
         [normalizedCoin]
       );
       if (plan) {
-        penaltyPct = Number(plan.early_withdrawal_penalty_pct || 0);
-        const penalty = Number((stakeAmount * (penaltyPct / 100)).toFixed(8));
-        payoutAmount = Number((stakeAmount + accumulatedReward - penalty).toFixed(8));
+        penaltyPct = String(plan.early_withdrawal_penalty_pct || '0');
+        const penaltyPercentUnits = ledgerInternals.toAtomicUnits(penaltyPct);
+        const rawPenaltyUnits = (stakeUnits * penaltyPercentUnits) / (100n * (10n ** 18n));
+        const eightDecimalScale = 10n ** 10n;
+        penaltyUnits = (rawPenaltyUnits / eightDecimalScale) * eightDecimalScale;
       }
     }
 
-    // Lock user's wallet
+    const payoutUnits = stakeUnits + rewardUnits - penaltyUnits;
+    if (payoutUnits <= 0n) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Calculated payout is not positive' } });
+    }
+    const payoutAmount = ledgerInternals.fromAtomicUnits(payoutUnits);
+    const penaltyAmount = ledgerInternals.fromAtomicUnits(penaltyUnits);
+
     const { rows: [wallet] } = await client.query(
-      `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-      [userId]
+      `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance
+       FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [userId, normalizedCoin]
     );
     if (!wallet) {
       await client.query('ROLLBACK');
-      return res.status(404).json({
-        status: 'error',
-        message: { error: 'Wallet not found' },
+      return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+    }
+
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId,
+      assetCode: normalizedCoin,
+      openingBalance: String(wallet.asset_balance || '0'),
+      createdBy: userId
+    });
+    const stakingClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:staking-clearing',
+      assetCode: normalizedCoin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'active-staking-principal' }
+    });
+
+    const { rows: [existingStakeLedger] } = await client.query(
+      `SELECT id FROM ledger_transactions
+       WHERE transaction_type = 'STAKE_RESERVE'
+         AND status = 'POSTED'
+         AND metadata->>'stakeId' = $1
+       LIMIT 1`,
+      [String(stakeId)]
+    );
+    if (!existingStakeLedger) {
+      const stakingOpeningSuspense = await ensureLedgerAccount(client, {
+        accountCode: 'platform:staking-opening-suspense',
+        assetCode: normalizedCoin,
+        accountType: 'SUSPENSE',
+        metadata: { accountPurpose: 'unverified-legacy-active-stakes' }
+      });
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `stake-opening:${stakeId}`,
+        transactionType: 'STAKE_OPENING_BALANCE',
+        scope: 'ledger:stake-opening',
+        idempotencyKey: `stake-opening:${stakeId}`,
+        description: 'Seed a legacy active stake into staking clearing pending reconciliation',
+        createdBy: userId,
+        actorType: 'SERVICE',
+        metadata: { stakeId, userId, assetCode: normalizedCoin, reconciliationStatus: 'UNVERIFIED' },
+        entries: [
+          { accountId: stakingOpeningSuspense.id, side: 'DEBIT', assetCode: normalizedCoin, amount: stakeAmount },
+          { accountId: stakingClearingAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: stakeAmount }
+        ]
       });
     }
 
-    const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+    const ledgerEntries = [
+      { accountId: stakingClearingAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: stakeAmount },
+      { accountId: userLedgerAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: payoutAmount }
+    ];
 
-    // Credit wallet back (principal + reward - penalty)
+    if (rewardUnits > 0n) {
+      const rewardSuspenseAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:staking-reward-suspense',
+        assetCode: normalizedCoin,
+        accountType: 'SUSPENSE',
+        metadata: { accountPurpose: 'unverified-staking-reward-funding' }
+      });
+      ledgerEntries.push({ accountId: rewardSuspenseAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: rewardAmount });
+    }
+    if (penaltyUnits > 0n) {
+      const penaltyRevenueAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:staking-penalty-revenue',
+        assetCode: normalizedCoin,
+        accountType: 'FEE_REVENUE',
+        metadata: { accountPurpose: 'early-staking-withdrawal-penalty' }
+      });
+      ledgerEntries.push({ accountId: penaltyRevenueAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: penaltyAmount });
+    }
+
     await client.query(
       `UPDATE wallets
-       SET balances = $1, updated_at = $2
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$1],
+         to_jsonb(COALESCE((balances->>$1)::numeric, 0) + $2::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
        WHERE user_id = $3`,
-      [JSON.stringify({ ...balances, [normalizedCoin]: Number((Number(balances[normalizedCoin] || 0) + payoutAmount).toFixed(8)) }), new Date(), userId]
+      [normalizedCoin, payoutAmount, userId]
     );
-
-    // Mark stake as unstaked
     await client.query(
       `UPDATE user_stakes SET status = 'unstaked', updated_at = NOW() WHERE id = $1`,
-      [stake_id]
+      [stakeId]
     );
-
-    // Log the unstake transaction
     await client.query(
       `INSERT INTO transactions (user_id, type, coin, amount, status, metadata, created_at, updated_at)
        VALUES ($1, 'TRANSFER', $2, $3, 'COMPLETED', $4, NOW(), NOW())`,
-      [userId, normalizedCoin, Number(payoutAmount).toFixed(8), JSON.stringify({ direction: 'unstaked', stake_id, principal: stakeAmount, reward: accumulatedReward, penalty_pct: penaltyPct })]
+      [userId, normalizedCoin, payoutAmount, JSON.stringify({
+        direction: 'unstaked',
+        stake_id: stakeId,
+        principal: stakeAmount,
+        reward: rewardAmount,
+        penalty_pct: penaltyPct,
+        penalty_amount: penaltyAmount
+      })]
     );
 
-    await client.query('COMMIT');
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `stake-release:${stakeId}`,
+      transactionType: 'STAKE_RELEASE',
+      scope: 'ledger:stake-release',
+      idempotencyKey: `stake-release:${stakeId}`,
+      description: 'Release staking principal and settle reward/penalty amounts',
+      createdBy: userId,
+      metadata: { stakeId, userId, assetCode: normalizedCoin, penaltyPct },
+      entries: ledgerEntries
+    });
 
+    await client.query('COMMIT');
     return res.status(200).json({
       status: 'success',
       data: {
-        id: stake_id,
+        id: stakeId,
         coin: normalizedCoin,
-        amount: Number(stakeAmount).toFixed(8),
-        reward: Number(accumulatedReward).toFixed(8),
-        penalty_pct: penaltyPct,
-        payout: Number(payoutAmount).toFixed(8),
-        status: 'unstaked',
-      },
+        amount: stakeAmount,
+        reward: rewardAmount,
+        penalty_pct: Number(penaltyPct),
+        penalty_amount: penaltyAmount,
+        payout: payoutAmount,
+        status: 'unstaked'
+      }
     });
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('unstake error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to unstake funds' } });
+    return res.status(err.statusCode || 500).json({
+      status: 'error',
+      message: { error: err.statusCode ? err.message : 'Failed to unstake funds' }
+    });
   } finally {
     client.release();
   }
@@ -1494,276 +2308,356 @@ app.get('/api/v1/ai/history', auth, async (req, res) => {
   }
 });
 
-// ── ZKP Proof of Reserves (PoR 2.0) ─────────────────────────────────
-// Merkle tree of per-user balance commitments with HMAC-SHA256 salts,
-// enabling users to verify 1:1 asset backing without exposing balances.
+// ── Execution transparency and margin scenarios ────────────────────
+const csvCell = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
 
-const POR_SALT_TTL_MS = 6 * 60 * 60 * 1000; // 6-hour salt rotation
-const porSaltCache = new Map(); // userId -> { salt, committedAt }
-
-// Deterministic commitment: sha256(salt || userId || totalBalance)
-const balanceCommitment = (salt, userId, balance) =>
-  crypto.createHash('sha256').update(`${salt}:${userId}:${balance}`).digest('hex');
-
-// Compute Merkle root from a list of leaves (hex strings).
-// Pads with last leaf if odd count; single-leaf trees return the leaf.
-const computeMerkleRoot = (leaves) => {
-  if (leaves.length === 0) return null;
-  let level = leaves.map((l) => Buffer.from(l, 'hex'));
-  while (level.length > 1) {
-    const next = [];
-    for (let i = 0; i < level.length; i += 2) {
-      const a = level[i];
-      const b = i + 1 < level.length ? level[i + 1] : level[i];
-      next.push(crypto.createHash('sha256').update(Buffer.concat([a, b])).digest());
-    }
-    level = next;
-  }
-  return level[0].toString('hex');
-};
-
-// Generate a Merkle inclusion proof (list of { hash, side }) for a leaf.
-const computeMerklePath = (leaves, leafHex) => {
-  if (leaves.length <= 1) return [];
-  let level = leaves.map((l) => Buffer.from(l, 'hex'));
-  let target = leafHex;
-  const path = [];
-  while (level.length > 1) {
-    const next = [];
-    for (let i = 0; i < level.length; i += 2) {
-      const a = level[i];
-      const b = i + 1 < level.length ? level[i + 1] : level[i];
-      const combined = crypto.createHash('sha256').update(Buffer.concat([a, b])).digest();
-      next.push(combined);
-      if (Buffer.compare(a, Buffer.from(target, 'hex')) === 0) {
-        path.push({ hash: b.toString('hex'), side: i % 2 === 0 ? 'left' : 'right' });
-      } else if (Buffer.compare(b, Buffer.from(target, 'hex')) === 0) {
-        path.push({ hash: a.toString('hex'), side: i % 2 === 0 ? 'left' : 'right' });
-      }
-    }
-    level = next;
-    target = next[0];
-  }
-  return path;
-};
-
-// Reconstruct root from leaf + path to verify a proof.
-const verifyMerkleProof = (leafHex, path, expectedRoot) => {
-  let node = leafHex;
-  for (const { hash, side } of path) {
-    node =
-      side === 'left'
-        ? crypto.createHash('sha256').update(Buffer.concat([Buffer.from(hash, 'hex'), Buffer.from(node, 'hex')])).digest('hex')
-        : crypto.createHash('sha256').update(Buffer.concat([Buffer.from(node, 'hex'), Buffer.from(hash, 'hex')])).digest('hex');
-  }
-  return node === expectedRoot;
-};
-
-// Build a fresh PoR snapshot: per-user commitments, Merkle root, aggregate totals.
-const buildPorSnapshot = async () => {
-  const { rows: balances } = await query(
-    `SELECT u.id AS user_id,
-            COALESCE(SUM((each.value)::numeric), 0) AS total_balance
-     FROM users u
-     LEFT JOIN wallets w ON w.user_id = u.id
-     LEFT JOIN LATERAL jsonb_each_text(w.balances) AS each ON true
-     GROUP BY u.id
-     ORDER BY u.id`
-  );
-  const { rows: reserves } = await query(
-    `SELECT COALESCE(SUM((each.value)::numeric), 0) AS total_assets
-     FROM wallets w
-     LEFT JOIN LATERAL jsonb_each_text(w.balances) AS each ON true
-     WHERE w.is_active = true`
-  );
-  const { rows: liabilities } = await query(
-    `SELECT COALESCE(SUM(CASE WHEN amount::numeric > 0 THEN amount::numeric ELSE 0 END), 0) AS total_liabilities
-     FROM user_stakes WHERE status = 'active'`
-  );
-
-  const totalAssets = reserves[0]?.total_assets ? Number(reserves[0].total_assets) : 0;
-  const totalLiabilities = liabilities[0]?.total_liabilities ? Number(liabilities[0].total_liabilities) : 0;
-
-  const now = Date.now();
-  const leaves = balances.map(({ user_id, total_balance }) => {
-    let entry = porSaltCache.get(user_id);
-    if (!entry || now - entry.committedAt > POR_SALT_TTL_MS) {
-      entry = { salt: crypto.randomBytes(32).toString('hex'), committedAt: now };
-      porSaltCache.set(user_id, entry);
-    }
-    return { userId: user_id, balance: Number(total_balance), salt: entry.salt, commitment: balanceCommitment(entry.salt, user_id, Number(total_balance)) };
-  });
-
-  const merkleRoot = computeMerkleRoot(leaves.map((l) => l.commitment));
-  const solvencyRatio = totalLiabilities > 0 ? totalAssets / totalLiabilities : 1;
-
-  return {
-    merkleRoot,
-    leaves,
-    totalAssets,
-    totalLiabilities,
-    solvencyRatio: Number(solvencyRatio.toFixed(4)),
-    isSolvent: totalAssets >= totalLiabilities,
-    generatedAt: new Date(),
+const fetchExecutionHistory = async ({ userId, symbol, status, from, to, limit, offset }) => {
+  const params = [userId];
+  const conditions = ['o.user_id = $1'];
+  const addFilter = (sql, value) => {
+    params.push(value);
+    conditions.push(sql.replace('?', `${params.length}`));
   };
+
+  if (symbol) addFilter('o.symbol = ?', symbol);
+  if (status) addFilter('o.status = ?', status);
+  if (from) addFilter('o.created_at >= ?::timestamptz', from);
+  if (to) addFilter('o.created_at <= ?::timestamptz', to);
+
+  const where = conditions.join(' AND ');
+  const countResult = await query(
+    `SELECT COUNT(*)::int AS total FROM orders o WHERE ${where}`,
+    params
+  );
+
+  const pageParams = [...params, limit, offset];
+  const { rows } = await query(
+    `SELECT o.id, o.symbol, o.side, o.order_type, o.price, o.original_quantity,
+            o.remaining_quantity, o.filled_quantity, o.average_price, o.status,
+            o.created_at, o.updated_at,
+            COALESCE(
+              json_agg(json_build_object(
+                'trade_id', t.id,
+                'price', t.price,
+                'amount', t.amount,
+                'created_at', t.created_at
+              )) FILTER (WHERE t.id IS NOT NULL),
+              '[]'::json
+            ) AS fills,
+            (
+              SELECT a.details FROM audit_logs a
+              WHERE a.user_id = o.user_id
+                AND a.action = 'ORDER_ROUTING_DECISION'
+                AND a.details->>'order_id' = o.id::text
+              ORDER BY a.created_at DESC
+              LIMIT 1
+            ) AS routing_decision
+     FROM orders o
+     LEFT JOIN trades t ON t.buy_order_id = o.id OR t.sell_order_id = o.id
+     WHERE ${where}
+     GROUP BY o.id
+     ORDER BY o.created_at DESC, o.id DESC
+     LIMIT ${pageParams.length - 1} OFFSET ${pageParams.length}`,
+    pageParams
+  );
+
+  return { rows, total: countResult.rows[0]?.total || 0 };
 };
 
-// GET /api/v1/por/proof — current PoR snapshot (public)
-app.get('/api/v1/por/proof', async (req, res) => {
+// GET /api/v1/transparency/executions — user-scoped execution history
+app.get('/api/v1/transparency/executions', auth, async (req, res) => {
   try {
-    const snapshot = await buildPorSnapshot();
-    const data = {
-      merkle_root: snapshot.merkleRoot,
-      total_assets: snapshot.totalAssets,
-      total_liabilities: snapshot.totalLiabilities,
-      solvency_ratio: snapshot.solvencyRatio,
-      is_solvent: snapshot.isSolvent,
-      user_count: snapshot.leaves.length,
-      generated_at: snapshot.generatedAt,
-    };
-    return res.status(200).json({ status: 'success', data });
-  } catch (err) {
-    console.error('por proof error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch proof of reserves' } });
-  }
-});
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+    const symbol = req.query.symbol ? String(req.query.symbol).trim().toUpperCase() : null;
+    const status = req.query.status ? String(req.query.status).trim().toUpperCase() : null;
+    const from = req.query.from ? new Date(req.query.from) : null;
+    const to = req.query.to ? new Date(req.query.to) : null;
+    const allowedStatuses = ['PENDING', 'NEW', 'PARTIALLY_FILLED', 'FULLY_FILLED', 'CANCELLED', 'REJECTED', 'EXPIRED'];
 
-// POST /api/v1/por/verify — user verifies their inclusion in the Merkle tree
-app.post('/api/v1/por/verify', auth, async (req, res) => {
-  try {
-    const { commitment } = req.body;
-    if (!commitment) {
-      return res.status(400).json({ status: 'error', message: { error: 'commitment is required' } });
+    if (symbol && !/^[A-Z0-9._/-]{2,20}$/.test(symbol)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid symbol filter' } });
     }
-    const snapshot = await buildPorSnapshot();
-    const myLeaf = snapshot.leaves.find((l) => l.userId === req.user.id);
-    if (!myLeaf) {
-      return res.status(404).json({ status: 'error', message: { error: 'No commitment found for this user' } });
+    if (status && !allowedStatuses.includes(status)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid order status filter' } });
     }
-    const path = computeMerklePath(snapshot.leaves.map((l) => l.commitment), myLeaf.commitment);
-    const valid = commitment === myLeaf.commitment && verifyMerkleProof(commitment, path, snapshot.merkleRoot);
+    if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime())) || (from && to && from > to)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid date range' } });
+    }
+
+    const result = await fetchExecutionHistory({
+      userId: req.user.id,
+      symbol,
+      status,
+      from: from?.toISOString() || null,
+      to: to?.toISOString() || null,
+      limit,
+      offset: (page - 1) * limit
+    });
     return res.status(200).json({
       status: 'success',
       data: {
-        user_id: req.user.id,
-        valid,
-        commitment: myLeaf.commitment,
-        merkle_root: snapshot.merkleRoot,
-        proof: path,
-        total_assets: snapshot.totalAssets,
-        is_solvent: snapshot.isSolvent,
-      },
+        executions: result.rows,
+        pagination: { page, limit, total: result.total, totalPages: Math.ceil(result.total / limit) }
+      }
     });
   } catch (err) {
-    console.error('por verify error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to verify proof' } });
+    console.error('execution transparency history error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch execution history' } });
   }
 });
 
-// GET /api/v1/por/my-commitment — user's own commitment + path (auth)
-app.get('/api/v1/por/my-commitment', auth, async (req, res) => {
+// GET /api/v1/transparency/executions/export — CSV export of filtered history
+app.get('/api/v1/transparency/executions/export', auth, async (req, res) => {
   try {
-    const snapshot = await buildPorSnapshot();
-    const myLeaf = snapshot.leaves.find((l) => l.userId === req.user.id);
-    if (!myLeaf) {
-      return res.status(404).json({ status: 'error', message: { error: 'No commitment found for this user' } });
+    const symbol = req.query.symbol ? String(req.query.symbol).trim().toUpperCase() : null;
+    const status = req.query.status ? String(req.query.status).trim().toUpperCase() : null;
+    const from = req.query.from ? new Date(req.query.from) : null;
+    const to = req.query.to ? new Date(req.query.to) : null;
+    const allowedStatuses = ['PENDING', 'NEW', 'PARTIALLY_FILLED', 'FULLY_FILLED', 'CANCELLED', 'REJECTED', 'EXPIRED'];
+
+    if (symbol && !/^[A-Z0-9._/-]{2,20}$/.test(symbol)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid symbol filter' } });
     }
-    const path = computeMerklePath(snapshot.leaves.map((l) => l.commitment), myLeaf.commitment);
-    await query(
-      `INSERT INTO por_commitments (user_id, merkle_root, balance_commitment, salt)
-       VALUES ($1,$2,$3,$4)
-       ON CONFLICT (user_id) DO UPDATE SET
-         merkle_root = EXCLUDED.merkle_root,
-         balance_commitment = EXCLUDED.balance_commitment,
-         salt = EXCLUDED.salt,
-         created_at = NOW()`,
-      [req.user.id, snapshot.merkleRoot, myLeaf.commitment, myLeaf.salt]
+    if (status && !allowedStatuses.includes(status)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid order status filter' } });
+    }
+    if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime())) || (from && to && from > to)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid date range' } });
+    }
+
+    const result = await fetchExecutionHistory({
+      userId: req.user.id,
+      symbol,
+      status,
+      from: from?.toISOString() || null,
+      to: to?.toISOString() || null,
+      limit: 5000,
+      offset: 0
+    });
+    const headers = ['order_id', 'symbol', 'side', 'order_type', 'price', 'quantity', 'filled_quantity', 'average_price', 'status', 'created_at'];
+    const lines = result.rows.map((order) => [
+      order.id, order.symbol, order.side, order.order_type, order.price,
+      order.original_quantity, order.filled_quantity, order.average_price,
+      order.status, order.created_at
+    ].map(csvCell).join(','));
+    return res
+      .set('Content-Type', 'text/csv; charset=utf-8')
+      .set('Content-Disposition', 'attachment; filename="execution-history.csv"')
+      .status(200)
+      .send([headers.join(','), ...lines].join('\n'));
+  } catch (err) {
+    console.error('execution transparency export error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to export execution history' } });
+  }
+});
+
+// POST /api/v1/transparency/liquidation-simulator — scenario only; no orders or positions are changed
+app.post('/api/v1/transparency/liquidation-simulator', auth, async (req, res) => {
+  try {
+    const result = simulateLiquidation(req.body || {});
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (err) {
+    const status = err.statusCode || 500;
+    return res.status(status).json({ status: 'error', message: { error: err.message } });
+  }
+});
+
+// GET /api/v1/transparency/margin-health — current stored margin account state (not a live valuation)
+app.get('/api/v1/transparency/margin-health', auth, async (req, res) => {
+  try {
+    const { rows: [account] } = await query(
+      'SELECT id, collateral_balances, max_leverage, margin_level, is_active, updated_at FROM margin_accounts WHERE user_id = $1',
+      [req.user.id]
+    );
+    if (!account) return res.status(200).json({ status: 'success', data: { available: false, valuation_status: 'UNVALUED' } });
+    const { rows: positions } = await query(
+      `SELECT id, symbol, side, entry_price, quantity, maintenance_margin_req, created_at, updated_at
+       FROM cross_collateral_positions
+       WHERE margin_account_id = $1
+       ORDER BY created_at DESC`,
+      [account.id]
     );
     return res.status(200).json({
       status: 'success',
       data: {
-        user_id: req.user.id,
-        commitment: myLeaf.commitment,
-        merkle_root: snapshot.merkleRoot,
-        proof: path,
-        is_solvent: snapshot.isSolvent,
-      },
+        available: true,
+        account,
+        positions,
+        valuation_status: 'UNVALUED',
+        note: 'Stored collateral and entry data are shown without a live mark-price valuation.'
+      }
     });
   } catch (err) {
-    console.error('por my-commitment error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch commitment' } });
+    console.error('margin health fetch error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch margin health' } });
   }
 });
 
-// GET /api/v1/por/history — past PoR commitment snapshots for a user
-app.get('/api/v1/por/history', auth, async (req, res) => {
+// POST /api/v1/transparency/margin-health/snapshots — persist the current unvalued margin state
+app.post('/api/v1/transparency/margin-health/snapshots', auth, async (req, res) => {
+  try {
+    const { rows: [account] } = await query(
+      'SELECT id, collateral_balances, margin_level FROM margin_accounts WHERE user_id = $1',
+      [req.user.id]
+    );
+    if (!account) return res.status(404).json({ status: 'error', message: { error: 'Margin account not found' } });
+    const { rows: positions } = await query(
+      `SELECT id, symbol, side, entry_price, quantity, maintenance_margin_req, created_at
+       FROM cross_collateral_positions WHERE margin_account_id = $1 ORDER BY id`,
+      [account.id]
+    );
+    const { rows: [snapshot] } = await query(
+      `INSERT INTO margin_health_snapshots
+         (user_id, margin_account_id, margin_level, collateral_balances, positions, valuation_status, source_metadata)
+       VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, 'UNVALUED', $6::jsonb)
+       RETURNING id, margin_level, collateral_balances, positions, valuation_status, created_at`,
+      [
+        req.user.id,
+        account.id,
+        account.margin_level,
+        JSON.stringify(account.collateral_balances || {}),
+        JSON.stringify(positions),
+        JSON.stringify({ source: 'stored_margin_account', valuation: 'not_marked_to_market' })
+      ]
+    );
+    return res.status(201).json({ status: 'success', data: snapshot });
+  } catch (err) {
+    console.error('margin health snapshot error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to save margin health snapshot' } });
+  }
+});
+
+// GET /api/v1/transparency/margin-health/history — user-scoped stored snapshots
+app.get('/api/v1/transparency/margin-health/history', auth, async (req, res) => {
   try {
     const { rows } = await query(
-      `SELECT id, merkle_root, balance_commitment, created_at
-       FROM por_commitments WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      `SELECT id, margin_level, collateral_balances, positions, valuation_status, created_at
+       FROM margin_health_snapshots WHERE user_id = $1
+       ORDER BY created_at DESC LIMIT 50`,
       [req.user.id]
     );
     return res.status(200).json({ status: 'success', data: { history: rows } });
   } catch (err) {
-    console.error('por history error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch PoR history' } });
+    console.error('margin health history error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch margin health history' } });
   }
 });
 
-// ── Admin & Compliance Dashboard (#15) ──────────────────────────────
-// Role gate: only users with role 'admin' may access these routes
-const isAdmin = (req, res, next) => {
-  if (req.user.role !== 'admin') {
-    return res.status(403).json({ status: 'error', message: { error: 'Admin access required' } });
+// ── Persisted Proof of Reserves and Liabilities ─────────────────────
+// Merkle inclusion proves a liability leaf is included in a snapshot.
+// It does not, by itself, prove control of sufficient external reserves.
+
+// POST /api/v1/admin/por/snapshots — publish a new internal liability snapshot
+app.post('/api/v1/admin/por/snapshots', auth, isAdmin, async (req, res) => {
+  try {
+    const snapshot = await buildAndPersistPorSnapshot(pool, Number(req.user.id));
+    return res.status(201).json({
+      status: 'success',
+      data: getPorPublicArtifact(snapshot)
+    });
+  } catch (err) {
+    console.error('create PoR snapshot error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create proof snapshot' } });
   }
-  next();
+});
+
+// GET /api/v1/por/proof — latest public snapshot summary
+app.get('/api/v1/por/proof', async (_req, res) => {
+  try {
+    const snapshot = await getLatestPorSnapshot(pool);
+    if (!snapshot) {
+      return res.status(200).json({
+        status: 'success',
+        data: {
+          available: false,
+          reserve_status: 'UNVERIFIED',
+          solvency_status: 'INCOMPLETE',
+          coverage_note: 'No proof snapshot has been published yet.'
+        }
+      });
+    }
+    return res.status(200).json({
+      status: 'success',
+      data: { available: true, ...getPorPublicArtifact(snapshot) }
+    });
+  } catch (err) {
+    console.error('public PoR snapshot error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch proof snapshot' } });
+  }
+});
+
+// GET /api/v1/por/snapshots/:id/artifact — public, reproducible JSON artifact
+app.get('/api/v1/por/snapshots/:id/artifact', async (req, res) => {
+  try {
+    const snapshotId = Number(req.params.id);
+    if (!Number.isSafeInteger(snapshotId) || snapshotId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid snapshot id' } });
+    }
+    const snapshot = await getLatestPorSnapshot(pool, snapshotId);
+    if (!snapshot) return res.status(404).json({ status: 'error', message: { error: 'Snapshot not found' } });
+    return res.status(200).json(getPorPublicArtifact(snapshot));
+  } catch (err) {
+    console.error('PoR artifact error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch proof artifact' } });
+  }
+});
+
+// GET /api/v1/por/my-proof — authenticated user's persisted balance vector and inclusion proof
+const sendMyPorProof = async (req, res) => {
+  try {
+    const snapshotId = req.query.snapshot_id ? Number(req.query.snapshot_id) : null;
+    if (snapshotId !== null && (!Number.isSafeInteger(snapshotId) || snapshotId <= 0)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid snapshot id' } });
+    }
+    const proof = await getUserPorProof(Number(req.user.id), pool, snapshotId);
+    if (!proof) return res.status(404).json({ status: 'error', message: { error: 'No proof is available for this user and snapshot' } });
+    return res.status(200).json({ status: 'success', data: proof });
+  } catch (err) {
+    console.error('user PoR proof error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch user proof' } });
+  }
 };
+app.get('/api/v1/por/my-proof', auth, sendMyPorProof);
+// Compatibility alias for the previous frontend route.
+app.get('/api/v1/por/my-commitment', auth, sendMyPorProof);
 
-// GET /api/v1/admin/otc/orders — admin: all OTC block-trade orders (status filter)
-app.get('/api/v1/admin/otc/orders', auth, isAdmin, async (req, res) => {
+// POST /api/v1/por/verify — verify the persisted proof for the authenticated user
+app.post('/api/v1/por/verify', auth, async (req, res) => {
   try {
-    const status = String(req.query.status || '').toUpperCase();
-    const params = [];
-    let where = '';
-    if (['PENDING', 'FILLED', 'CANCELLED'].includes(status)) {
-      params.push(status);
-      where = `WHERE o.status = $1`;
+    const snapshotId = req.body?.snapshot_id ? Number(req.body.snapshot_id) : null;
+    if (snapshotId !== null && (!Number.isSafeInteger(snapshotId) || snapshotId <= 0)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid snapshot id' } });
     }
-    const { rows } = await query(
-      `SELECT o.*, u.name FROM otc_orders o JOIN users u ON u.id = o.user_id
-       ${where} ORDER BY o.created_at DESC LIMIT 200`,
-      params
-    );
-    res.status(200).json({ status: 'success', data: { orders: rows } });
+    const proof = await getUserPorProof(Number(req.user.id), pool, snapshotId);
+    if (!proof) return res.status(404).json({ status: 'error', message: { error: 'No proof is available for this user and snapshot' } });
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        valid: proof.valid,
+        snapshot_id: proof.snapshot_id,
+        commitment: proof.commitment,
+        merkle_root: proof.merkle_root,
+        snapshot_checksum: proof.snapshot_checksum,
+        proof: proof.proof,
+        reserve_status: proof.reserve_status,
+        solvency_status: proof.solvency_status
+      }
+    });
   } catch (err) {
-    console.error('admin otc orders error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch OTC orders' } });
+    console.error('PoR verification error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to verify proof' } });
   }
 });
 
-// POST /api/v1/admin/otc/orders/:id/execute — admin: desk-side settlement of a pending block trade
-app.post('/api/v1/admin/otc/orders/:id/execute', auth, isAdmin, async (req, res) => {
+// GET /api/v1/por/history — persisted snapshots containing this user's leaf
+app.get('/api/v1/por/history', auth, async (req, res) => {
   try {
-    const { rows: [order] } = await query(
-      `SELECT o.*, u.name FROM otc_orders o JOIN users u ON u.id = o.user_id
-       WHERE o.id = $1 AND o.status = 'PENDING' FOR UPDATE`,
-      [req.params.id]
-    );
-    if (!order) {
-      return res.status(404).json({ status: 'error', message: { error: 'Pending OTC order not found' } });
-    }
-    const execution = await executeOtcOrder(order);
-    await query(
-      `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
-      [req.user.id, 'OTC_ADMIN_EXECUTION', JSON.stringify({ orderId: order.id, traderId: order.user_id, traderName: order.name, executionId: execution.id, symbol: order.symbol, side: order.side, executionPrice: String(execution.execution_price) }), req.ip]
-    );
-    res.status(200).json({ status: 'success', data: { execution, order: { ...order, status: 'FILLED' } } });
+    const history = await getPorHistoryForUser(Number(req.user.id), pool);
+    return res.status(200).json({ status: 'success', data: { history } });
   } catch (err) {
-    console.error('admin otc execute error:', err.message);
-    if (err.message === 'Wallet not found' || err.message.startsWith('Insufficient')) {
-      return res.status(400).json({ status: 'error', message: { error: err.message } });
-    }
-    res.status(500).json({ status: 'error', message: { error: 'OTC execution failed' } });
+    console.error('PoR history error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch PoR history' } });
   }
 });
 
@@ -3167,6 +4061,22 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
       return res.status(400).json({ status: 'error', message: { error: 'Deposit already processed' } });
     }
 
+    let depositAssetLimit = 0;
+    if (newStatus === 'COMPLETED') {
+      const { rows: [tierPolicy] } = await client.query(
+        `SELECT u.compliance_tier, p.max_asset_values, p.is_enabled, p.policy_version
+         FROM users u
+         LEFT JOIN kyc_tier_policies p ON p.tier = u.compliance_tier
+         WHERE u.id = $1 FOR UPDATE OF u`,
+        [deposit.user_id]
+      );
+      depositAssetLimit = Number(tierPolicy?.max_asset_values?.[deposit.coin] || 0);
+      if (!tierPolicy?.is_enabled || !Number.isFinite(depositAssetLimit) || depositAssetLimit <= 0) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ status: 'error', message: { error: `Deposits for ${deposit.coin} are not enabled by the user's compliance tier policy` } });
+      }
+    }
+
     await client.query(
       `UPDATE transactions SET status = $1, updated_at = NOW() WHERE id = $2`,
       [newStatus, depositId]
@@ -3174,18 +4084,61 @@ app.put('/api/v1/admin/deposits/:id', auth, isAdmin, async (req, res) => {
 
     if (newStatus === 'COMPLETED') {
       const { rows: [wallet] } = await client.query(
-        `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-        [deposit.user_id]
+        `SELECT *,
+                COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance,
+                COALESCE((balances->>$2)::numeric, 0) + $3::numeric > $4::numeric AS exceeds_asset_limit
+         FROM wallets WHERE user_id = $1 FOR UPDATE`,
+        [deposit.user_id, deposit.coin, String(deposit.amount), depositAssetLimit]
       );
       if (!wallet) {
         await client.query('ROLLBACK');
         return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
       }
-      const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
+      if (wallet.exceeds_asset_limit) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ status: 'error', message: { error: `Deposit would exceed the configured ${deposit.coin} asset limit` } });
+      }
+      const userLedgerAccount = await ensureUserLedgerAccount(client, {
+        userId: deposit.user_id,
+        assetCode: deposit.coin,
+        openingBalance: String(wallet.asset_balance ?? '0'),
+        createdBy: req.user.id
+      });
+      const platformAssetAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:asset',
+        assetCode: deposit.coin,
+        accountType: 'PLATFORM_ASSET',
+        metadata: { accountPurpose: 'platform-asset-balance' }
+      });
+
       await client.query(
-        `UPDATE wallets SET balances = $1, total_deposited = total_deposited + $2, updated_at = NOW() WHERE user_id = $3`,
-        [JSON.stringify({ ...balances, [deposit.coin]: Number((Number(balances[deposit.coin] || 0) + Number(deposit.amount)).toFixed(8)) }), Number(deposit.amount), deposit.user_id]
+        `UPDATE wallets
+         SET balances = jsonb_set(
+           COALESCE(balances, '{}'::jsonb),
+           ARRAY[$1],
+           to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) + $2::numeric),
+           TRUE
+         ),
+         total_deposited = total_deposited + $2::numeric,
+         updated_at = NOW()
+         WHERE user_id = $3`,
+        [deposit.coin, String(deposit.amount), deposit.user_id]
       );
+
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `deposit:${depositId}`,
+        transactionType: 'DEPOSIT_CREDIT',
+        scope: 'ledger:deposit',
+        idempotencyKey: `deposit:${depositId}`,
+        description: 'Admin-approved external deposit',
+        createdBy: req.user.id,
+        actorType: 'ADMIN',
+        metadata: { depositId, userId: deposit.user_id, assetCode: deposit.coin },
+        entries: [
+          { accountId: platformAssetAccount.id, side: 'DEBIT', assetCode: deposit.coin, amount: String(deposit.amount) },
+          { accountId: userLedgerAccount.id, side: 'CREDIT', assetCode: deposit.coin, amount: String(deposit.amount) }
+        ]
+      });
     }
 
     await client.query(
@@ -3229,56 +4182,170 @@ app.put('/api/v1/admin/withdrawals/:id', auth, isAdmin, async (req, res) => {
   const client = await pool.connect();
   try {
     const withdrawalId = Number(req.params.id);
-    const { status: newStatus } = req.body;
-    if (!newStatus || !['COMPLETED', 'REJECTED'].includes(newStatus)) {
-      return res.status(400).json({ status: 'error', message: { error: "status must be 'COMPLETED' or 'REJECTED'" } });
+    const { status: newStatus, txid } = req.body || {};
+    if (!Number.isSafeInteger(withdrawalId) || withdrawalId <= 0
+      || !['COMPLETED', 'REJECTED'].includes(newStatus)) {
+      return res.status(400).json({ status: 'error', message: { error: "A valid withdrawal id and status 'COMPLETED' or 'REJECTED' are required" } });
+    }
+    if (newStatus === 'COMPLETED' && (!txid || typeof txid !== 'string' || txid.trim().length < 10 || txid.trim().length > 255)) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid external transaction id is required to complete a withdrawal' } });
     }
 
     await client.query('BEGIN');
-
     const { rows: [withdrawal] } = await client.query(
       `SELECT * FROM transactions WHERE id = $1 AND type = 'WITHDRAWAL' FOR UPDATE`,
       [withdrawalId]
     );
-    if (!withdrawal) {
+    if (!withdrawal || withdrawal.status !== 'PENDING') {
       await client.query('ROLLBACK');
-      return res.status(404).json({ status: 'error', message: { error: 'Withdrawal not found' } });
+      return res.status(404).json({ status: 'error', message: { error: 'Pending withdrawal not found' } });
     }
-    if (withdrawal.status !== 'PENDING') {
+    if (withdrawal.available_at && new Date(withdrawal.available_at) > new Date()) {
       await client.query('ROLLBACK');
-      return res.status(400).json({ status: 'error', message: { error: 'Withdrawal already processed' } });
+      return res.status(409).json({
+        status: 'error',
+        message: { error: 'Withdrawal timelock has not elapsed', available_at: withdrawal.available_at }
+      });
     }
 
-    await client.query(
-      `UPDATE transactions SET status = $1, updated_at = NOW() WHERE id = $2`,
-      [newStatus, withdrawalId]
+    const fundsReserved = withdrawal.metadata?.funds_reserved === true;
+    if (!fundsReserved) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Withdrawal has no recorded funds reservation and cannot be settled or refunded automatically' } });
+    }
+
+    const { rows: [wallet] } = await client.query(
+      `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [withdrawal.user_id, withdrawal.coin]
     );
+    if (!wallet) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Wallet not found for reserved withdrawal' } });
+    }
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId: withdrawal.user_id,
+      assetCode: withdrawal.coin,
+      openingBalance: String(wallet.asset_balance ?? '0'),
+      createdBy: req.user.id
+    });
+    const withdrawalClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:withdrawal-clearing',
+      assetCode: withdrawal.coin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'pending-withdrawal-reservations' }
+    });
 
-    if (newStatus === 'REJECTED') {
-      const { rows: [wallet] } = await client.query(
-        `SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE`,
-        [withdrawal.user_id]
+    const { rows: [clearingBalance] } = await client.query(
+      `SELECT COALESCE(SUM(CASE WHEN e.entry_side = 'CREDIT' THEN e.amount ELSE -e.amount END), 0) >= $3::numeric AS sufficient
+       FROM ledger_entries e
+       JOIN ledger_transactions t ON t.id = e.ledger_transaction_id
+       WHERE e.ledger_account_id = $1
+         AND t.transaction_type = 'WITHDRAWAL_RESERVE'
+         AND t.status = 'POSTED'
+         AND t.metadata->>'withdrawalId' = $2`,
+      [withdrawalClearingAccount.id, String(withdrawalId), String(withdrawal.amount)]
+    );
+    if (!clearingBalance?.sufficient) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Ledger clearing balance does not cover this withdrawal reservation' } });
+    }
+
+    if (newStatus === 'COMPLETED') {
+      const platformAssetAccount = await ensureLedgerAccount(client, {
+        accountCode: 'platform:asset',
+        assetCode: withdrawal.coin,
+        accountType: 'PLATFORM_ASSET',
+        metadata: { accountPurpose: 'platform-asset-balance' }
+      });
+      const { rows: [assetBalance] } = await client.query(
+        `SELECT COALESCE(SUM(CASE WHEN entry_side = 'DEBIT' THEN amount ELSE -amount END), 0) >= $2::numeric AS sufficient
+         FROM ledger_entries WHERE ledger_account_id = $1`,
+        [platformAssetAccount.id, String(withdrawal.amount)]
       );
-      if (wallet) {
-        const balances = typeof wallet.balances === 'object' ? wallet.balances : JSON.parse(wallet.balances || '{}');
-        await client.query(
-          `UPDATE wallets SET balances = $1, updated_at = NOW() WHERE user_id = $2`,
-          [JSON.stringify({ ...balances, [withdrawal.coin]: Number((Number(balances[withdrawal.coin] || 0) + Number(withdrawal.amount)).toFixed(8)) }), withdrawal.user_id]
-        );
+      if (!assetBalance?.sufficient) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Platform asset ledger balance does not cover this withdrawal settlement' } });
       }
+
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `withdrawal-complete:${withdrawalId}`,
+        transactionType: 'WITHDRAWAL_SETTLEMENT',
+        scope: 'ledger:withdrawal-settlement',
+        idempotencyKey: `withdrawal-complete:${withdrawalId}`,
+        description: 'Settle a reserved external withdrawal',
+        createdBy: req.user.id,
+        actorType: 'ADMIN',
+        metadata: { withdrawalId, userId: withdrawal.user_id, txid: txid.trim() },
+        entries: [
+          { accountId: withdrawalClearingAccount.id, side: 'DEBIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) },
+          { accountId: platformAssetAccount.id, side: 'CREDIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) }
+        ]
+      });
+    } else {
+      await client.query(
+        `UPDATE wallets
+         SET balances = jsonb_set(
+           COALESCE(balances, '{}'::jsonb),
+           ARRAY[$1],
+           to_jsonb(COALESCE(NULLIF(balances->>$1, '')::numeric, 0) + $2::numeric),
+           TRUE
+         ),
+         updated_at = NOW()
+         WHERE user_id = $3`,
+        [withdrawal.coin, String(withdrawal.amount), withdrawal.user_id]
+      );
+
+      await postLedgerTransactionInTransaction(client, {
+        transactionRef: `withdrawal-reject:${withdrawalId}`,
+        transactionType: 'WITHDRAWAL_REFUND',
+        scope: 'ledger:withdrawal-refund',
+        idempotencyKey: `withdrawal-reject:${withdrawalId}`,
+        description: 'Release a rejected withdrawal reservation back to the customer',
+        createdBy: req.user.id,
+        actorType: 'ADMIN',
+        metadata: { withdrawalId, userId: withdrawal.user_id },
+        entries: [
+          { accountId: withdrawalClearingAccount.id, side: 'DEBIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) },
+          { accountId: userLedgerAccount.id, side: 'CREDIT', assetCode: withdrawal.coin, amount: String(withdrawal.amount) }
+        ]
+      });
     }
 
     await client.query(
-      `INSERT INTO audit_logs (user_id, action, details, created_at) VALUES ($1, 'WITHDRAWAL_REVIEWED', $2, NOW())`,
-      [withdrawal.user_id, JSON.stringify({ withdrawal_id: withdrawalId, decision: newStatus, reviewed_by: req.user.id })]
+      `UPDATE transactions
+       SET status = $1,
+           txid = CASE WHEN $1 = 'COMPLETED' THEN $2 ELSE txid END,
+           updated_at = NOW()
+       WHERE id = $3`,
+      [newStatus, newStatus === 'COMPLETED' ? txid.trim() : null, withdrawalId]
+    );
+    if (newStatus === 'COMPLETED') {
+      await client.query(
+        `UPDATE wallets
+         SET total_withdrawn = total_withdrawn + $1::numeric, updated_at = NOW()
+         WHERE user_id = $2`,
+        [String(withdrawal.amount), withdrawal.user_id]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at)
+       VALUES ($1, 'WITHDRAWAL_REVIEWED', $2, NOW())`,
+      [withdrawal.user_id, JSON.stringify({
+        withdrawal_id: withdrawalId,
+        decision: newStatus,
+        reviewed_by: req.user.id,
+        funds_reserved: true,
+        txid: newStatus === 'COMPLETED' ? txid.trim() : null
+      })]
     );
 
     await client.query('COMMIT');
     return res.status(200).json({ status: 'success', message: { message: `Withdrawal ${newStatus.toLowerCase()}` } });
   } catch (err) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    try { await client.query('ROLLBACK'); } catch { /* ignore rollback errors */ }
     console.error('admin withdrawal review error:', err.message);
-    return res.status(500).json({ status: 'error', message: { error: 'Failed to review withdrawal' } });
+    return res.status(err.statusCode || 500).json({ status: 'error', message: { error: err.statusCode ? err.message : 'Failed to review withdrawal' } });
   } finally {
     client.release();
   }
@@ -3339,6 +4406,19 @@ app.post('/api/v1/orders', auth, async (req, res) => {
     const userId = req.user.id;
 
     const order = await createOrder(userId, { pair, side, type, price, amount });
+
+    if (executionNamespace) {
+      executionNamespace.to(`user:${userId}`).volatile.emit('execution:report', {
+        order_id: order.id,
+        pair: order.pair,
+        side: order.side,
+        type: order.type,
+        status: order.status,
+        price: order.price,
+        amount: order.amount,
+        created_at: order.created_at || new Date().toISOString()
+      });
+    }
 
     if (order.status === 'FILLED') {
       notifyMobileUser(userId, 'order_filled', 'Order filled', `${String(order.side).toUpperCase()} ${order.amount} ${order.pair} @ ${order.price}`);
@@ -3498,316 +4578,469 @@ app.delete('/api/v1/orders/:id', auth, async (req, res) => {
 
 // ── KYC/AML endpoints ─────────────────────────────────────────────
 // GET /api/v1/kyc — current user's KYC status
+// ── Vendor-neutral KYC, internal AML monitoring and Travel Rule ─────
+const KYC_DOC_TYPES = ['id_document', 'selfie', 'proof_of_address'];
+const KYC_TIERS = ['basic', 'verified', 'institutional'];
+
+const submitKycApplication = async ({ userId, requestedTier = 'basic', documentTypes, filePath = null, metadata = {} }) => {
+  if (!KYC_TIERS.includes(requestedTier)) throw new Error('Requested KYC tier is invalid');
+  const docs = [...new Set(documentTypes || [])];
+  if (!docs.length || docs.some((docType) => !KYC_DOC_TYPES.includes(docType))) {
+    throw new Error(`Document types must be selected from: ${KYC_DOC_TYPES.join(', ')}`);
+  }
+
+  const providerResult = await kycProvider.submitApplication({ userId, requestedTier, documentTypes: docs });
+  const { rows: [submission] } = await query(
+    `INSERT INTO kyc_submissions
+       (user_id, provider, external_reference, requested_tier, status, document_types, provider_payload)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+     RETURNING id, user_id, provider, external_reference, requested_tier, status, document_types, submitted_at`,
+    [
+      userId,
+      providerResult.provider,
+      providerResult.externalReference,
+      requestedTier,
+      providerResult.status,
+      docs,
+      JSON.stringify({ result: providerResult.result, metadata: { ...providerResult.metadata, ...metadata } })
+    ]
+  );
+
+  const documents = [];
+  for (const docType of docs) {
+    const { rows: [document] } = await query(
+      `INSERT INTO kyc_documents (user_id, submission_id, doc_type, status, file_path, metadata)
+       VALUES ($1, $2, $3, 'pending', $4, $5::jsonb)
+       RETURNING id, submission_id, doc_type, status, file_path, created_at`,
+      [userId, submission.id, docType, filePath, JSON.stringify({ provider: providerResult.provider })]
+    );
+    documents.push(document);
+  }
+
+  await query(
+    `UPDATE users
+     SET kyc_status = jsonb_build_object(
+       'submission_id', $1,
+       'provider', $2,
+       'status', 'pending_review',
+       'requested_tier', $3,
+       'submitted_at', NOW()
+     )
+     WHERE id = $4`,
+    [submission.id, providerResult.provider, requestedTier, userId]
+  );
+  await query(
+    `INSERT INTO kyc_verification_logs (user_id, action, result, details)
+     VALUES ($1, 'provider_submission', 'pending_review', $2::jsonb)`,
+    [userId, JSON.stringify({ submission_id: submission.id, provider: providerResult.provider, automated_decision: false })]
+  );
+  await query(
+    `INSERT INTO audit_logs (user_id, action, details, ip_address)
+     VALUES ($1, 'kyc_application_submitted', $2::json, $3)`,
+    [userId, JSON.stringify({ submission_id: submission.id, requested_tier: requestedTier, provider: providerResult.provider }), metadata.ip || null]
+  );
+
+  return { submission, documents, providerResult };
+};
+
+// GET /api/v1/kyc — current KYC and compliance tier status
 app.get('/api/v1/kyc', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
     const { rows: [user] } = await query(
-      `SELECT kyc_level, kyc_status FROM users WHERE id = $1`,
-      [userId]
+      `SELECT kyc_level, compliance_tier, kyc_status FROM users WHERE id = $1`,
+      [req.user.id]
     );
-    if (!user) {
-      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
-    }
-    res.status(200).json({
+    if (!user) return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
+    const { rows: [submission] } = await query(
+      `SELECT id, provider, requested_tier, status, submitted_at, reviewed_at
+       FROM kyc_submissions WHERE user_id = $1 ORDER BY submitted_at DESC LIMIT 1`,
+      [req.user.id]
+    );
+    const { rows: [policy] } = await query(
+      'SELECT tier, daily_withdrawal_limits, max_asset_values, max_leverage, is_enabled, policy_version FROM kyc_tier_policies WHERE tier = $1',
+      [user.compliance_tier]
+    );
+    return res.status(200).json({
       status: 'success',
       data: {
         kyc_level: user.kyc_level,
+        compliance_tier: user.compliance_tier,
         kyc_status: user.kyc_status || {},
-      },
+        latest_submission: submission || null,
+        tier_policy: policy || null,
+        provider_mode: 'MOCK_MANUAL_REVIEW'
+      }
     });
   } catch (err) {
     console.error('kyc status error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC status' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC status' } });
   }
 });
 
-// POST /api/v1/kyc — submit KYC documents
+// POST /api/v1/kyc — submit an application; no client-side or automatic verification
 app.post('/api/v1/kyc', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { documentType, documentData, countryCode, dateOfBirth } = req.body;
-
+    const { documentType, documentData, countryCode, requestedTier = 'basic' } = req.body || {};
     if (!documentType || !documentData) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'documentType and documentData are required' },
-      });
+      return res.status(400).json({ status: 'error', message: { error: 'documentType and a secure document reference are required' } });
     }
-
-    // Persist KYC submission and update kyc_level to 'verified' (mock flow)
-    await query(
-      `UPDATE users SET kyc_level = 'verified',
-       kyc_status = jsonb_build_object(
-         'documentType', $1,
-         'countryCode', $2,
-         'dateOfBirth', $3,
-         'verifiedAt', NOW()
-       )
-       WHERE id = $4`,
-      [documentType, countryCode || null, dateOfBirth || null, userId]
-    );
-
-    const { rows: [updated] } = await query(
-      `SELECT kyc_level, kyc_status FROM users WHERE id = $1`,
-      [userId]
-    );
-
-    res.status(200).json({
-      status: 'success',
-      data: updated,
+    const result = await submitKycApplication({
+      userId: req.user.id,
+      requestedTier,
+      documentTypes: [documentType],
+      filePath: typeof documentData === 'string' && documentData.length <= 255 ? documentData : null,
+      metadata: { countryCode: String(countryCode || '').slice(0, 2).toUpperCase(), ip: req.ip }
     });
-  } catch (err) {
-    console.error('kyc submit error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to submit KYC' } });
-  }
-});
-
-// ── Automated KYC/AML pipeline (Roadmap #4) ─────────────────────────
-const KYC_DOC_TYPES = ['id_document', 'selfie', 'proof_of_address'];
-const KYC_PIPELINE_THRESHOLD = 80;
-
-const documentVerificationScore = (userId, docType) => {
-  const seed = `${userId}:${docType}`;
-  let hash = 0;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
-  }
-  return 60 + (hash % 40);
-};
-
-const AML_WATCHLIST = ['acme shell corp', 'test sanctioned entity', 'dark pool holdings'];
-
-const amlScreening = (name, email) => {
-  const haystack = `${name || ''} ${email || ''}`.toLowerCase();
-  const match = AML_WATCHLIST.find((entry) => haystack.includes(entry)) || null;
-  const riskScore = 5 + (documentVerificationScore(email || 'user', 'aml') % 25);
-  return { passed: !match && riskScore < 30, match, riskScore };
-};
-
-const resyncKycLevel = async (userId) => {
-  const { rows: [counts] } = await query(
-    `SELECT COUNT(*) FILTER (WHERE status = 'approved')::int AS approved,
-            COUNT(*) FILTER (WHERE status = 'rejected')::int AS rejected
-     FROM kyc_documents WHERE user_id = $1`,
-    [userId]
-  );
-  const { rows: [user] } = await query(`SELECT kyc_level FROM users WHERE id = $1`, [userId]);
-  if (!user) return;
-  if (counts.rejected > 0 && user.kyc_level !== 'verified') {
-    await query(
-      `UPDATE users SET kyc_level = 'rejected',
-       kyc_status = jsonb_build_object('decision', 'rejected', 'reason', 'document_rejected', 'at', NOW())
-       WHERE id = $1`,
-      [userId]
-    );
-  } else if (counts.approved >= KYC_DOC_TYPES.length) {
-    await query(
-      `UPDATE users SET kyc_level = 'verified',
-       kyc_status = jsonb_build_object('decision', 'approved', 'documents', $2, 'at', NOW())
-       WHERE id = $1`,
-      [userId, KYC_DOC_TYPES.length]
-    );
-  } else if (user.kyc_level !== 'verified') {
-    await query(`UPDATE users SET kyc_level = 'pending' WHERE id = $1`, [userId]);
-  }
-};
-
-// POST /api/v1/kyc/documents — submit a document through the automated verification pipeline
-app.post('/api/v1/kyc/documents', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { docType, filePath, metadata } = req.body;
-
-    if (!KYC_DOC_TYPES.includes(docType)) {
-      return res
-        .status(400)
-        .json({ status: 'error', message: { error: `docType must be one of: ${KYC_DOC_TYPES.join(', ')}` } });
-    }
-
-    const { rows: [user] } = await query(`SELECT name, email FROM users WHERE id = $1`, [userId]);
-    if (!user) {
-      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
-    }
-
-    const { rows: [doc] } = await query(
-      `INSERT INTO kyc_documents (user_id, doc_type, file_path, metadata)
-       VALUES ($1, $2, $3, $4) RETURNING *`,
-      [userId, docType, filePath || null, JSON.stringify(metadata || {})]
-    );
-
-    const score = documentVerificationScore(userId, docType);
-    const aml = amlScreening(user.name, user.email);
-    const autoApproved = aml.passed && score >= KYC_PIPELINE_THRESHOLD;
-
-    await query(
-      `INSERT INTO kyc_verification_logs (user_id, action, result, score, details)
-       VALUES ($1, 'document_verification', $2, $3, $4),
-              ($1, 'aml_screening', $5, $6, $7)`,
-      [
-        userId,
-        autoApproved ? 'approved' : 'pending_review',
-        score,
-        JSON.stringify({ docType, provider: 'simulated-sumsub' }),
-        aml.passed ? 'cleared' : 'flagged',
-        aml.riskScore,
-        JSON.stringify({ match: aml.match, watchlist: 'simulated-ofac' }),
-      ]
-    );
-
-    if (autoApproved) {
-      await query(`UPDATE kyc_documents SET status = 'approved', verified_at = NOW() WHERE id = $1`, [doc.id]);
-      await resyncKycLevel(userId);
-    }
-
-    await query(`INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`, [
-      userId,
-      'kyc_document_submitted',
-      JSON.stringify({ docId: doc.id, docType, autoApproved }),
-      req.ip,
-    ]);
-
-    res.status(201).json({
+    return res.status(202).json({
       status: 'success',
       data: {
-        document: autoApproved ? { ...doc, status: 'approved', verified_at: new Date().toISOString() } : doc,
-        pipeline: { verificationScore: score, aml, autoApproved },
-      },
+        submission: result.submission,
+        documents: result.documents,
+        provider: result.providerResult.provider,
+        automated_verification: false,
+        message: 'Application received for manual review. Identity and sanctions checks have not been completed.'
+      }
     });
   } catch (err) {
-    console.error('kyc document submit error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to submit KYC document' } });
+    const status = /must be selected|tier is invalid/.test(err.message) ? 400 : 500;
+    console.error('kyc submit error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 400 ? err.message : 'Failed to submit KYC application' } });
   }
 });
 
-// GET /api/v1/kyc/documents — current user's submitted documents
+// POST /api/v1/kyc/documents — add a document to a mock-provider application
+app.post('/api/v1/kyc/documents', auth, async (req, res) => {
+  try {
+    const { docType, filePath, requestedTier = 'basic' } = req.body || {};
+    const result = await submitKycApplication({
+      userId: req.user.id,
+      requestedTier,
+      documentTypes: [docType],
+      filePath: typeof filePath === 'string' && filePath.length <= 255 ? filePath : null,
+      metadata: { ip: req.ip }
+    });
+    return res.status(202).json({
+      status: 'success',
+      data: {
+        submission: result.submission,
+        document: result.documents[0],
+        provider: result.providerResult.provider,
+        autoApproved: false,
+        message: 'Document recorded for manual review; no automatic identity verification was performed.'
+      }
+    });
+  } catch (err) {
+    const status = /must be selected|tier is invalid/.test(err.message) ? 400 : 500;
+    console.error('kyc document submit error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 400 ? err.message : 'Failed to submit KYC document' } });
+  }
+});
+
 app.get('/api/v1/kyc/documents', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
     const { rows: documents } = await query(
-      `SELECT * FROM kyc_documents WHERE user_id = $1 ORDER BY created_at DESC`,
-      [userId]
+      `SELECT id, submission_id, doc_type, status, file_path, verified_at, created_at
+       FROM kyc_documents WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
     );
-    res.status(200).json({ status: 'success', data: { documents } });
+    return res.status(200).json({ status: 'success', data: { documents } });
   } catch (err) {
     console.error('kyc documents error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC documents' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC documents' } });
   }
 });
 
-// GET /api/v1/kyc/verification-logs — current user's verification/AML history
 app.get('/api/v1/kyc/verification-logs', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
     const { rows: logs } = await query(
-      `SELECT * FROM kyc_verification_logs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
-      [userId]
+      `SELECT id, action, result, score, details, created_at
+       FROM kyc_verification_logs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
     );
-    res.status(200).json({ status: 'success', data: { logs } });
+    return res.status(200).json({ status: 'success', data: { logs } });
   } catch (err) {
     console.error('kyc verification logs error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch verification logs' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch verification logs' } });
   }
 });
 
-// POST /api/v1/kyc/aml-check — run a fresh automated AML screening pass
+// POST /api/v1/kyc/aml-check — internal transaction rules only; no sanctions screening
 app.post('/api/v1/kyc/aml-check', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { rows: [user] } = await query(`SELECT name, email, kyc_level FROM users WHERE id = $1`, [userId]);
-    if (!user) {
-      return res.status(404).json({ status: 'error', message: { error: 'User not found' } });
-    }
-
-    const aml = amlScreening(user.name, user.email);
-    await query(`INSERT INTO kyc_verification_logs (user_id, action, result, score, details) VALUES ($1, $2, $3, $4, $5)`, [
-      userId,
-      'aml_screening',
-      aml.passed ? 'cleared' : 'flagged',
-      aml.riskScore,
-      JSON.stringify({ match: aml.match, watchlist: 'simulated-ofac', manual: true }),
-    ]);
-    await query(`INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`, [
-      userId,
-      'kyc_aml_check',
-      JSON.stringify({ passed: aml.passed, riskScore: aml.riskScore }),
-      req.ip,
-    ]);
-
-    res.status(200).json({ status: 'success', data: { aml, kyc_level: user.kyc_level } });
+    const aml = await runInternalTransactionMonitoring(pool, Number(req.user.id));
+    return res.status(200).json({ status: 'success', data: { aml } });
   } catch (err) {
-    console.error('kyc aml check error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to run AML check' } });
+    console.error('internal AML monitoring error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to run internal transaction monitoring' } });
   }
 });
 
-// GET /api/v1/admin/kyc/documents — review queue for admins
-app.get('/api/v1/admin/kyc/documents', auth, isAdmin, async (req, res) => {
+app.get('/api/v1/kyc/aml-cases', auth, async (req, res) => {
   try {
-    const { user_id: userIdFilter, status: statusFilter } = req.query;
-    const params = [];
-    let q = `SELECT d.*, u.name AS user_name, u.email AS user_email
-             FROM kyc_documents d JOIN users u ON u.id = d.user_id WHERE 1=1`;
-    if (userIdFilter) {
-      params.push(userIdFilter);
-      q += ` AND d.user_id = $${params.length}`;
-    }
-    if (statusFilter) {
-      params.push(statusFilter);
-      q += ` AND d.status = $${params.length}`;
-    }
-    q += ` ORDER BY d.created_at DESC LIMIT 100`;
-    const { rows: documents } = await query(q, params);
-    res.status(200).json({ status: 'success', data: { documents } });
+    const { rows: cases } = await query(
+      `SELECT id, risk_level, reason_codes, status, details, created_at, updated_at
+       FROM aml_cases WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+      [req.user.id]
+    );
+    return res.status(200).json({ status: 'success', data: { cases } });
   } catch (err) {
-    console.error('admin kyc documents error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC documents' } });
+    console.error('user AML cases error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch AML cases' } });
   }
 });
 
-// PUT /api/v1/admin/kyc/documents/:id/decision — manually approve/reject a document
-app.put('/api/v1/admin/kyc/documents/:id/decision', auth, isAdmin, async (req, res) => {
+// Admin: KYC review queue and decisions
+app.get('/api/v1/admin/compliance/kyc-submissions', auth, isAdmin, async (req, res) => {
   try {
-    const docId = Number(req.params.id);
-    const { decision, reason } = req.body;
-    if (decision !== 'approved' && decision !== 'rejected') {
-      return res
-        .status(400)
-        .json({ status: 'error', message: { error: "decision must be 'approved' or 'rejected'" } });
-    }
-
-    const { rows: [doc] } = await query(`SELECT * FROM kyc_documents WHERE id = $1`, [docId]);
-    if (!doc) {
-      return res.status(404).json({ status: 'error', message: { error: 'Document not found' } });
-    }
-    if (doc.status !== 'pending') {
-      return res.status(400).json({ status: 'error', message: { error: 'Document has already been decided' } });
-    }
-
-    await query(
-      `UPDATE kyc_documents SET status = $1, verified_at = NOW(), metadata = jsonb_set(metadata, '{review}', jsonb_build_object('reviewer', $2, 'reason', $3, 'at', NOW())) WHERE id = $4`,
-      [decision, req.user.id, reason || null, docId]
+    const status = req.query.status ? String(req.query.status).toUpperCase() : null;
+    const params = status ? [status] : [];
+    const where = status ? 'WHERE s.status = $1' : '';
+    const { rows } = await query(
+      `SELECT s.*, u.name AS user_name, u.email AS user_email, u.kyc_level, u.compliance_tier
+       FROM kyc_submissions s JOIN users u ON u.id = s.user_id
+       ${where}
+       ORDER BY s.submitted_at DESC LIMIT 100`,
+      params
     );
-    await query(
-      `INSERT INTO kyc_verification_logs (user_id, action, result, details) VALUES ($1, $2, $3, $4)`,
-      [
-        doc.user_id,
-        'manual_review',
-        decision,
-        JSON.stringify({ reviewer: req.user.id, reason: reason || null, docId }),
-      ]
-    );
-    await resyncKycLevel(doc.user_id);
-    await query(`INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`, [
-      req.user.id,
-      `kyc_document_${decision}`,
-      JSON.stringify({ docId, userId: doc.user_id, reason: reason || null }),
-      req.ip,
-    ]);
-
-    res.status(200).json({ status: 'success', data: { docId, decision } });
+    return res.status(200).json({ status: 'success', data: { submissions: rows } });
   } catch (err) {
-    console.error('admin kyc decision error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to decide KYC document' } });
+    console.error('admin KYC queue error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch KYC review queue' } });
+  }
+});
+
+app.post('/api/v1/admin/compliance/kyc-submissions/:id/review', auth, isAdmin, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const submissionId = Number(req.params.id);
+    const decision = String(req.body?.decision || '').toUpperCase();
+    const tier = String(req.body?.tier || 'basic').toLowerCase();
+    const note = String(req.body?.note || '').slice(0, 1000);
+    if (!Number.isSafeInteger(submissionId) || submissionId <= 0
+      || !['VERIFIED', 'REJECTED', 'NEEDS_REVIEW'].includes(decision)
+      || (decision === 'VERIFIED' && !KYC_TIERS.includes(tier))) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid submission id, decision and tier are required' } });
+    }
+
+    await client.query('BEGIN');
+    const { rows: [submission] } = await client.query(
+      'SELECT * FROM kyc_submissions WHERE id = $1 FOR UPDATE',
+      [submissionId]
+    );
+    if (!submission || !['PENDING_REVIEW', 'NEEDS_REVIEW'].includes(submission.status)) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Reviewable KYC submission not found' } });
+    }
+    if (decision === 'VERIFIED') {
+      const { rows: [policy] } = await client.query(
+        'SELECT is_enabled FROM kyc_tier_policies WHERE tier = $1',
+        [tier]
+      );
+      if (!policy?.is_enabled) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Enable and configure this compliance tier policy before approving users' } });
+      }
+    }
+
+    const newStatus = decision;
+    await client.query(
+      `UPDATE kyc_submissions
+       SET status = $1, requested_tier = $2, reviewer_user_id = $3,
+           review_note = $4, reviewed_at = NOW(), updated_at = NOW()
+       WHERE id = $5`,
+      [newStatus, tier, req.user.id, note || null, submissionId]
+    );
+
+    if (decision === 'VERIFIED') {
+      await client.query(
+        `UPDATE users
+         SET kyc_level = 'verified', compliance_tier = $1,
+             kyc_status = jsonb_build_object('submission_id', $2, 'status', 'verified', 'tier', $1, 'reviewed_at', NOW())
+         WHERE id = $3`,
+        [tier, submissionId, submission.user_id]
+      );
+      await client.query(
+        `UPDATE kyc_documents SET status = 'approved', verified_at = NOW() WHERE submission_id = $1`,
+        [submissionId]
+      );
+    } else if (decision === 'REJECTED') {
+      await client.query(
+        `UPDATE users
+         SET kyc_level = 'rejected', compliance_tier = 'pending',
+             kyc_status = jsonb_build_object('submission_id', $1, 'status', 'rejected', 'reviewed_at', NOW())
+         WHERE id = $2`,
+        [submissionId, submission.user_id]
+      );
+      await client.query(
+        `UPDATE kyc_documents SET status = 'rejected', verified_at = NOW() WHERE submission_id = $1`,
+        [submissionId]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO kyc_verification_logs (user_id, action, result, details)
+       VALUES ($1, 'manual_kyc_review', $2, $3::jsonb)`,
+      [submission.user_id, decision.toLowerCase(), JSON.stringify({ submission_id: submissionId, reviewer_id: req.user.id, tier, note })]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'kyc_submission_reviewed', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ submission_id: submissionId, applicant_id: submission.user_id, decision, tier, note }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', data: { submission_id: submissionId, decision, tier } });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    console.error('admin KYC review error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to review KYC submission' } });
+  } finally {
+    client.release();
+  }
+});
+
+// Admin: compliance tier policy configuration; all tiers are disabled until explicitly configured
+app.get('/api/v1/admin/compliance/tier-policies', auth, isAdmin, async (_req, res) => {
+  try {
+    const { rows } = await query('SELECT * FROM kyc_tier_policies ORDER BY tier');
+    return res.status(200).json({ status: 'success', data: { policies: rows } });
+  } catch (err) {
+    console.error('tier policy list error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch tier policies' } });
+  }
+});
+
+app.patch('/api/v1/admin/compliance/tier-policies/:tier', auth, isAdmin, async (req, res) => {
+  try {
+    const tier = String(req.params.tier || '').toLowerCase();
+    const { dailyWithdrawalLimits, maxAssetValues, maxLeverage, isEnabled } = req.body || {};
+    const validMap = (value) => value && typeof value === 'object' && !Array.isArray(value)
+      && Object.entries(value).every(([asset, amount]) => /^[A-Z0-9]{2,10}$/.test(asset) && Number.isFinite(Number(amount)) && Number(amount) >= 0);
+    const leverage = Number(maxLeverage);
+    if (!KYC_TIERS.includes(tier) || !validMap(dailyWithdrawalLimits) || !validMap(maxAssetValues)
+      || !Number.isFinite(leverage) || leverage < 0 || leverage > 100 || typeof isEnabled !== 'boolean') {
+      return res.status(400).json({ status: 'error', message: { error: 'Tier policy values are invalid' } });
+    }
+    const { rows: [policy] } = await query(
+      `UPDATE kyc_tier_policies
+       SET daily_withdrawal_limits = $1::jsonb, max_asset_values = $2::jsonb,
+           max_leverage = $3, is_enabled = $4, policy_version = policy_version + 1,
+           updated_by = $5, updated_at = NOW()
+       WHERE tier = $6
+       RETURNING *`,
+      [JSON.stringify(dailyWithdrawalLimits), JSON.stringify(maxAssetValues), leverage, isEnabled, req.user.id, tier]
+    );
+    if (!policy) return res.status(404).json({ status: 'error', message: { error: 'Tier policy not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'compliance_tier_policy_updated', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ tier, policy_version: policy.policy_version, is_enabled: isEnabled }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: policy });
+  } catch (err) {
+    console.error('tier policy update error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update tier policy' } });
+  }
+});
+
+// Admin: AML case review; internal rules create cases but never auto-freeze accounts
+app.get('/api/v1/admin/compliance/aml-cases', auth, isAdmin, async (req, res) => {
+  try {
+    const status = req.query.status ? String(req.query.status).toUpperCase() : null;
+    const params = status ? [status] : [];
+    const where = status ? 'WHERE c.status = $1' : '';
+    const { rows } = await query(
+      `SELECT c.*, u.name AS user_name, u.email AS user_email
+       FROM aml_cases c JOIN users u ON u.id = c.user_id
+       ${where}
+       ORDER BY c.created_at DESC LIMIT 100`,
+      params
+    );
+    return res.status(200).json({ status: 'success', data: { cases: rows } });
+  } catch (err) {
+    console.error('admin AML cases error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch AML cases' } });
+  }
+});
+
+app.patch('/api/v1/admin/compliance/aml-cases/:id', auth, isAdmin, async (req, res) => {
+  try {
+    const caseId = Number(req.params.id);
+    const status = String(req.body?.status || '').toUpperCase();
+    const note = String(req.body?.resolutionNote || '').slice(0, 1000);
+    if (!Number.isSafeInteger(caseId) || caseId <= 0 || !['UNDER_REVIEW', 'CLOSED', 'ESCALATED'].includes(status)) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid case id and review status are required' } });
+    }
+    const { rows: [caseRow] } = await query(
+      `UPDATE aml_cases
+       SET status = $1, assigned_to = $2, resolution_note = $3, updated_at = NOW(),
+           closed_at = CASE WHEN $1 = 'CLOSED' THEN NOW() ELSE closed_at END
+       WHERE id = $4 RETURNING *`,
+      [status, req.user.id, note || null, caseId]
+    );
+    if (!caseRow) return res.status(404).json({ status: 'error', message: { error: 'AML case not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'aml_case_reviewed', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ case_id: caseId, status, note }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: caseRow });
+  } catch (err) {
+    console.error('admin AML case review error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to update AML case' } });
+  }
+});
+
+// Travel Rule record preparation only; this endpoint never transmits data to a third party.
+app.post('/api/v1/admin/compliance/travel-rule/:transactionId', auth, isAdmin, async (req, res) => {
+  try {
+    const transactionId = Number(req.params.transactionId);
+    const { originator, beneficiary, jurisdiction } = req.body || {};
+    if (!Number.isSafeInteger(transactionId) || transactionId <= 0
+      || !originator?.name || !originator?.address || !beneficiary?.name || !beneficiary?.address) {
+      return res.status(400).json({ status: 'error', message: { error: 'Transaction id and originator/beneficiary name and address are required' } });
+    }
+    const { rows: [transaction] } = await query(
+      'SELECT id, type, user_id, status FROM transactions WHERE id = $1',
+      [transactionId]
+    );
+    if (!transaction || !['DEPOSIT', 'WITHDRAWAL', 'TRANSFER'].includes(transaction.type)) {
+      return res.status(404).json({ status: 'error', message: { error: 'Transfer transaction not found' } });
+    }
+    const { rows: [message] } = await query(
+      `INSERT INTO travel_rule_messages
+         (transaction_id, provider, jurisdiction, status, originator, beneficiary, payload, created_by)
+       VALUES ($1, 'manual', $2, 'READY', $3::jsonb, $4::jsonb, $5::jsonb, $6)
+       ON CONFLICT (transaction_id) DO UPDATE
+       SET jurisdiction = EXCLUDED.jurisdiction, originator = EXCLUDED.originator,
+           beneficiary = EXCLUDED.beneficiary, payload = EXCLUDED.payload,
+           status = 'READY', updated_at = NOW()
+       RETURNING *`,
+      [transactionId, jurisdiction ? String(jurisdiction).toUpperCase().slice(0, 8) : null,
+        JSON.stringify(originator), JSON.stringify(beneficiary),
+        JSON.stringify({ transmission: 'DISABLED', transaction_status: transaction.status }), req.user.id]
+    );
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'travel_rule_record_prepared', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ transaction_id: transactionId, travel_rule_message_id: message.id, transmitted: false }), req.ip]
+    );
+    return res.status(201).json({ status: 'success', data: { ...message, transmission_enabled: false } });
+  } catch (err) {
+    console.error('Travel Rule preparation error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to prepare Travel Rule record' } });
+  }
+});
+
+app.get('/api/v1/admin/compliance/travel-rule', auth, isAdmin, async (_req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, transaction_id, provider, jurisdiction, status, provider_reference, created_at, updated_at
+       FROM travel_rule_messages ORDER BY created_at DESC LIMIT 100`
+    );
+    return res.status(200).json({ status: 'success', data: { messages: rows, transmission_enabled: false } });
+  } catch (err) {
+    console.error('Travel Rule list error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch Travel Rule records' } });
   }
 });
 
@@ -3931,6 +5164,20 @@ app.post('/api/v1/derivatives/positions', auth, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const { rows: [tierPolicy] } = await client.query(
+      `SELECT u.compliance_tier, p.is_enabled, p.max_leverage, p.policy_version
+       FROM users u
+       LEFT JOIN kyc_tier_policies p ON p.tier = u.compliance_tier
+       WHERE u.id = $1 FOR UPDATE OF u`,
+      [userId]
+    );
+    if (!tierPolicy?.is_enabled || Number(tierPolicy.max_leverage) < lev) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        status: 'error',
+        message: { error: 'Your compliance tier does not permit this derivatives leverage. Contact compliance support.' }
+      });
+    }
     const { rows: [acct] } = await client.query(
       `SELECT * FROM derivatives_accounts WHERE user_id = $1 FOR UPDATE`,
       [userId]
@@ -4105,90 +5352,260 @@ app.get('/api/v1/derivatives/options', auth, async (req, res) => {
   });
 });
 
-// ── Liquidity Router (Roadmap #3) ─────────────────────────────────
+// ── Smart Order Router v1 ─────────────────────────────────────────
 const liquidityRouter = new LiquidityRouter();
 const LQ_SYMBOLS = ['BTC', 'ETH', 'BNB'];
-const LIQUIDITY_PROVIDERS = [
-  { name: 'Binance Spot', type: 'cex', baseFeeRate: 0.001, liquidityDepth: 2500000, maxOrderSize: 5000000, speedScore: 0.95, riskScore: 0.12, makerRebate: 0 },
-  { name: 'Kraken Pro', type: 'cex', baseFeeRate: 0.0012, liquidityDepth: 900000, maxOrderSize: 2000000, speedScore: 0.85, riskScore: 0.18, makerRebate: 0 },
-  { name: 'Coinbase Advanced', type: 'cex', baseFeeRate: 0.004, liquidityDepth: 1200000, maxOrderSize: 3000000, speedScore: 0.9, riskScore: 0.1, makerRebate: 0 },
-  { name: 'Uniswap V3', type: 'dex', baseFeeRate: 0.003, liquidityDepth: 1800000, maxOrderSize: 4000000, speedScore: 0.65, riskScore: 0.35, makerRebate: 0 },
-  { name: 'dYdX', type: 'dex', baseFeeRate: 0.002, liquidityDepth: 700000, maxOrderSize: 1500000, speedScore: 0.75, riskScore: 0.3, makerRebate: 0.0002 },
-  { name: 'Osmosis', type: 'dex', baseFeeRate: 0.0025, liquidityDepth: 400000, maxOrderSize: 1000000, speedScore: 0.6, riskScore: 0.4, makerRebate: 0 },
-];
-for (const p of LIQUIDITY_PROVIDERS) liquidityRouter.registerProvider(p.name, p);
 
-// GET /api/v1/liquidity/providers — registered liquidity providers
+const serializeRouterOrder = (order) => ({
+  id: String(order.id),
+  client_order_id: order.client_order_id,
+  symbol: order.symbol,
+  side: order.side,
+  quantity: order.quantity,
+  status: order.status,
+  selected_venue: order.selected_venue,
+  quote_snapshot: order.quote_snapshot,
+  decision: order.decision,
+  created_at: order.created_at,
+  updated_at: order.updated_at
+});
+
+const csvValue = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+
+// GET /api/v1/liquidity/providers — venue adapter catalogue and health
 app.get('/api/v1/liquidity/providers', auth, async (_req, res) => {
   try {
-    const providers = Array.from(liquidityRouter.providers.values()).map((p) => ({
-      name: p.name,
-      type: p.type,
-      isActive: p.isActive,
-      baseFeeRate: p.baseFeeRate,
-      liquidityDepth: p.liquidityDepth,
-      maxOrderSize: p.maxOrderSize,
-      speedScore: p.speedScore,
-      riskScore: p.riskScore,
-      makerRebate: p.makerRebate,
-      lastHealthCheck: p.lastHealthCheck,
-    }));
-    res.status(200).json({ status: 'success', data: { providers } });
+    const health = await smartOrderRouter.getVenueHealth();
+    const providers = smartOrderRouter.adapters.map((adapter) => {
+      const healthInfo = health.find((item) => item.venue === adapter.name) || {};
+      return {
+        name: adapter.name,
+        type: adapter.mode,
+        isActive: Boolean(healthInfo.healthy),
+        health: healthInfo,
+        feeRate: adapter.feeRate ?? null,
+        liquidityDepth: adapter.depthUsd ?? null,
+        maxOrderSize: adapter.maxOrderUsd ?? null,
+        latencyMs: adapter.latencyMs ?? null
+      };
+    });
+    return res.status(200).json({ status: 'success', data: { providers } });
   } catch (err) {
     console.error('list liquidity providers error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to list liquidity providers' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to list liquidity providers' } });
   }
 });
 
-// POST /api/v1/liquidity/route — smart-route an order across providers
+// POST /api/v1/liquidity/route — calculate a transparent route preview only
 app.post('/api/v1/liquidity/route', auth, async (req, res) => {
   try {
-    const { symbol, side, quantity, useCase } = req.body || {};
-    const s = String(symbol || '').toUpperCase();
-    if (!LQ_SYMBOLS.includes(s)) {
-      return res.status(400).json({ status: 'error', message: { error: `Unsupported symbol. Supported: ${LQ_SYMBOLS.join(', ')}` } });
+    const { symbol, side, quantity } = req.body || {};
+    const quantityValue = String(quantity ?? '').trim();
+    if (!/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(quantityValue) || Number(quantityValue) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be positive with up to 8 decimal places' } });
     }
-    const sSide = String(side || 'BUY').toUpperCase();
-    if (!['BUY', 'SELL'].includes(sSide)) {
-      return res.status(400).json({ status: 'error', message: { error: "Side must be 'BUY' or 'SELL'" } });
-    }
-    const q = Number(quantity);
-    if (!Number.isFinite(q) || q <= 0) {
-      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be a positive number' } });
-    }
-    const result = await liquidityRouter.findOptimalRoute(s, sSide, q, useCase || 'institutional');
-    res.status(200).json({ status: 'success', data: result });
+    const decision = await smartOrderRouter.preview({ symbol, side, quantity: quantityValue });
+    await query(
+      'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
+      [req.user.id, 'LIQUIDITY_ROUTE_PREVIEW', JSON.stringify(decision), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: decision });
   } catch (err) {
-    if (String(err.message || '').startsWith('No liquidity')) {
-      return res.status(400).json({ status: 'error', message: { error: err.message } });
-    }
-    console.error('liquidity route error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to route order' } });
+    const status = err.statusCode || (String(err.message || '').startsWith('No healthy venue') ? 400 : 500);
+    if (status === 500) console.error('liquidity route preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to preview route' : err.message } });
   }
 });
 
-// POST /api/v1/liquidity/batch — batch-execute multiple orders
+// POST /api/v1/liquidity/orders — persist an idempotent route preview (does not submit a live order)
+app.post('/api/v1/liquidity/orders', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { symbol, side, quantity } = req.body || {};
+    const normalizedSymbol = String(symbol || '').trim().toUpperCase();
+    const normalizedSide = String(side || '').trim().toUpperCase();
+    const quantityValue = String(quantity ?? '').trim();
+    const clientOrderId = String(req.get('Idempotency-Key') || req.body?.clientOrderId || '').trim();
+
+    if (!clientOrderId || clientOrderId.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key or clientOrderId (max 128 characters) is required' } });
+    }
+    if (!/^(0|[1-9]\d{0,21})(\.\d{1,8})?$/.test(quantityValue) || Number(quantityValue) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Quantity must be positive with up to 8 decimal places' } });
+    }
+
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ symbol: normalizedSymbol, side: normalizedSide, quantity: quantityValue }))
+      .digest('hex');
+
+    await client.query('BEGIN');
+    const { rows: [existing] } = await client.query(
+      `SELECT * FROM router_orders
+       WHERE user_id = $1 AND client_order_id = $2
+       FOR UPDATE`,
+      [req.user.id, clientOrderId]
+    );
+
+    if (existing) {
+      if (existing.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency key was already used for a different router request' } });
+      }
+      await client.query('COMMIT');
+      return res.status(200).json({ status: 'success', data: serializeRouterOrder(existing) });
+    }
+
+    const decision = await smartOrderRouter.preview({
+      symbol: normalizedSymbol,
+      side: normalizedSide,
+      quantity: quantityValue
+    });
+
+    const { rows: insertedRows } = await client.query(
+      `INSERT INTO router_orders
+         (user_id, client_order_id, request_hash, symbol, side, quantity, status,
+          selected_venue, quote_snapshot, decision)
+       VALUES ($1, $2, $3, $4, $5, $6, 'PREVIEWED', $7, $8::jsonb, $9::jsonb)
+       ON CONFLICT (user_id, client_order_id) DO NOTHING
+       RETURNING *`,
+      [
+        req.user.id,
+        clientOrderId,
+        requestHash,
+        decision.symbol,
+        decision.side,
+        String(decision.quantity),
+        decision.selectedVenue,
+        JSON.stringify(decision.selectedQuote),
+        JSON.stringify(decision)
+      ]
+    );
+
+    let order = insertedRows[0];
+    if (!order) {
+      const { rows: [concurrentOrder] } = await client.query(
+        `SELECT * FROM router_orders
+         WHERE user_id = $1 AND client_order_id = $2
+         FOR UPDATE`,
+        [req.user.id, clientOrderId]
+      );
+      if (!concurrentOrder || concurrentOrder.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency key conflicts with another router request' } });
+      }
+      order = concurrentOrder;
+    }
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'SMART_ROUTER_PREVIEW_CREATED', $2, $3)`,
+      [req.user.id, JSON.stringify({ router_order_id: order.id, client_order_id: clientOrderId, selected_venue: decision.selectedVenue }), req.ip]
+    );
+
+    await client.query('COMMIT');
+    return res.status(insertedRows.length ? 201 : 200).json({ status: 'success', data: serializeRouterOrder(order) });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    const status = err.statusCode || (String(err.message || '').startsWith('No healthy venue') ? 503 : 500);
+    if (status === 500) console.error('create router preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to create router preview' : err.message } });
+  } finally {
+    client.release();
+  }
+});
+
+// GET /api/v1/liquidity/orders/:id — fetch only the authenticated user's router order
+app.get('/api/v1/liquidity/orders/:id', auth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid router order id' } });
+    }
+    const { rows: [order] } = await query(
+      'SELECT * FROM router_orders WHERE id = $1 AND user_id = $2',
+      [id, req.user.id]
+    );
+    if (!order) return res.status(404).json({ status: 'error', message: { error: 'Router order not found' } });
+    return res.status(200).json({ status: 'success', data: serializeRouterOrder(order) });
+  } catch (err) {
+    console.error('fetch router order error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch router order' } });
+  }
+});
+
+// GET /api/v1/liquidity/orders/:id/report — JSON or CSV route decision report
+app.get('/api/v1/liquidity/orders/:id/report', auth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid router order id' } });
+    }
+    const { rows: [order] } = await query(
+      'SELECT * FROM router_orders WHERE id = $1 AND user_id = $2',
+      [id, req.user.id]
+    );
+    if (!order) return res.status(404).json({ status: 'error', message: { error: 'Router order not found' } });
+
+    const report = serializeRouterOrder(order);
+    if (String(req.query.format || '').toLowerCase() === 'csv') {
+      const quotes = [order.decision?.selectedQuote, ...(order.decision?.alternatives || []), ...(order.decision?.excludedVenues || [])].filter(Boolean);
+      const headers = ['venue', 'mode', 'eligible', 'rank', 'price', 'fee', 'totalCost', 'netProceeds', 'quoteAgeMs', 'selected', 'exclusionReason', 'reason'];
+      const rows = quotes.map((quote) => headers.map((header) => csvValue(quote[header])).join(','));
+      return res
+        .set('Content-Type', 'text/csv; charset=utf-8')
+        .set('Content-Disposition', `attachment; filename="router-order-${id}-report.csv"`)
+        .status(200)
+        .send([headers.join(','), ...rows].join('\n'));
+    }
+    return res.status(200).json({ status: 'success', data: { order: report, decision: order.decision } });
+  } catch (err) {
+    console.error('router report error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to generate router report' } });
+  }
+});
+
+// POST /api/v1/liquidity/batch — create route previews for a batch (no execution)
 app.post('/api/v1/liquidity/batch', auth, async (req, res) => {
   try {
     const { orders } = req.body || {};
     if (!Array.isArray(orders) || orders.length === 0 || orders.length > 20) {
       return res.status(400).json({ status: 'error', message: { error: 'orders must be a non-empty array of at most 20 entries' } });
     }
-    for (const o of orders) {
-      const s = String(o?.symbol || '').toUpperCase();
-      if (!LQ_SYMBOLS.includes(s) || !Number.isFinite(Number(o?.quantity)) || Number(o?.quantity) <= 0) {
-        return res.status(400).json({ status: 'error', message: { error: 'Each order needs a supported symbol and a positive quantity' } });
-      }
+
+    const results = {};
+    for (const order of orders) {
+      const symbol = String(order?.symbol || '').trim().toUpperCase();
+      const side = String(order?.side || '').trim().toUpperCase();
+      const decision = await smartOrderRouter.preview({ symbol, side, quantity: String(order?.quantity ?? '') });
+      if (!results[symbol]) results[symbol] = { route: decision, individualOrders: [] };
+      results[symbol].individualOrders.push({
+        ...order,
+        status: 'PREVIEWED',
+        executedQuantity: 0,
+        selectedVenue: decision.selectedVenue,
+        estimatedPrice: decision.selectedQuote.price
+      });
     }
-    const result = await liquidityRouter.batchExecute(orders);
+
+    const batchId = `BATCH_PREVIEW_${crypto.randomUUID()}`;
     await query(
       'INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)',
-      [req.user.id, 'liquidity_batch', JSON.stringify({ batchId: result.batchId, totalOrders: result.totalOrders }), req.ip]
+      [req.user.id, 'LIQUIDITY_BATCH_PREVIEW', JSON.stringify({ batchId, totalOrders: orders.length, symbols: Object.keys(results) }), req.ip]
     );
-    res.status(201).json({ status: 'success', data: result });
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        batchId,
+        symbols: Object.keys(results),
+        totalOrders: orders.length,
+        results,
+        metadata: { executionMode: 'PREVIEW_ONLY', liveExecutionEnabled: false }
+      }
+    });
   } catch (err) {
-    console.error('liquidity batch error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to execute batch orders' } });
+    const status = err.statusCode || 400;
+    console.error('liquidity batch preview error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: err.message } });
   }
 });
 
@@ -4223,11 +5640,11 @@ app.get('/api/v1/liquidity/risk', auth, async (req, res) => {
 // GET /api/v1/liquidity/health — provider health check
 app.get('/api/v1/liquidity/health', auth, async (_req, res) => {
   try {
-    const results = await liquidityRouter.healthCheck();
-    res.status(200).json({ status: 'success', data: { health: results } });
+    const health = await smartOrderRouter.getVenueHealth();
+    return res.status(200).json({ status: 'success', data: { health } });
   } catch (err) {
     console.error('liquidity health error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to check provider health' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to check provider health' } });
   }
 });
 
@@ -4653,33 +6070,65 @@ app.get('/api/v1/deposits', auth, async (req, res) => {
   }
 });
 
-// POST /api/v1/deposits — submit a new deposit (create pending transaction record)
+// POST /api/v1/deposits — create an idempotent pending deposit record
 app.post('/api/v1/deposits', auth, async (req, res) => {
   try {
     const userId = req.user.id;
     const { coin, amount, address } = req.body;
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
+    const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
 
-    if (!coin || !amount || amount <= 0) {
+    if (
+      !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
+      || !/^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(amountValue)
+      || !isPositiveDecimalAmount(amountValue)
+    ) {
       return res.status(400).json({
         status: 'error',
-        message: { error: 'coin and positive amount are required' },
+        message: { error: 'A valid coin and positive amount with up to 8 decimal places are required' },
       });
     }
+    if (idempotencyKey && idempotencyKey.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key must be at most 128 characters' } });
+    }
 
-    const { rows } = await query(
-      `INSERT INTO transactions (user_id, coin, amount, address, status)
-       VALUES ($1,$2,$3,'pending', $4)
-       RETURNING id, user_id, coin, amount, address, status, created_at`,
-      [userId, coin, amount, address || null]
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ coin: normalizedCoin, amount: amountValue, address: address || null }))
+      .digest('hex');
+
+    let { rows } = await query(
+      `INSERT INTO transactions
+         (user_id, type, coin, amount, address, status, idempotency_key, request_hash)
+       VALUES ($1, 'DEPOSIT', $2, $3, $4, 'PENDING', $5, $6)
+       ON CONFLICT (user_id, type, idempotency_key)
+         WHERE idempotency_key IS NOT NULL DO NOTHING
+       RETURNING id, user_id, coin, amount, address, status, created_at, request_hash`,
+      [userId, normalizedCoin, amountValue, address || null, idempotencyKey, requestHash]
     );
 
-    res.status(200).json({
+    let deposit = rows[0];
+    if (!deposit && idempotencyKey) {
+      const existing = await query(
+        `SELECT id, user_id, coin, amount, address, status, available_at, withdrawal_policy_snapshot, created_at, request_hash
+         FROM transactions
+         WHERE user_id = $1 AND type = 'DEPOSIT' AND idempotency_key = $2`,
+        [userId, idempotencyKey]
+      );
+      deposit = existing.rows[0];
+      if (deposit && deposit.request_hash !== requestHash) {
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency-Key was already used for a different deposit request' } });
+      }
+    }
+    if (!deposit) throw new Error('Unable to create deposit request');
+
+    return res.status(201).json({
       status: 'success',
-      data: { id: rows[0].id, coin: rows[0].coin, amount: rows[0].amount, status: rows[0].status, created_at: rows[0].created_at },
+      data: { id: deposit.id, coin: deposit.coin, amount: deposit.amount, status: deposit.status, created_at: deposit.created_at },
     });
   } catch (err) {
     console.error('create deposit error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create deposit record' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create deposit record' } });
   }
 });
 
@@ -4689,7 +6138,7 @@ app.get('/api/v1/withdrawals', auth, async (req, res) => {
     const userId = req.user.id;
     let { coin, status: statusQuery } = req.query;
 
-    let q = `SELECT id, coin, amount, fee, address, txid, status, created_at FROM transactions WHERE user_id = $1 AND type = 'WITHDRAWAL'`;
+    let q = `SELECT id, coin, amount, fee, address, txid, status, available_at, withdrawal_policy_snapshot, created_at FROM transactions WHERE user_id = $1 AND type = 'WITHDRAWAL'`;
     const params = [userId];
 
     if (coin) {
@@ -4715,146 +6164,403 @@ app.get('/api/v1/withdrawals', auth, async (req, res) => {
   }
 });
 
-// POST /api/v1/withdrawals — submit a withdrawal request
+// POST /api/v1/withdrawals — reserve wallet funds and create a pending request
 app.post('/api/v1/withdrawals', auth, async (req, res) => {
+  const client = await pool.connect();
   try {
     const userId = req.user.id;
     const { coin, amount, address } = req.body;
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const amountValue = String(amount ?? '').trim();
+    const idempotencyKey = String(req.get('Idempotency-Key') || '').trim() || null;
+    const profile = await ensureCustodyProfile(Number(userId));
+    const destination = typeof address === 'string' ? address.trim() : '';
+    const allowlist = Array.isArray(profile.withdrawal_allowlist) ? profile.withdrawal_allowlist : [];
+    if (allowlist.length > 0 && !allowlist.includes(destination)) {
+      return res.status(403).json({ status: 'error', message: { error: 'Destination is not in your custody withdrawal allowlist' } });
+    }
+    const availableAt = new Date(Date.now() + Number(profile.timelock_seconds || 0) * 1000);
+    const policySnapshot = {
+      custody_stage: profile.stage,
+      policy_version: profile.policy_version,
+      allowlist_enforced: allowlist.length > 0,
+      timelock_seconds: Number(profile.timelock_seconds || 0),
+      available_at: availableAt.toISOString()
+    };
 
-    if (!coin || !amount || amount <= 0) {
+    if (
+      !/^[A-Z0-9]{2,10}$/.test(normalizedCoin)
+      || !/^(0|[1-9]\d{0,19})(\.\d{1,8})?$/.test(amountValue)
+      || !isPositiveDecimalAmount(amountValue)
+    ) {
       return res.status(400).json({
         status: 'error',
-        message: { error: 'coin and positive amount are required' },
+        message: { error: 'A valid coin and positive amount with up to 8 decimal places are required' },
       });
     }
-
-    if (!address) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'address is required' },
-      });
+    if (typeof address !== 'string' || !address.trim() || address.trim().length > 160 || /\s/.test(address.trim())) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid withdrawal address is required' } });
+    }
+    if (idempotencyKey && idempotencyKey.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'Idempotency-Key must be at most 128 characters' } });
     }
 
-    // Mock withdrawal: create pending record
-    const { rows } = await query(
-      `INSERT INTO transactions (user_id, coin, amount, address, status)
-       VALUES ($1,$2,$3,$4,'pending')
-       RETURNING id, user_id, coin, amount, address, status, created_at`,
-      [userId, coin, amount, address]
+    const requestHash = crypto.createHash('sha256')
+      .update(JSON.stringify({ coin: normalizedCoin, amount: amountValue, address: address.trim() }))
+      .digest('hex');
+
+    await client.query('BEGIN');
+
+    const { rows: [compliancePolicy] } = await client.query(
+      `SELECT u.compliance_tier, p.daily_withdrawal_limits, p.is_enabled, p.policy_version
+       FROM users u
+       LEFT JOIN kyc_tier_policies p ON p.tier = u.compliance_tier
+       WHERE u.id = $1 FOR UPDATE OF u`,
+      [userId]
+    );
+    if (!compliancePolicy?.is_enabled) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', message: { error: 'Your compliance tier is not enabled for withdrawals. Complete KYC and contact support.' } });
+    }
+    const dailyLimit = Number(compliancePolicy.daily_withdrawal_limits?.[normalizedCoin] || 0);
+    if (!Number.isFinite(dailyLimit) || dailyLimit <= 0) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', message: { error: `Withdrawals are not enabled for ${normalizedCoin} on your compliance tier` } });
+    }
+    const { rows: [usage] } = await client.query(
+      `SELECT COALESCE(SUM(amount), 0)::numeric + $3::numeric > $4::numeric AS exceeds_limit
+       FROM transactions
+       WHERE user_id = $1 AND coin = $2 AND type = 'WITHDRAWAL'
+         AND status IN ('PENDING', 'COMPLETED')
+         AND created_at >= NOW() - INTERVAL '24 hours'`,
+      [userId, normalizedCoin, amountValue, dailyLimit]
+    );
+    if (usage.exceeds_limit) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', message: { error: 'Daily withdrawal limit exceeded for this asset' } });
+    }
+    policySnapshot.compliance_tier = compliancePolicy.compliance_tier;
+    policySnapshot.compliance_policy_version = compliancePolicy.policy_version;
+
+    const { rows: insertedRows } = await client.query(
+      `INSERT INTO transactions
+         (user_id, type, coin, amount, address, status, idempotency_key, request_hash, metadata, available_at, withdrawal_policy_snapshot)
+       VALUES ($1, 'WITHDRAWAL', $2, $3, $4, 'PENDING', $5, $6, $7::jsonb, $8, $9::jsonb)
+       ON CONFLICT (user_id, type, idempotency_key)
+         WHERE idempotency_key IS NOT NULL DO NOTHING
+       RETURNING id, user_id, coin, amount, address, status, available_at, withdrawal_policy_snapshot, created_at`,
+      [userId, normalizedCoin, amountValue, address.trim(), idempotencyKey, requestHash, JSON.stringify({ funds_reserved: true, custody_policy_version: profile.policy_version, compliance_tier: compliancePolicy.compliance_tier, compliance_policy_version: compliancePolicy.policy_version }), availableAt, JSON.stringify(policySnapshot)]
     );
 
-    res.status(200).json({
+    let withdrawal = insertedRows[0];
+    if (!withdrawal && idempotencyKey) {
+      const { rows: [existing] } = await client.query(
+        `SELECT id, user_id, coin, amount, address, status, available_at, withdrawal_policy_snapshot, created_at, request_hash
+         FROM transactions
+         WHERE user_id = $1 AND type = 'WITHDRAWAL' AND idempotency_key = $2
+         FOR UPDATE`,
+        [userId, idempotencyKey]
+      );
+      if (existing && existing.request_hash !== requestHash) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ status: 'error', message: { error: 'Idempotency-Key was already used for a different withdrawal request' } });
+      }
+      withdrawal = existing;
+      await client.query('COMMIT');
+      if (!withdrawal) throw new Error('Unable to create withdrawal request');
+      return res.status(200).json({
+        status: 'success',
+        data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, available_at: withdrawal.available_at, withdrawal_policy_snapshot: withdrawal.withdrawal_policy_snapshot, created_at: withdrawal.created_at },
+      });
+    }
+
+    const { rows: [wallet] } = await client.query(
+      `SELECT *, COALESCE((balances->>$2)::numeric, 0)::text AS asset_balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
+      [userId, normalizedCoin]
+    );
+    if (!wallet) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Wallet not found' } });
+    }
+
+    const userLedgerAccount = await ensureUserLedgerAccount(client, {
+      userId,
+      assetCode: normalizedCoin,
+      openingBalance: String(wallet.asset_balance ?? '0'),
+      createdBy: userId
+    });
+    const withdrawalClearingAccount = await ensureLedgerAccount(client, {
+      accountCode: 'platform:withdrawal-clearing',
+      assetCode: normalizedCoin,
+      accountType: 'CLEARING',
+      metadata: { accountPurpose: 'pending-withdrawal-reservations' }
+    });
+
+    const { rows: updatedWallets } = await client.query(
+      `UPDATE wallets
+       SET balances = jsonb_set(
+         COALESCE(balances, '{}'::jsonb),
+         ARRAY[$2],
+         to_jsonb(COALESCE(NULLIF(balances->>$2, '')::numeric, 0) - $3::numeric),
+         TRUE
+       ),
+       updated_at = NOW()
+       WHERE user_id = $1
+         AND COALESCE(NULLIF(balances->>$2, '')::numeric, 0) >= $3::numeric
+       RETURNING id`,
+      [userId, normalizedCoin, amountValue]
+    );
+    if (!updatedWallets.length) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: 'Insufficient available balance' } });
+    }
+
+    await postLedgerTransactionInTransaction(client, {
+      transactionRef: `withdrawal-reserve:${withdrawal.id}`,
+      transactionType: 'WITHDRAWAL_RESERVE',
+      scope: `ledger:withdrawal-reserve:${userId}`,
+      idempotencyKey: `withdrawal:${withdrawal.id}`,
+      description: 'Reserve customer wallet funds for a withdrawal request',
+      createdBy: userId,
+      metadata: { withdrawalId: withdrawal.id, userId, assetCode: normalizedCoin },
+      entries: [
+        { accountId: userLedgerAccount.id, side: 'DEBIT', assetCode: normalizedCoin, amount: amountValue },
+        { accountId: withdrawalClearingAccount.id, side: 'CREDIT', assetCode: normalizedCoin, amount: amountValue }
+      ]
+    });
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, created_at)
+       VALUES ($1, 'WITHDRAWAL_RESERVED', $2, NOW())`,
+      [userId, JSON.stringify({ withdrawal_id: withdrawal.id, coin: normalizedCoin, amount: amountValue, available_at: availableAt.toISOString(), policy_version: profile.policy_version, allowlist_enforced: allowlist.length > 0, compliance_tier: compliancePolicy.compliance_tier, compliance_policy_version: compliancePolicy.policy_version })]
+    );
+
+    await client.query('COMMIT');
+    return res.status(201).json({
       status: 'success',
-      data: { id: rows[0].id, coin: rows[0].coin, amount: rows[0].amount, address: rows[0].address, status: rows[0].status, created_at: rows[0].created_at },
+      data: { id: withdrawal.id, coin: withdrawal.coin, amount: withdrawal.amount, address: withdrawal.address, status: withdrawal.status, available_at: withdrawal.available_at, withdrawal_policy_snapshot: withdrawal.withdrawal_policy_snapshot, created_at: withdrawal.created_at },
     });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('create withdrawal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create withdrawal record' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create withdrawal record' } });
+  } finally {
+    client.release();
   }
 });
 
 // ── API Key Management endpoints ──────────────────────────────────
 // POST /api/v1/api-keys — create a new API key
+const API_KEY_SCOPES = ['account:read', 'orders:read', 'orders:preview', 'fix:read'];
+
+const createInstitutionalApiKeySecret = () => {
+  const keyId = `ngc_${crypto.randomBytes(12).toString('hex')}`;
+  const secret = `ngc_secret_${crypto.randomBytes(32).toString('hex')}`;
+  return { keyId, secret, secretHash: crypto.createHash('sha256').update(secret).digest('hex'), secretPrefix: secret.slice(0, 18) };
+};
+
+// POST /api/v1/api-keys — create a key; the raw secret is returned only once
 app.post('/api/v1/api-keys', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { name, ip_whitelist = [], permissions = ['read'] } = req.body;
+    const name = String(req.body?.name || '').trim();
+    const ipWhitelist = req.body?.ip_whitelist === undefined ? [] : req.body.ip_whitelist;
+    const permissions = req.body?.permissions === undefined ? ['account:read', 'orders:read'] : req.body.permissions;
+    const rateLimit = Number(req.body?.rate_limit_per_minute ?? 60);
+    const expiresAt = req.body?.expires_at ? new Date(req.body.expires_at) : null;
 
-    if (!name) {
-      return res.status(400).json({
-        status: 'error',
-        message: { error: 'name is required' },
-      });
+    if (!name || name.length > 100) {
+      return res.status(400).json({ status: 'error', message: { error: 'Name must contain 1-100 characters' } });
+    }
+    if (!Array.isArray(ipWhitelist) || ipWhitelist.length > 20 || ipWhitelist.some((ip) => typeof ip !== 'string' || net.isIP(ip) === 0)) {
+      return res.status(400).json({ status: 'error', message: { error: 'IP allowlist must contain up to 20 valid IP addresses' } });
+    }
+    if (!Array.isArray(permissions) || !permissions.length || permissions.some((scope) => !API_KEY_SCOPES.includes(scope))) {
+      return res.status(400).json({ status: 'error', message: { error: `Permissions must be selected from: ${API_KEY_SCOPES.join(', ')}` } });
+    }
+    if (!Number.isSafeInteger(rateLimit) || rateLimit < 1 || rateLimit > 10000) {
+      return res.status(400).json({ status: 'error', message: { error: 'Rate limit must be between 1 and 10000 requests per minute' } });
+    }
+    if (expiresAt && (Number.isNaN(expiresAt.getTime()) || expiresAt <= new Date())) {
+      return res.status(400).json({ status: 'error', message: { error: 'Expiry must be a valid future date' } });
     }
 
-    // Generate API key pair
-    const keyId = crypto.randomBytes(32).toString('hex');
-    const secretKey = crypto.randomBytes(64).toString('hex');
-
-    // Store API key
+    const generated = createInstitutionalApiKeySecret();
     const { rows: [apiKey] } = await query(
-      `INSERT INTO api_keys (user_id, key_id, secret_key, name, ip_whitelist, permissions)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, key_id, name, ip_whitelist, permissions, is_active, created_at`,
-      [userId, keyId, secretKey, name, ip_whitelist, permissions]
+      `INSERT INTO api_keys
+         (user_id, key_id, secret_key, secret_key_hash, secret_prefix, name, ip_whitelist,
+          permissions, rate_limit_per_minute, expires_at)
+       VALUES ($1, $2, NULL, $3, $4, $5, $6, $7::jsonb, $8, $9)
+       RETURNING id, key_id, secret_prefix, name, ip_whitelist, permissions,
+                 rate_limit_per_minute, expires_at, created_at`,
+      [
+        req.user.id,
+        generated.keyId,
+        generated.secretHash,
+        generated.secretPrefix,
+        name,
+        ipWhitelist,
+        JSON.stringify([...new Set(permissions)]),
+        rateLimit,
+        expiresAt
+      ]
     );
-
-    // Only return key_id and secret_key once
-    res.status(201).json({
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'INSTITUTIONAL_API_KEY_CREATED', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ api_key_id: apiKey.id, key_id: apiKey.key_id, permissions: apiKey.permissions }), req.ip]
+    );
+    return res.status(201).json({
       status: 'success',
-      data: {
-        key_id: apiKey.key_id,
-        secret_key: secretKey,
-        name: apiKey.name,
-        permissions: apiKey.permissions,
-        created_at: apiKey.created_at,
-      },
+      data: { ...apiKey, secret_key: generated.secret, warning: 'Copy this secret now. It cannot be retrieved again.' }
     });
   } catch (err) {
     console.error('create API key error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create API key' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create API key' } });
   }
 });
 
-// GET /api/v1/api-keys — list user's API keys
+// GET /api/v1/api-keys — list user's keys without secrets
 app.get('/api/v1/api-keys', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
     const { rows } = await query(
-      `SELECT id, key_id, name, ip_whitelist, permissions, last_used, is_active, created_at
-       FROM api_keys
-       WHERE user_id = $1
-       ORDER BY created_at DESC`,
-      [userId]
+      `SELECT id, key_id, secret_prefix, name, ip_whitelist, permissions, last_used,
+              last_used_ip, is_active, expires_at, revoked_at, last_rotated_at,
+              rate_limit_per_minute, (secret_key_hash IS NULL) AS requires_rotation, created_at
+       FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC`,
+      [req.user.id]
     );
-
-    // Remove secret key from response
-    const safeKeys = rows.map(key => ({
-      id: key.id,
-      key_id: key.key_id,
-      name: key.name,
-      ip_whitelist: key.ip_whitelist,
-      permissions: key.permissions,
-      last_used: key.last_used,
-      is_active: key.is_active,
-      created_at: key.created_at,
-    }));
-
-    res.status(200).json({
-      status: 'success',
-      data: { api_keys: safeKeys },
-    });
+    return res.status(200).json({ status: 'success', data: { api_keys: rows } });
   } catch (err) {
     console.error('list API keys error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to fetch API keys' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch API keys' } });
   }
 });
 
-// DELETE /api/v1/api-keys/:id — delete an API key
-app.delete('/api/v1/api-keys/:id', auth, async (req, res) => {
+// POST /api/v1/api-keys/:id/rotate — revoke the previous secret immediately
+app.post('/api/v1/api-keys/:id/rotate', auth, async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { id } = req.params;
-
+    const keyId = Number(req.params.id);
+    const generated = createInstitutionalApiKeySecret();
     const { rows: [apiKey] } = await query(
-      `SELECT id FROM api_keys WHERE id = $1 AND user_id = $2`,
-      [id, userId]
+      `UPDATE api_keys
+       SET secret_key = NULL, secret_key_hash = $1, secret_prefix = $2,
+           last_rotated_at = NOW(), is_active = TRUE, revoked_at = NULL
+       WHERE id = $3 AND user_id = $4
+       RETURNING id, key_id, name, permissions, secret_prefix, last_rotated_at`,
+      [generated.secretHash, generated.secretPrefix, keyId, req.user.id]
     );
-
-    if (!apiKey) {
-      return res.status(404).json({ status: 'error', message: { error: 'API key not found' } });
-    }
-
-    await query(`DELETE FROM api_keys WHERE id = $1`, [id]);
-
-    res.status(200).json({
+    if (!apiKey) return res.status(404).json({ status: 'error', message: { error: 'API key not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'INSTITUTIONAL_API_KEY_ROTATED', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ api_key_id: keyId, key_id: apiKey.key_id }), req.ip]
+    );
+    return res.status(200).json({
       status: 'success',
-      data: { id, deleted: true },
+      data: { ...apiKey, secret_key: generated.secret, warning: 'Copy this secret now. The previous secret is invalid.' }
     });
   } catch (err) {
-    console.error('delete API key error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to delete API key' } });
+    console.error('rotate API key error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to rotate API key' } });
   }
+});
+
+// DELETE /api/v1/api-keys/:id — revoke instead of deleting audit history
+app.delete('/api/v1/api-keys/:id', auth, async (req, res) => {
+  try {
+    const keyId = Number(req.params.id);
+    const { rows: [apiKey] } = await query(
+      `UPDATE api_keys SET is_active = FALSE, revoked_at = NOW()
+       WHERE id = $1 AND user_id = $2 AND is_active = TRUE
+       RETURNING id, key_id, revoked_at`,
+      [keyId, req.user.id]
+    );
+    if (!apiKey) return res.status(404).json({ status: 'error', message: { error: 'Active API key not found' } });
+    await query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'INSTITUTIONAL_API_KEY_REVOKED', $2::json, $3)`,
+      [req.user.id, JSON.stringify({ api_key_id: keyId, key_id: apiKey.key_id }), req.ip]
+    );
+    return res.status(200).json({ status: 'success', data: { ...apiKey, revoked: true } });
+  } catch (err) {
+    console.error('revoke API key error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to revoke API key' } });
+  }
+});
+
+// API-key protected institutional read and preview endpoints. No live order route is exposed.
+app.get('/api/v1/institutional/api/account', apiKeyAuth, requireApiKeyPermission('account:read'), async (req, res) => {
+  try {
+    const { rows: [user] } = await query(
+      `SELECT id, name, email, kyc_level, created_at FROM users WHERE id = $1`,
+      [req.apiKey.userId]
+    );
+    if (!user) return res.status(404).json({ status: 'error', message: { error: 'API key owner not found' } });
+    return res.status(200).json({ status: 'success', data: { user, api_key_id: req.apiKey.keyId } });
+  } catch (err) {
+    console.error('institutional API account error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch institutional account' } });
+  }
+});
+
+app.get('/api/v1/institutional/api/orders', apiKeyAuth, requireApiKeyPermission('orders:read'), async (req, res) => {
+  try {
+    const { rows } = await query(
+      `SELECT id, symbol, side, order_type, price, original_quantity, filled_quantity,
+              average_price, status, created_at, updated_at
+       FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+      [req.apiKey.userId]
+    );
+    return res.status(200).json({ status: 'success', data: { orders: rows } });
+  } catch (err) {
+    console.error('institutional API orders error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to fetch institutional orders' } });
+  }
+});
+
+app.post('/api/v1/institutional/api/orders/preview', apiKeyAuth, requireApiKeyPermission('orders:preview'), async (req, res) => {
+  try {
+    const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+    const side = String(req.body?.side || '').trim().toUpperCase();
+    const quantity = Number(req.body?.quantity);
+    const price = Number(req.body?.price);
+    if (!/^[A-Z0-9._/-]{2,20}$/.test(symbol) || !['BUY', 'SELL'].includes(side)
+      || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(price) || price <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Valid symbol, side, positive quantity and price are required' } });
+    }
+    const notional = quantity * price;
+    if (!Number.isFinite(notional) || notional > 1000000) {
+      return res.status(400).json({ status: 'error', message: { error: 'Preview notional exceeds the institutional API limit' } });
+    }
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        symbol, side, quantity, price,
+        estimated_notional: Number(notional.toFixed(8)),
+        requires_separate_authorization: true,
+        execution_enabled: false,
+        message: 'Preview only. No exchange order was submitted.'
+      }
+    });
+  } catch (err) {
+    console.error('institutional API order preview error:', err.message);
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to preview institutional order' } });
+  }
+});
+
+app.get('/api/v1/institutional/fix/conformance', apiKeyAuth, requireApiKeyPermission('fix:read'), async (_req, res) => {
+  return res.status(200).json({
+    status: 'success',
+    data: {
+      protocol: 'FIX.4.4',
+      profile_version: '1.0',
+      production_session_enabled: false,
+      supported_message_types: ['A', '0', '1', 'D', 'F', '8'],
+      required_sessions: ['Logon', 'Heartbeat', 'TestRequest', 'Logout'],
+      order_flow: ['NewOrderSingle', 'ExecutionReport', 'OrderCancelRequest'],
+      limitations: ['No production FIX engine is enabled.', 'This endpoint publishes the conformance profile only.']
+    }
+  });
 });
 
 // ── API Key authentication middleware (already defined above)
@@ -5341,8 +7047,12 @@ app.get('/api/v1/multisig/vaults/:id', auth, async (req, res) => {
     const vaultId = Number(req.params.id);
 
     const { rows: [vault] } = await query(
-      `SELECT * FROM multi_sig_vaults WHERE id = $1`,
-      [vaultId]
+      `SELECT v.* FROM multi_sig_vaults v
+       WHERE v.id = $1
+         AND (v.owner_id = $2 OR EXISTS (
+           SELECT 1 FROM multi_sig_signers s WHERE s.vault_id = v.id AND s.user_id = $2
+         ))`,
+      [vaultId, userId]
     );
     if (!vault) {
       return res.status(404).json({ status: 'error', message: { error: 'Vault not found' } });
@@ -5377,11 +7087,11 @@ app.get('/api/v1/multisig/proposals', auth, async (req, res) => {
       `SELECT p.* FROM multi_sig_proposals p
        WHERE p.initiator_id = $1
           OR EXISTS (
-            SELECT 1 FROM jsonb_array_elements_text(p.signatures) s
-            WHERE s = $1::text
+            SELECT 1 FROM multi_sig_signers s
+            WHERE s.vault_id = p.vault_id AND s.user_id = $1
           )
        ORDER BY p.created_at DESC LIMIT 50`,
-      [userId, userId]
+      [userId]
     );
     res.status(200).json({ status: 'success', data: rows });
   } catch (err) {
@@ -5390,195 +7100,251 @@ app.get('/api/v1/multisig/proposals', auth, async (req, res) => {
   }
 });
 
-// POST /api/v1/multisig/proposals — new custody proposal (any signer)
-// { vaultId, coin, amount, destination, description }
+// POST /api/v1/multisig/proposals — create an immutable approval proposal
 app.post('/api/v1/multisig/proposals', auth, async (req, res) => {
+  const client = await pool.connect();
   try {
-    const userId = req.user.id;
+    const userId = Number(req.user.id);
     const { vaultId, coin, amount, destination, description } = req.body;
     const vid = Number(vaultId);
-    const amt = Number(amount);
+    const amountValue = String(amount ?? '').trim();
+    const normalizedCoin = String(coin || '').trim().toUpperCase();
+    const normalizedDestination = typeof destination === 'string' ? destination.trim() : '';
+    const normalizedDescription = typeof description === 'string' ? description.trim() : '';
 
-    if (!Number.isInteger(vid) || vid <= 0 || !Number.isFinite(amt) || amt <= 0) {
-      return res.status(400).json({ status: 'error', message: { error: 'vaultId and positive amount required' } });
+    if (!Number.isSafeInteger(vid) || vid <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'A valid vaultId is required' } });
     }
-
-    const normalizedCoin = String(coin || '').toUpperCase();
+    if (!/^(0|[1-9]\d{0,9})(\.\d{1,8})?$/.test(amountValue) || Number(amountValue) <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Amount must be positive with up to 8 decimal places and fit the custody amount limit' } });
+    }
     if (!MULTISIG_COINS.includes(normalizedCoin)) {
       return res.status(400).json({ status: 'error', message: { error: `Unsupported coin. Supported: ${MULTISIG_COINS.join(', ')}` } });
     }
+    if (!normalizedDestination || normalizedDestination.length > 128) {
+      return res.status(400).json({ status: 'error', message: { error: 'A destination of 1-128 characters is required' } });
+    }
+    if (normalizedDescription.length > 255) {
+      return res.status(400).json({ status: 'error', message: { error: 'Description must be at most 255 characters' } });
+    }
 
-    const { rows: [vault] } = await query('SELECT * FROM multi_sig_vaults WHERE id = $1 AND status = $2', [vid, 'active']);
+    await client.query('BEGIN');
+    const { rows: [vault] } = await client.query(
+      'SELECT * FROM multi_sig_vaults WHERE id = $1 AND status = $2 FOR UPDATE',
+      [vid, 'active']
+    );
     if (!vault) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ status: 'error', message: { error: 'Active vault not found' } });
     }
 
-    const { rows: [isSigner] } = await query(
-      `SELECT 1 FROM multi_sig_signers WHERE vault_id = $1 AND user_id = $2`,
+    const { rows: [isSigner] } = await client.query(
+      'SELECT 1 FROM multi_sig_signers WHERE vault_id = $1 AND user_id = $2',
       [vid, userId]
     );
     if (!isSigner) {
+      await client.query('ROLLBACK');
       return res.status(403).json({ status: 'error', message: { error: 'You are not a signer of this vault' } });
     }
 
+    const payloadSnapshot = {
+      vaultId: vid,
+      ownerId: Number(vault.owner_id),
+      initiatorId: userId,
+      coin: normalizedCoin,
+      amount: amountValue,
+      destination: normalizedDestination,
+      description: normalizedDescription
+    };
+    const payloadHash = crypto.createHash('sha256').update(JSON.stringify(payloadSnapshot)).digest('hex');
     const signatures = JSON.stringify([String(userId)]);
-    const { rows: [proposal] } = await query(
+    const thresholdMet = Number(vault.threshold) <= 1;
+    const initialStatus = thresholdMet ? 'ready' : 'pending';
+
+    const { rows: [proposal] } = await client.query(
       `INSERT INTO multi_sig_proposals
-         (vault_id, initiator_id, coin, amount, destination, description, status, signatures, signed_count)
-       VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7::jsonb, 1)
+         (vault_id, initiator_id, coin, amount, destination, description, status,
+          signatures, signed_count, payload_hash, payload_snapshot, ready_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 1, $9, $10::jsonb,
+               CASE WHEN $7 = 'ready' THEN NOW() ELSE NULL END)
        RETURNING *`,
-      [vid, userId, normalizedCoin, amt.toFixed(8), destination || null, description || null, signatures]
+      [
+        vid, userId, normalizedCoin, amountValue, normalizedDestination,
+        normalizedDescription || null, initialStatus, signatures,
+        payloadHash, JSON.stringify(payloadSnapshot)
+      ]
     );
 
-    // Initiator's own signature may satisfy threshold immediately
-    let status = 'pending';
-    if (Number(vault.threshold) <= 1) {
-      status = 'executed';
-      await query(`UPDATE multi_sig_proposals SET status = $1, executed_at = NOW(), updated_at = NOW() WHERE id = $2`, [status, proposal.id]);
-    }
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'MULTISIG_PROPOSAL_CREATED', $2, $3)`,
+      [userId, JSON.stringify({ proposal_id: proposal.id, vault_id: vid, payload_hash: payloadHash, status: initialStatus }), req.ip]
+    );
 
-    res.status(201).json({ status: 'success', data: { ...proposal, status } });
+    await client.query('COMMIT');
+    return res.status(201).json({
+      status: 'success',
+      data: {
+        ...proposal,
+        ready: thresholdMet,
+        executed: false,
+        executionRequired: true
+      }
+    });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('Create multisig proposal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to create proposal' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to create proposal' } });
+  } finally {
+    client.release();
   }
 });
 
-// POST /api/v1/multisig/proposals/:id/sign — co-sign (any signer, once each)
+// POST /api/v1/multisig/proposals/:id/sign — record an authenticated signer approval
 app.post('/api/v1/multisig/proposals/:id/sign', auth, async (req, res) => {
+  const userId = Number(req.user.id);
+  const proposalId = Number(req.params.id);
+  const client = await pool.connect();
+
   try {
-    const userId = req.user.id;
-    const proposalId = Number(req.params.id);
-
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-
-      const { rows: [proposal] } = await client.query(
-        `SELECT p.* FROM multi_sig_proposals p WHERE p.id = $1 FOR UPDATE`,
-        [proposalId]
-      );
-      if (!proposal) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ status: 'error', message: { error: 'Proposal not found' } });
-      }
-      if (proposal.status !== 'pending') {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ status: 'error', message: { error: `Proposal is ${proposal.status}, cannot sign` } });
-      }
-
-      const sigs = proposal.signatures || [];
-      if (sigs.includes(String(userId))) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ status: 'error', message: { error: 'Already signed this proposal' } });
-      }
-
-      const { rows: [isSigner] } = await client.query(
-        `SELECT 1 FROM multi_sig_signers WHERE vault_id = $1 AND user_id = $2`,
-        [proposal.vault_id, userId]
-      );
-      if (!isSigner) {
-        await client.query('ROLLBACK');
-        return res.status(403).json({ status: 'error', message: { error: 'You are not a signer of this vault' } });
-      }
-
-      const newSigs = [...sigs, String(userId)];
-      const signedCount = newSigs.length;
-
-      const { rows: [vault] } = await client.query(
-        `SELECT v.* FROM multi_sig_vaults v WHERE v.id = $1 FOR UPDATE`,
-        [proposal.vault_id]
-      );
-
-      if (signedCount >= Number(vault.threshold)) {
-        // Execute: debit the owner's wallet atomically
-        const { rows: [owner] } = await client.query(
-          `SELECT w.* FROM wallets w WHERE w.user_id = $1 FOR UPDATE`,
-          [vault.owner_id]
-        );
-        if (!owner) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({ status: 'error', message: { error: 'Vault owner wallet not found' } });
-        }
-
-        const balances = JSON.parse(JSON.stringify(owner.balances));
-        const bal = Number(balances[proposal.coin] || 0);
-        if (bal < Number(proposal.amount)) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({ status: 'error', message: { error: 'Insufficient owner balance to execute' } });
-        }
-
-        balances[proposal.coin] = (bal - Number(proposal.amount)).toFixed(8);
-        await client.query(`UPDATE wallets SET balances = $1::jsonb WHERE user_id = $2`, [JSON.stringify(balances), vault.owner_id]);
-
-        await client.query(
-          `UPDATE multi_sig_proposals SET status = 'executed', signatures = $1::jsonb, signed_count = $2, executed_at = NOW(), updated_at = NOW() WHERE id = $3`,
-          [JSON.stringify(newSigs), signedCount, proposal.id]
-        );
-
-        await client.query(
-          `INSERT INTO audit_logs (user_id, action, details, ip_address) VALUES ($1, $2, $3, $4)`,
-          [vault.owner_id, 'multisig_execute', JSON.stringify({ proposalId, coin: proposal.coin, amount: proposal.amount, destination: proposal.destination, signers: newSigs }), req.ip]
-        );
-
-        await client.query('COMMIT');
-        return res.status(200).json({ status: 'success', data: { proposalId, executed: true, signatures: newSigs } });
-      }
-
-      await client.query(
-        `UPDATE multi_sig_proposals SET signatures = $1::jsonb, signed_count = $2, updated_at = NOW() WHERE id = $3`,
-        [JSON.stringify(newSigs), signedCount, proposal.id]
-      );
-      await client.query('COMMIT');
-
-      res.status(200).json({
-        status: 'success',
-        data: {
-          proposalId,
-          executed: false,
-          signatures: newSigs,
-          signedCount,
-          threshold: Number(vault.threshold),
-          signaturesRemaining: Number(vault.threshold) - signedCount,
-        },
-      });
-    } catch (txErr) {
-      await client.query('ROLLBACK');
-      throw txErr;
-    } finally {
-      client.release();
+    if (!Number.isSafeInteger(proposalId) || proposalId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid proposal id' } });
     }
-  } catch (err) {
-    console.error('Sign multisig proposal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to sign proposal' } });
-  }
-});
 
-// POST /api/v1/multisig/proposals/:id/reject — owner or initiator cancels
-app.post('/api/v1/multisig/proposals/:id/reject', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const proposalId = Number(req.params.id);
-
-    const { rows: [proposal] } = await query(
-      `SELECT p.*, v.owner_id FROM multi_sig_proposals p JOIN multi_sig_vaults v ON v.id = p.vault_id WHERE p.id = $1`,
+    await client.query('BEGIN');
+    const { rows: [proposal] } = await client.query(
+      'SELECT * FROM multi_sig_proposals WHERE id = $1 FOR UPDATE',
       [proposalId]
     );
     if (!proposal) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ status: 'error', message: { error: 'Proposal not found' } });
+    }
+    if (proposal.status !== 'pending') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ status: 'error', message: { error: `Proposal is ${proposal.status}, cannot approve` } });
+    }
+
+    const { rows: [vault] } = await client.query(
+      'SELECT * FROM multi_sig_vaults WHERE id = $1 FOR UPDATE',
+      [proposal.vault_id]
+    );
+    if (!vault || vault.status !== 'active') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ status: 'error', message: { error: 'Vault is not active' } });
+    }
+
+    const { rows: [isSigner] } = await client.query(
+      'SELECT 1 FROM multi_sig_signers WHERE vault_id = $1 AND user_id = $2',
+      [proposal.vault_id, userId]
+    );
+    if (!isSigner) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ status: 'error', message: { error: 'You are not a signer of this vault' } });
+    }
+
+    const approval = recordSignerApproval({
+      approvals: proposal.signatures,
+      signerId: userId,
+      threshold: vault.threshold,
+      authorized: true
+    });
+    const nextApprovals = approval.approvals;
+    const signedCount = approval.approvalCount;
+    const ready = approval.ready;
+    const nextStatus = approval.status;
+
+    await client.query(
+      `UPDATE multi_sig_proposals
+       SET signatures = $1::jsonb,
+           signed_count = $2,
+           status = $3,
+           ready_at = CASE WHEN $3 = 'ready' THEN NOW() ELSE ready_at END,
+           updated_at = NOW()
+       WHERE id = $4`,
+      [JSON.stringify(nextApprovals), signedCount, nextStatus, proposalId]
+    );
+
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'MULTISIG_APPROVAL_RECORDED', $2, $3)`,
+      [userId, JSON.stringify({ proposal_id: proposalId, payload_hash: proposal.payload_hash, approval_count: signedCount, threshold: Number(vault.threshold), status: nextStatus }), req.ip]
+    );
+
+    await client.query('COMMIT');
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        proposalId,
+        status: nextStatus,
+        approvals: nextApprovals,
+        signedCount,
+        threshold: Number(vault.threshold),
+        ready,
+        executed: false,
+        executionRequired: true
+      }
+    });
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    const status = err.statusCode || 500;
+    if (status === 500) console.error('Multisig approval error:', err.message);
+    return res.status(status).json({ status: 'error', message: { error: status === 500 ? 'Failed to record approval' : err.message } });
+  } finally {
+    client.release();
+  }
+});
+
+// POST /api/v1/multisig/proposals/:id/reject — cancel a proposal before external execution
+app.post('/api/v1/multisig/proposals/:id/reject', auth, async (req, res) => {
+  const userId = Number(req.user.id);
+  const proposalId = Number(req.params.id);
+  const client = await pool.connect();
+
+  try {
+    if (!Number.isSafeInteger(proposalId) || proposalId <= 0) {
+      return res.status(400).json({ status: 'error', message: { error: 'Invalid proposal id' } });
+    }
+
+    await client.query('BEGIN');
+    const { rows: [proposal] } = await client.query(
+      `SELECT p.*, v.owner_id
+       FROM multi_sig_proposals p
+       JOIN multi_sig_vaults v ON v.id = p.vault_id
+       WHERE p.id = $1
+       FOR UPDATE OF p`,
+      [proposalId]
+    );
+    if (!proposal) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ status: 'error', message: { error: 'Proposal not found' } });
     }
     if (userId !== Number(proposal.initiator_id) && userId !== Number(proposal.owner_id)) {
+      await client.query('ROLLBACK');
       return res.status(403).json({ status: 'error', message: { error: 'Only the initiator or vault owner may reject' } });
     }
-    if (proposal.status !== 'pending') {
+    if (!['pending', 'ready'].includes(proposal.status)) {
+      await client.query('ROLLBACK');
       return res.status(400).json({ status: 'error', message: { error: `Proposal is ${proposal.status}, cannot reject` } });
     }
 
-    await query(`UPDATE multi_sig_proposals SET status = 'rejected', updated_at = NOW() WHERE id = $1`, [proposalId]);
-    res.status(200).json({ status: 'success', data: { proposalId, status: 'rejected' } });
+    await client.query(
+      `UPDATE multi_sig_proposals SET status = 'rejected', updated_at = NOW() WHERE id = $1`,
+      [proposalId]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, details, ip_address)
+       VALUES ($1, 'MULTISIG_PROPOSAL_REJECTED', $2, $3)`,
+      [userId, JSON.stringify({ proposal_id: proposalId, payload_hash: proposal.payload_hash }), req.ip]
+    );
+    await client.query('COMMIT');
+    return res.status(200).json({ status: 'success', data: { proposalId, status: 'rejected', executed: false } });
   } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     console.error('Reject multisig proposal error:', err.message);
-    res.status(500).json({ status: 'error', message: { error: 'Failed to reject proposal' } });
+    return res.status(500).json({ status: 'error', message: { error: 'Failed to reject proposal' } });
+  } finally {
+    client.release();
   }
 });
 
@@ -6005,8 +7771,16 @@ async function start() {
     await initializeGamification();
     await initializeInsuranceFund();
     await initializeInstitutional();
+    await initializePhase4Compliance();
+    await initializeCustodyAgentGuardrails();
+    await initializeProofOfReserves();
+    await initializeMarginHealthSnapshots();
+    await initializeSmartOrderRouter();
+    await initializeMultisigExecutionBoundary();
     await initializeAlgo();
     await initializeMobile();
+    await initializeLedgerFoundation();
+    await initializeTransactionLifecycle();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('⚠️  Table init skipped (already initialized):', err.message);
@@ -6021,7 +7795,7 @@ async function start() {
   const port = Number(process.env.PORT) || 5001;
   const server = http.createServer(app);
 
-  // ── WebSocket (Socket.io) ─────────────────────────────────────────
+  // ── WebSocket transport and authenticated channels ─────────────────
   const io = new SocketIOServer(server, {
     cors: {
       origin: process.env.FRONTEND_URL || 'http://localhost:3000',
@@ -6029,73 +7803,133 @@ async function start() {
       credentials: true,
     },
     path: '/socket.io',
+    pingInterval: 25000,
+    pingTimeout: 20000,
+    connectTimeout: 10000,
+    maxHttpBufferSize: 1e6,
+    perMessageDeflate: false,
+    connectionStateRecovery: {
+      maxDisconnectionDuration: 120000,
+      skipMiddlewares: false
+    }
   });
 
-  // ── Liquidity Router price streaming ──────────────────────────────
-  liquidityRouter.onPriceUpdate = (symbol, priceData) => {
-    broadcastPriceUpdate(io, symbol, priceData);
+  const authenticateSocket = (socket, next) => {
+    try {
+      const token = extractSocketToken(socket.handshake);
+      if (!token) return next(new Error('Authentication required'));
+      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      const userId = Number(decoded.id);
+      if (!Number.isSafeInteger(userId) || userId <= 0) return next(new Error('Invalid socket identity'));
+      socket.userId = userId;
+      socket.role = decoded.role;
+      return next();
+    } catch {
+      return next(new Error('Invalid or expired token'));
+    }
   };
 
-  // Helper to broadcast price updates to all subscribers
+  io.use(authenticateSocket);
+
+  const subscriptionPolicy = createSubscriptionPolicy({ maxSubscriptions: 10, minIntervalMs: 100 });
+
+  // ── Liquidity Router price streaming ──────────────────────────────
+  let marketDataPublisher = null;
+  let marketDataSubscriber = null;
+  let marketDataNamespace = null;
+
   const broadcastPriceUpdate = (ioInstance, symbol, priceData) => {
-    ioInstance.to(`price-${symbol}`).emit('price-update', {
+    ioInstance.to(`price-${symbol}`).volatile.emit('price-update', {
       symbol,
       ...priceData,
       timestamp: Date.now(),
     });
   };
 
-  // ── WebSocket event handlers ─────────────────────────────────────
-  io.on('connection', (socket) => {
-    console.log('WebSocket client connected:', socket.id);
+  const publishMarketData = (update) => {
+    const pair = normalizeMarketPair(update?.pair, SUPPORTED_PAIRS);
+    if (!pair || !marketDataNamespace) return;
 
-    socket.on('join-price-room', (symbol) => {
-      socket.join(`price-${symbol}`);
-      console.log(`Client joined price room for ${symbol}`);
-    });
-
-    socket.on('leave-price-room', (symbol) => {
-      socket.leave(`price-${symbol}`);
-      console.log(`Client left price room for ${symbol}`);
-    });
-
-    socket.on('disconnect', () => {
-      console.log('WebSocket client disconnected:', socket.id);
-    });
-  });
-
-  // Authenticate socket connections via JWT query param ?token=...
-  io.use((socket, next) => {
-    try {
-      const token = socket.handshake.query.token || socket.handshake.auth?.token;
-      if (!token) return next(new Error('Authentication required'));
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      socket.userId = decoded.id;
-      socket.role = decoded.role;
-      next();
-    } catch {
-      next(new Error('Invalid or expired token'));
+    const payload = { ...update, pair, timestamp: Date.now() };
+    if (marketDataPublisher && marketDataSubscriber) {
+      marketDataPublisher.publish('nextgen:market-data', JSON.stringify(payload)).catch((err) => {
+        console.warn('Market data publish failed; using local delivery:', err.message);
+        marketDataNamespace.to(`market:${pair}`).volatile.emit('market:update', payload);
+      });
+      return;
     }
+    marketDataNamespace.to(`market:${pair}`).volatile.emit('market:update', payload);
+  };
+
+  liquidityRouter.onPriceUpdate = (symbol, priceData) => {
+    const pair = normalizeMarketPair(symbol, SUPPORTED_PAIRS);
+    if (!pair) return;
+    smartOrderRouter.setReferencePrice(pair.split('/')[0], priceData.midPrice ?? priceData.price);
+    broadcastPriceUpdate(io, pair, priceData);
+    publishMarketData({ pair, quote: priceData });
+  };
+
+  // ── Default namespace compatibility channel ───────────────────────
+  io.on('connection', (socket) => {
+    socket.on('join-price-room', (value) => {
+      const pair = normalizeMarketPair(value, SUPPORTED_PAIRS);
+      if (!pair) {
+        socket.emit('subscription:error', { code: 'INVALID_PAIR', message: 'Unsupported market pair' });
+        return;
+      }
+      const decision = subscriptionPolicy(socket, pair);
+      if (!decision.allowed) {
+        socket.emit('subscription:error', { code: decision.reason, message: 'Subscription limit reached; slow down or unsubscribe' });
+        return;
+      }
+      socket.join(`price-${pair}`);
+    });
+
+    socket.on('leave-price-room', (value) => {
+      const pair = normalizeMarketPair(value, SUPPORTED_PAIRS);
+      if (!pair) return;
+      socket.leave(`price-${pair}`);
+      socket.data.marketSubscriptions?.delete(pair);
+    });
   });
 
-  // Order book namespace — clients subscribe to a trading pair
+  // ── Order book namespace ──────────────────────────────────────────
   const nsp = io.of('/orderbook');
+  nsp.use(authenticateSocket);
 
   nsp.on('connection', (socket) => {
     let currentPair = null;
 
-    socket.on('subscribe', (pair) => {
-      if (currentPair) socket.leave(currentPair);
+    socket.on('subscribe', (value, acknowledge) => {
+      const pair = normalizeMarketPair(typeof value === 'string' ? value : value?.pair, SUPPORTED_PAIRS);
+      if (!pair) {
+        socket.emit('subscription:error', { code: 'INVALID_PAIR', message: 'Unsupported market pair' });
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: 'INVALID_PAIR' });
+        return;
+      }
+
+      const decision = subscriptionPolicy(socket, pair);
+      if (!decision.allowed) {
+        socket.emit('subscription:error', { code: decision.reason, message: 'Subscription limit reached; slow down or unsubscribe' });
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: decision.reason });
+        return;
+      }
+
+      if (currentPair && currentPair !== pair) {
+        socket.leave(currentPair);
+        socket.data.marketSubscriptions?.delete(currentPair);
+      }
       currentPair = pair;
       socket.join(pair);
-      // Send latest snapshot immediately
       const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
-      socket.emit('snapshot', { pair, bids: book.bids, asks: book.asks });
+      socket.emit('snapshot', { pair, bids: book.bids, asks: book.asks, timestamp: Date.now() });
+      if (typeof acknowledge === 'function') acknowledge({ ok: true, pair });
     });
 
     socket.on('unsubscribe', () => {
       if (currentPair) {
         socket.leave(currentPair);
+        socket.data.marketSubscriptions?.delete(currentPair);
         currentPair = null;
       }
     });
@@ -6105,10 +7939,9 @@ async function start() {
     });
   });
 
-  // Broadcast order book update to all subscribers of a pair
   const broadcastOrderBook = (pair) => {
     const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
-    nsp.to(pair).emit('update', {
+    nsp.to(pair).volatile.emit('update', {
       pair,
       bids: book.bids.slice().sort((a, b) => b[0] - a[0]).slice(0, 10).map(([p, a]) => [Number(p).toFixed(8), Number(a).toFixed(4)]),
       asks: book.asks.slice().sort((a, b) => a[0] - b[0]).slice(0, 10).map(([p, a]) => [Number(p).toFixed(8), Number(a).toFixed(4)]),
@@ -6116,15 +7949,18 @@ async function start() {
     });
   };
 
-  // Price feed namespace — simulated ticker updates
+  // ── Price feed namespace ──────────────────────────────────────────
   const priceNsp = io.of('/prices');
+  priceNsp.use(authenticateSocket);
   const PRICE_FEED = {
     'BTC/USDT': 97250.50,
     'ETH/USDT': 3450.25,
     'BNB/USDT': 595.30,
   };
+  Object.entries(PRICE_FEED).forEach(([pair, price]) => {
+    smartOrderRouter.setReferencePrice(pair.split('/')[0], price);
+  });
 
-  // Public REST quotes — mirrors the live PRICE_FEED for clients without sockets (e.g. mobile)
   app.get('/api/v1/markets/quotes', (_req, res) => {
     res.status(200).json({
       status: 'success',
@@ -6138,13 +7974,94 @@ async function start() {
     socket.join('ticker');
   });
 
+  // ── Canonical market-data namespace ───────────────────────────────
+  marketDataNamespace = io.of('/market-data');
+  marketDataNamespace.use(authenticateSocket);
+
+  marketDataNamespace.on('connection', (socket) => {
+    socket.on('market:subscribe', (value, acknowledge) => {
+      const pair = normalizeMarketPair(typeof value === 'string' ? value : value?.pair, SUPPORTED_PAIRS);
+      if (!pair) {
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: 'INVALID_PAIR' });
+        socket.emit('market:error', { code: 'INVALID_PAIR', message: 'Unsupported market pair' });
+        return;
+      }
+
+      const decision = subscriptionPolicy(socket, pair);
+      if (!decision.allowed) {
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, code: decision.reason });
+        socket.emit('market:error', { code: decision.reason, message: 'Subscription limit reached; slow down or unsubscribe' });
+        return;
+      }
+
+      socket.join(`market:${pair}`);
+      const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
+      socket.emit('market:snapshot', {
+        pair,
+        quote: { price: PRICE_FEED[pair] ?? null },
+        orderbook: { bids: book.bids, asks: book.asks },
+        timestamp: Date.now()
+      });
+      if (typeof acknowledge === 'function') acknowledge({ ok: true, pair });
+    });
+
+    socket.on('market:unsubscribe', (value) => {
+      const pair = normalizeMarketPair(typeof value === 'string' ? value : value?.pair, SUPPORTED_PAIRS);
+      if (!pair) return;
+      socket.leave(`market:${pair}`);
+      socket.data.marketSubscriptions?.delete(pair);
+    });
+  });
+
+  // Private execution reports are always scoped to the authenticated user.
+  executionNamespace = io.of('/execution');
+  executionNamespace.use(authenticateSocket);
+  executionNamespace.on('connection', (socket) => {
+    socket.join(`user:${socket.userId}`);
+    socket.emit('execution:ready', { user_id: socket.userId, timestamp: Date.now() });
+  });
+
+  // Redis Pub/Sub fans market events out to sockets connected to every app instance.
+  try {
+    marketDataPublisher = redis.duplicate();
+    marketDataSubscriber = redis.duplicate();
+    await Promise.all([marketDataPublisher.connect(), marketDataSubscriber.connect()]);
+    await marketDataSubscriber.subscribe('nextgen:market-data');
+    marketDataSubscriber.on('message', (channel, rawMessage) => {
+      if (channel !== 'nextgen:market-data') return;
+      try {
+        const update = JSON.parse(rawMessage);
+        const pair = normalizeMarketPair(update?.pair, SUPPORTED_PAIRS);
+        if (pair) marketDataNamespace.to(`market:${pair}`).volatile.emit('market:update', update);
+      } catch {
+        console.warn('Ignoring malformed market data pub/sub message');
+      }
+    });
+  } catch (err) {
+    if (marketDataPublisher) marketDataPublisher.disconnect();
+    if (marketDataSubscriber) marketDataSubscriber.disconnect();
+    marketDataPublisher = null;
+    marketDataSubscriber = null;
+    console.warn('Market data Redis Pub/Sub unavailable; using local socket delivery:', err.message);
+  }
+
   // Simulate price ticks every 2 seconds
   setInterval(async () => {
     for (const pair of Object.keys(PRICE_FEED)) {
       const drift = (Math.random() - 0.5) * 0.004; // ±0.2%
       PRICE_FEED[pair] = Number((PRICE_FEED[pair] * (1 + drift)).toFixed(2));
+      smartOrderRouter.setReferencePrice(pair.split('/')[0], PRICE_FEED[pair]);
     }
     priceNsp.to('ticker').emit('tick', Object.entries(PRICE_FEED).map(([pair, price]) => ({ pair, price })));
+
+    for (const pair of Object.keys(PRICE_FEED)) {
+      const book = ORDER_BOOK[pair] || { bids: [], asks: [] };
+      publishMarketData({
+        pair,
+        quote: { price: PRICE_FEED[pair] },
+        orderbook: { bids: book.bids, asks: book.asks }
+      });
+    }
 
     // Evaluate stop / trailing-stop triggers against latest mark prices
     for (const pair of Object.keys(PRICE_FEED)) {
@@ -6258,6 +8175,69 @@ async function start() {
       console.error('algo scheduler error:', err.message);
     }
   }, 5000);
+
+  // Institutional API-key namespace: read-only order snapshots with per-event key revalidation.
+  const institutionalNsp = io.of('/institutional');
+  institutionalNsp.use(async (socket, next) => {
+    try {
+      const credentials = socket.handshake.auth || {};
+      const apiKey = await authenticateApiKeyCredentials({
+        pool,
+        keyId: credentials.apiKeyId,
+        secret: credentials.apiKeySecret,
+        ipAddress: socket.handshake.address
+      });
+      if (!hasApiPermission(apiKey.permissions, 'orders:read')) {
+        return next(new Error('Institutional WebSocket requires orders:read permission'));
+      }
+      socket.apiKey = apiKey;
+      socket.apiKeyCredentials = {
+        keyId: credentials.apiKeyId,
+        secret: credentials.apiKeySecret
+      };
+      socket.userId = apiKey.userId;
+      socket.authType = 'API_KEY';
+      return next();
+    } catch (err) {
+      return next(new Error(err.message || 'Invalid or expired credentials'));
+    }
+  });
+
+  institutionalNsp.on('connection', (socket) => {
+    socket.emit('ready', {
+      channel: 'institutional',
+      authType: socket.authType,
+      permissions: socket.apiKey?.permissions || []
+    });
+
+    socket.on('subscribe-orders', async () => {
+      try {
+        const verified = await authenticateApiKeyCredentials({
+          pool,
+          ...socket.apiKeyCredentials,
+          ipAddress: socket.handshake.address
+        });
+        if (!hasApiPermission(verified.permissions, 'orders:read')) {
+          socket.emit('institutional-error', { code: 'INSUFFICIENT_SCOPE', message: 'orders:read permission is required' });
+          return;
+        }
+        const { rows } = await query(
+          `SELECT id, symbol, side, order_type, price, original_quantity, filled_quantity,
+                  average_price, status, created_at, updated_at
+           FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+          [verified.userId]
+        );
+        socket.emit('orders-snapshot', { orders: rows, generated_at: new Date().toISOString() });
+      } catch (err) {
+        socket.emit('institutional-error', { code: err.statusCode === 429 ? 'RATE_LIMITED' : 'AUTH_FAILED', message: err.message });
+        if (err.statusCode === 401 || err.statusCode === 403) socket.disconnect(true);
+      }
+    });
+
+    socket.on('disconnect', () => {
+      socket.apiKeyCredentials = null;
+    });
+  });
 
   server.listen(port, () => {
     console.log(`🚀 NextGen server running on port ${port}`);

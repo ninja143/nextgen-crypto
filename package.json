@@ -16,7 +16,17 @@
     "build": "react-app-rewired build",
     "test": "react-app-rewired test",
     "lint": "eslint --ext .js,.jsx ./src",
-    "lint:fix": "eslint --fix --ext .js,.jsx ./src"
+    "lint:fix": "eslint --fix --ext .js,.jsx ./src",
+    "test:ledger": "node --test server/services/ledger/ledgerService.test.js",
+    "test:ledger:integration": "node --test server/services/ledger/ledgerIntegration.test.js",
+    "test:realtime": "node --test server/realtime/socketSecurity.test.js",
+    "test:router": "node --test server/services/execution/smartOrderRouter.test.js",
+    "test:multisig": "node --test server/services/custody/multisigPolicy.test.js",
+    "test:por": "node --test server/services/proofOfReserves/merkle.test.js",
+    "verify:por": "node scripts/verify-por-proof.js",
+    "test:transparency": "node --test server/services/transparency/liquidationSimulator.test.js",
+    "test:agent": "node --test server/services/agents/intentPolicy.test.js",
+    "test:compliance": "node --test server/middleware/apiKeyAuth.test.js server/services/compliance/transactionMonitoring.test.js server/services/compliance/kycProvider.test.js"
   },
   "config-overrides-path": "./config-overrides.cjs",
   "dependencies": {
@@ -108,7 +118,8 @@
     "workbox-precaching": "^6.6.0",
     "workbox-routing": "^6.6.0",
     "workbox-strategies": "^6.6.0",
-    "yup": "^0.32.11"
+    "yup": "^0.32.11",
+    "@sentry/react": "^11.29.0"
   },
   "devDependencies": {
     "@babel/core": "^7.15.5",
