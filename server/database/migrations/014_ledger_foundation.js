@@ -159,7 +159,7 @@ export const up = async (poolArg) => {
 
     await client.query(`
       CREATE OR REPLACE FUNCTION prevent_posted_ledger_transaction_mutation()
-      RETURNS TRIGGER AS $
+      RETURNS TRIGGER AS $$
       BEGIN
         IF OLD.status = 'POSTED' THEN
           RAISE EXCEPTION 'posted ledger transaction headers are immutable; use a compensating transaction';
@@ -169,7 +169,7 @@ export const up = async (poolArg) => {
         END IF;
         RETURN NEW;
       END;
-      $ LANGUAGE plpgsql
+      $$ LANGUAGE plpgsql
     `);
     await client.query(`
       DROP TRIGGER IF EXISTS trg_posted_ledger_transaction_immutable ON ledger_transactions
