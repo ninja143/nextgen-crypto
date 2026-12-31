@@ -29,6 +29,18 @@ import Page from '../components/Page';
 
 const COINS = ['USDT', 'BTC', 'ETH'];
 
+const getConfirmationTitle = (action) => {
+  if (action?.type === 'create') return 'Review custody proposal';
+  if (action?.type === 'approve') return 'Confirm proposal approval';
+  return 'Reject custody proposal?';
+};
+
+const getConfirmationLabel = (action) => {
+  if (action?.type === 'create') return 'Create proposal';
+  if (action?.type === 'approve') return 'Record approval';
+  return 'Reject proposal';
+};
+
 export default function MultiSigCustody() {
   const [vaults, setVaults] = useState([]);
   const [selectedVault, setSelectedVault] = useState(null);
@@ -575,13 +587,7 @@ export default function MultiSigCustody() {
           maxWidth="sm"
           fullWidth
         >
-          <DialogTitle>
-            {pendingAction?.type === 'create'
-              ? 'Review custody proposal'
-              : pendingAction?.type === 'approve'
-                ? 'Confirm proposal approval'
-                : 'Reject custody proposal?'}
-          </DialogTitle>
+          <DialogTitle>{getConfirmationTitle(pendingAction)}</DialogTitle>
           <DialogContent>
             <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
               {pendingAction?.type === 'create'
@@ -623,11 +629,7 @@ export default function MultiSigCustody() {
                 if (action?.type === 'reject') await rejectProposal(action.proposal.id);
               }}
             >
-              {pendingAction?.type === 'create'
-                ? 'Create proposal'
-                : pendingAction?.type === 'approve'
-                  ? 'Record approval'
-                  : 'Reject proposal'}
+              {getConfirmationLabel(pendingAction)}
             </Button>
           </DialogActions>
         </Dialog>
