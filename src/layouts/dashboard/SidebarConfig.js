@@ -82,7 +82,7 @@ const sidebarConfig = [
     items: [
       {
         title: 'Security',
-        path: PATH_DASHBOARD.app.root,
+        path: PATH_DASHBOARD.app.securityCenter,
         icon: ICONS.user,
         children: [
           { title: 'Update Password', path: PATH_DASHBOARD.app.updatePassword },
