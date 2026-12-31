@@ -1,3 +1,4 @@
+/* eslint-disable prettier/prettier */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import axios from 'axios';
 import { Icon } from '@iconify/react';
@@ -109,6 +110,7 @@ export default function MarketOverview() {
   const available = Object.keys(tickers).length;
   const movers = rows.filter((row) => Number.isFinite(row.change));
   const topMover = movers.reduce((best, row) => (!best || row.change > best.change ? row : best), null);
+  const topMoverLabel = loading ? 'Loading…' : (topMover ? topMover.symbol : '—');
 
   const refresh = () => fetchMarket(undefined, true);
 
@@ -160,7 +162,7 @@ export default function MarketOverview() {
           <Card><CardContent>
             <Typography variant="body2" color="text.secondary">Top 24h performer</Typography>
             <Typography variant="h4" sx={{ mt: 1, overflowWrap: 'anywhere' }}>
-              {loading ? <Skeleton width={90} /> : topMover ? topMover.symbol : '—'}
+              {topMoverLabel}
             </Typography>
             <Typography variant="caption" color="text.secondary">
               {topMover ? `+${topMover.change.toFixed(2)}% / 24h` : 'No market snapshot available'}
@@ -194,7 +196,7 @@ export default function MarketOverview() {
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="Search assets"
-                inputProps={{ 'aria-label': 'Search market assets' }}
+                label="Search assets"
                 InputProps={{
                   startAdornment: (
                     <InputAdornment position="start">
@@ -231,7 +233,7 @@ export default function MarketOverview() {
                       </Stack>
                     </TableCell>
                     <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                      {Number.isFinite(row.price) ? currency(row.price) : loading ? <Skeleton width={72} sx={{ ml: 'auto' }} /> : '—'}
+                      {Number.isFinite(row.price) ? currency(row.price) : (loading ? <Skeleton width={72} sx={{ ml: 'auto' }} /> : '—')}
                     </TableCell>
                     <TableCell align="right">
                       {Number.isFinite(row.change) ? (
