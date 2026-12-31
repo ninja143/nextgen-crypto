@@ -34,6 +34,8 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Install project dependencies
+        run: npm ci
       - name: Check matching and repository syntax
         run: node --check server/index.js && node --check server/services/execution/matchingEngine.js && node --check server/services/execution/spotOrderRepository.js && node --check server/database/migrations/107_durable_spot_order_book.js
       - name: Run matching engine tests
