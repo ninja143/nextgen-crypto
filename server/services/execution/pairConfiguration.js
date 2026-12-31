@@ -1,5 +1,5 @@
 const PAIR_PATTERN = /^([A-Z0-9]{2,10})\/([A-Z0-9]{2,10})$/;
-const RATE_PATTERN = /^(?:0|[1-9]\d*)(?:\.\d{1,12})?$/;
+const RATE_PATTERN = /^0(?:\.\d{1,12})?$/;
 
 export class PairConfigurationError extends Error {
   constructor(message, code = 'PAIR_CONFIGURATION_INVALID') {
