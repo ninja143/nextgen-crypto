@@ -90,7 +90,8 @@ export default function Router() {
         {
           path: 'admin',
           children: [
-            { index: true, element: <Navigate to="/en-US/admin/send-message" replace /> },
+            { index: true, element: <Navigate to="/en-US/admin/overview" replace /> },
+            { path: 'overview', element: <AdminOverview /> },
             { path: 'send-message', element: <SendMessage /> },
             { path: 'send-email', element: <SendEmail /> }
           ]
@@ -180,6 +181,7 @@ const UpdatePassword = Loadable(lazy(() => import('../pages/UpdatePassword')));
 const UpdateTransactionKey = Loadable(lazy(() => import('../pages/UpdateTransactionKey')));
 const NotFound = Loadable(lazy(() => import('../pages/Page404')));
 //
+const AdminOverview = Loadable(lazy(() => import('../pages/AdminOverview')));
 const SendMessage = Loadable(lazy(() => import('../pages/SendMessage')));
 const SendEmail = Loadable(lazy(() => import('../pages/SendEmail')));
 // Main
