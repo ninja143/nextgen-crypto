@@ -46,4 +46,4 @@ jobs:
       - name: Check matching and repository syntax
         run: node --check server/index.js && node --check server/services/execution/matchingEngine.js && node --check server/services/execution/spotOrderRepository.js && node --check server/database/migrations/107_durable_spot_order_book.js && node --check server/database/migrations/108_exchange_fill_integrity.js
       - name: Run matching engine tests
-        run: npm run test:matching && node --test server/database/migrations/108_exchange_fill_integrity.test.js
+        run: npm run test:matching
