@@ -21,6 +21,7 @@ const RootStyle = styled(AppBar)(({ theme }) => ({
   backgroundColor: theme.palette.background.paper,
   borderBottom: `1px solid ${theme.palette.divider}`,
   [theme.breakpoints.up('lg')]: {
+    left: DRAWER_WIDTH,
     width: `calc(100% - ${DRAWER_WIDTH}px)`
   }
 }));
@@ -62,6 +63,7 @@ export default function DashboardNavbar({ onOpenSidebar }) {
     <RootStyle
       sx={{
         ...(isCollapse && {
+          left: { lg: COLLAPSE_WIDTH },
           width: { lg: `calc(100% - ${COLLAPSE_WIDTH}px)` }
         })
       }}
