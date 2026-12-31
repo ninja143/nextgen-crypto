@@ -132,7 +132,7 @@ export const submitSpotOrderInTransaction = async (client, {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,0,'REJECTED',$9,$10)
        RETURNING *`,
       [userId, clientOrderId.trim(), request.pair, request.side, request.type, request.timeInForce,
-        request.price, request.quantity, sequence, requestHash]
+        request.price, request.quantity, sequence.toString(), requestHash]
     );
     return { order: rejected, fills: [], replayed: false, reason: result.reason };
   }
@@ -146,7 +146,7 @@ export const submitSpotOrderInTransaction = async (client, {
     [
       userId, clientOrderId.trim(), request.pair, request.side, request.type, request.timeInForce,
       request.price, request.quantity, result.remainingQuantity, result.filledQuantity,
-      result.status, sequence, requestHash
+      result.status, sequence.toString(), requestHash
     ]
   );
 
