@@ -540,7 +540,10 @@ export default function CopyTrading() {
                 value={ddLimit}
                 onChange={(e) => setDdLimit(e.target.value)}
                 inputProps={{ min: 5, max: 80, step: 'any' }}
-                error={ddLimit !== '' && (!Number.isFinite(Number(ddLimit)) || Number(ddLimit) < 5 || Number(ddLimit) > 80)}
+                error={
+                  ddLimit !== '' &&
+                  (!Number.isFinite(Number(ddLimit)) || Number(ddLimit) < 5 || Number(ddLimit) > 80)
+                }
                 helperText="5–80%. Auto-pauses when realized losses hit this limit."
               />
             </Box>
