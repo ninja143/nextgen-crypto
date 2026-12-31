@@ -53,6 +53,7 @@ export const PATH_DASHBOARD = {
     progressiveCustody: path(ROOTS_DASHBOARD, '/progressive-custody'),
     aiExecutionAgent: path(ROOTS_DASHBOARD, '/ai-execution-agent'),
     strategyAllocations: path(ROOTS_DASHBOARD, '/strategy-allocations'),
+    strategyManagement: path(ROOTS_DASHBOARD, '/strategy-management'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {
