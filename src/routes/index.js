@@ -73,7 +73,8 @@ export default function Router() {
         </AuthGuard>
       ),
       children: [
-        { index: true, element: <Navigate to="/en-US/wallet" replace /> },
+        { index: true, element: <Navigate to="/en-US/overview" replace /> },
+        { path: 'overview', element: <UserOverview /> },
         { path: 'wallet', element: <Wallet /> },
         { path: 'deposit', element: <Deposit /> },
         { path: 'withdraw', element: <Withdraw /> },
@@ -151,6 +152,7 @@ const ResetPassword = Loadable(lazy(() => import('../pages/authentication/ResetP
 const GetAccountName = Loadable(lazy(() => import('../pages/authentication/GetAccountName')));
 const VerifyCode = Loadable(lazy(() => import('../pages/authentication/VerifyCode')));
 // Dashboard
+const UserOverview = Loadable(lazy(() => import('../pages/UserOverview')));
 const Wallet = Loadable(lazy(() => import('../pages/Wallet')));
 const Deposit = Loadable(lazy(() => import('../pages/Deposit')));
 const Withdraw = Loadable(lazy(() => import('../pages/Withdraw')));

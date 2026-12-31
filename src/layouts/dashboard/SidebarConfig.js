@@ -11,6 +11,7 @@ const getIcon = (name) => (
 );
 
 const ICONS = {
+  overview: <Icon icon="carbon:dashboard" style={{ fontSize: '25px' }} />,
   user: <Icon icon="ic:baseline-security" style={{ fontSize: '25px' }} />,
   deposit: getIcon('ic_ecommerce'),
   wallet: <Icon icon="clarity:wallet-solid" style={{ fontSize: '25px' }} />,
@@ -37,6 +38,7 @@ const sidebarConfig = [
   {
     subheader: 'Payment',
     items: [
+      { title: 'Overview', path: PATH_DASHBOARD.general.overview, icon: ICONS.overview },
       { title: 'Wallet', path: PATH_DASHBOARD.general.wallet, icon: ICONS.wallet },
       { title: 'Deposit', path: PATH_DASHBOARD.general.deposit, icon: ICONS.deposit },
       { title: 'Withdraw', path: PATH_DASHBOARD.general.withdraw, icon: ICONS.withdraw },
