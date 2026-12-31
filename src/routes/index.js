@@ -73,7 +73,8 @@ export default function Router() {
         </AuthGuard>
       ),
       children: [
-        { index: true, element: <Navigate to="/en-US/wallet" replace /> },
+        { index: true, element: <Navigate to="/en-US/overview" replace /> },
+        { path: 'overview', element: <UserOverview /> },
         { path: 'wallet', element: <Wallet /> },
         { path: 'markets', element: <MarketOverview /> },
         { path: 'deposit', element: <Deposit /> },
@@ -91,7 +92,8 @@ export default function Router() {
         {
           path: 'admin',
           children: [
-            { index: true, element: <Navigate to="/en-US/admin/send-message" replace /> },
+            { index: true, element: <Navigate to="/en-US/admin/overview" replace /> },
+            { path: 'overview', element: <AdminOverview /> },
             { path: 'send-message', element: <SendMessage /> },
             { path: 'send-email', element: <SendEmail /> }
           ]
@@ -100,6 +102,7 @@ export default function Router() {
         { path: 'progressive-custody', element: <ProgressiveCustody /> },
         { path: 'ai-execution-agent', element: <AgentExecution /> },
         { path: 'strategy-allocations', element: <StrategyAllocations /> },
+        { path: 'strategy-management', element: <StrategyManagementCenter /> },
         { path: 'ai-copilot', element: <AITradingCopilot /> },
         { path: 'proof-of-reserves', element: <ZKPProofOfReserves /> },
         { path: 'execution-transparency', element: <ExecutionTransparency /> },
@@ -110,6 +113,7 @@ export default function Router() {
         { path: 'compliance-admin', element: <ComplianceAdmin /> },
         { path: 'derivatives-desk', element: <DerivativesDesk /> },
         { path: 'liquidity-router', element: <LiquidityRouter /> },
+        { path: 'liquidity-operations', element: <LiquidityOperationsCenter /> },
         { path: 'copy-trading', element: <CopyTrading /> },
         { path: 'referral-affiliate', element: <ReferralAffiliate /> },
         { path: 'otc-desk', element: <OtcDesk /> },
@@ -149,6 +153,7 @@ const ResetPassword = Loadable(lazy(() => import('../pages/authentication/ResetP
 const GetAccountName = Loadable(lazy(() => import('../pages/authentication/GetAccountName')));
 const VerifyCode = Loadable(lazy(() => import('../pages/authentication/VerifyCode')));
 // Dashboard
+const UserOverview = Loadable(lazy(() => import('../pages/UserOverview')));
 const Wallet = Loadable(lazy(() => import('../pages/Wallet')));
 const MarketOverview = Loadable(lazy(() => import('../pages/MarketOverview')));
 const Deposit = Loadable(lazy(() => import('../pages/Deposit')));
@@ -159,6 +164,7 @@ const FAQ = Loadable(lazy(() => import('../pages/FAQ')));
 const ProgressiveCustody = Loadable(lazy(() => import('../pages/ProgressiveCustody')));
 const AgentExecution = Loadable(lazy(() => import('../pages/AgentExecution')));
 const StrategyAllocations = Loadable(lazy(() => import('../pages/StrategyAllocations')));
+const StrategyManagementCenter = Loadable(lazy(() => import('../pages/StrategyManagementCenter')));
 const AITradingCopilot = Loadable(lazy(() => import('../pages/AITradingCopilot')));
 const ZKPProofOfReserves = Loadable(lazy(() => import('../pages/ZKPProofOfReserves')));
 const ExecutionTransparency = Loadable(lazy(() => import('../pages/ExecutionTransparency')));
@@ -169,6 +175,7 @@ const InstitutionalApiKeys = Loadable(lazy(() => import('../pages/InstitutionalA
 const ComplianceAdmin = Loadable(lazy(() => import('../pages/ComplianceAdmin')));
 const DerivativesDesk = Loadable(lazy(() => import('../pages/DerivativesDesk')));
 const LiquidityRouter = Loadable(lazy(() => import('../pages/LiquidityRouter')));
+const LiquidityOperationsCenter = Loadable(lazy(() => import('../pages/LiquidityOperationsCenter')));
 const CopyTrading = Loadable(lazy(() => import('../pages/CopyTrading')));
 const ReferralAffiliate = Loadable(lazy(() => import('../pages/ReferralAffiliate')));
 const OtcDesk = Loadable(lazy(() => import('../pages/OtcDesk')));
@@ -182,6 +189,7 @@ const UpdatePassword = Loadable(lazy(() => import('../pages/UpdatePassword')));
 const UpdateTransactionKey = Loadable(lazy(() => import('../pages/UpdateTransactionKey')));
 const NotFound = Loadable(lazy(() => import('../pages/Page404')));
 //
+const AdminOverview = Loadable(lazy(() => import('../pages/AdminOverview')));
 const SendMessage = Loadable(lazy(() => import('../pages/SendMessage')));
 const SendEmail = Loadable(lazy(() => import('../pages/SendEmail')));
 // Main
