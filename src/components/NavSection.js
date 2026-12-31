@@ -88,6 +88,9 @@ function NavItem({ item, isShow }) {
     return (
       <>
         <ListItemStyle
+          component="button"
+          aria-expanded={open}
+          aria-label={`${title} navigation section`}
           onClick={handleOpen}
           sx={{
             ...(isActiveRoot && activeRootStyle)
