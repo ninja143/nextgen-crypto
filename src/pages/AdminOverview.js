@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import PropTypes from 'prop-types';
 import { Link as RouterLink, Navigate } from 'react-router-dom';
 import {
   Alert,
@@ -63,11 +64,11 @@ function MetricCard({ title, value, caption, icon, tone = 'default' }) {
 }
 
 MetricCard.propTypes = {
-  title: require('prop-types').string,
-  value: require('prop-types').oneOfType([require('prop-types').string, require('prop-types').number]),
-  caption: require('prop-types').string,
-  icon: require('prop-types').string,
-  tone: require('prop-types').string
+  title: PropTypes.string,
+  value: PropTypes.oneOfType([PropTypes.string, PropTypes.number]),
+  caption: PropTypes.string,
+  icon: PropTypes.string,
+  tone: PropTypes.string
 };
 
 function WorkspaceLink({ title, description, path, icon, label = 'Open workspace' }) {
@@ -92,11 +93,11 @@ function WorkspaceLink({ title, description, path, icon, label = 'Open workspace
 }
 
 WorkspaceLink.propTypes = {
-  title: require('prop-types').string,
-  description: require('prop-types').string,
-  path: require('prop-types').string,
-  icon: require('prop-types').string,
-  label: require('prop-types').string
+  title: PropTypes.string,
+  description: PropTypes.string,
+  path: PropTypes.string,
+  icon: PropTypes.string,
+  label: PropTypes.string
 };
 
 export default function AdminOverview() {
