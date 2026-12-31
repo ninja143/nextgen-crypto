@@ -26,6 +26,7 @@ const ICONS = {
   apiKeys: <Icon icon="carbon:api" style={{ fontSize: '25px' }} />,
   compliance: <Icon icon="carbon:security" style={{ fontSize: '25px' }} />,
   complianceAdmin: <Icon icon="carbon:rule" style={{ fontSize: '25px' }} />,
+  auditTrail: <Icon icon="carbon:document" style={{ fontSize: '25px' }} />,
   custody: <Icon icon="carbon:wallet" style={{ fontSize: '25px' }} />,
   agent: <Icon icon="carbon:bot" style={{ fontSize: '25px' }} />,
   strategies: <Icon icon="carbon:chart-multitype" style={{ fontSize: '25px' }} />,
@@ -91,7 +92,8 @@ const sidebarConfig = [
     items: [
       { title: 'Institutional API Keys', path: PATH_DASHBOARD.general.institutionalApiKeys, icon: ICONS.apiKeys },
       { title: 'KYC & AML', path: PATH_DASHBOARD.general.kycCompliance, icon: ICONS.compliance },
-      { title: 'Compliance Administration', path: PATH_DASHBOARD.general.complianceAdmin, icon: ICONS.complianceAdmin }
+      { title: 'Compliance Administration', path: PATH_DASHBOARD.general.complianceAdmin, icon: ICONS.complianceAdmin },
+      { title: 'Admin Audit Trail', path: '/en-US/admin/audit-logs', icon: ICONS.auditTrail }
     ]
   },
 
