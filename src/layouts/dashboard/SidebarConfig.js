@@ -37,7 +37,6 @@ const sidebarConfig = [
   {
     subheader: 'Payment',
     items: [
-      { title: 'Overview', path: PATH_DASHBOARD.general.overview, icon: ICONS.overview },
       { title: 'Markets', path: PATH_DASHBOARD.general.markets, icon: ICONS.markets },
       { title: 'Wallet', path: PATH_DASHBOARD.general.wallet, icon: ICONS.wallet },
       { title: 'Deposit', path: PATH_DASHBOARD.general.deposit, icon: ICONS.deposit },
