@@ -61,6 +61,7 @@ export const PATH_DASHBOARD = {
   },
   app: {
     root: path(ROOTS_DASHBOARD, '/app'),
+    securityCenter: path(ROOTS_DASHBOARD, '/app/security'),
     updatePassword: path(ROOTS_DASHBOARD, '/app/update-password'),
     updateTrxKey: path(ROOTS_DASHBOARD, '/app/update-transaction-key')
   },
