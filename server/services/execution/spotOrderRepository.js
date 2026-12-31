@@ -42,11 +42,11 @@ export const submitSpotOrderInTransaction = async (client, {
 
   const requestHash = hashRequest(request);
   const existing = await client.query(
-    \`SELECT id, request_hash, status, original_quantity, remaining_quantity,
+    `SELECT id, request_hash, status, original_quantity, remaining_quantity,
             filled_quantity, pair, side, order_type, time_in_force, price
      FROM exchange_orders
      WHERE user_id = $1 AND client_order_id = $2
-     FOR UPDATE\`,
+     FOR UPDATE`,
     [Number(userId), clientOrderId.trim()]
   );
   if (existing.rows[0]) {
@@ -59,8 +59,8 @@ export const submitSpotOrderInTransaction = async (client, {
   }
 
   await client.query(
-    \`INSERT INTO exchange_order_books (pair) VALUES ($1)
-     ON CONFLICT (pair) DO NOTHING\`,
+    `INSERT INTO exchange_order_books (pair) VALUES ($1)
+     ON CONFLICT (pair) DO NOTHING`,
     [request.pair]
   );
   const { rows: [book] } = await client.query(
@@ -74,7 +74,7 @@ export const submitSpotOrderInTransaction = async (client, {
   );
 
   const { rows: restingRows } = await client.query(
-    \`SELECT id, user_id, pair, side, order_type AS type, time_in_force AS "timeInForce",
+    `SELECT id, user_id, pair, side, order_type AS type, time_in_force AS "timeInForce",
             price::text, remaining_quantity::text AS quantity, sequence
      FROM exchange_orders
      WHERE pair = $1 AND side <> $2
@@ -82,11 +82,11 @@ export const submitSpotOrderInTransaction = async (client, {
      ORDER BY CASE WHEN side = 'SELL' THEN price END ASC,
               CASE WHEN side = 'BUY' THEN price END DESC,
               sequence ASC
-     FOR UPDATE\`,
+     FOR UPDATE`,
     [request.pair, request.side]
   );
 
-  const orderId = \`pending-\${Number(userId)}-\${clientOrderId.trim()}\`;
+  const orderId = `pending-${Number(userId)}-${clientOrderId.trim()}`;
   const result = matchOrder({
     incomingOrder: {
       id: orderId,
@@ -114,11 +114,11 @@ export const submitSpotOrderInTransaction = async (client, {
 
   if (result.status === 'REJECTED') {
     const { rows: [rejected] } = await client.query(
-      \`INSERT INTO exchange_orders
+      `INSERT INTO exchange_orders
        (user_id, client_order_id, pair, side, order_type, time_in_force, price,
         original_quantity, remaining_quantity, filled_quantity, status, sequence, request_hash)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,0,'REJECTED',$9,$10)
-       RETURNING *\`,
+       RETURNING *`,
       [userId, clientOrderId.trim(), request.pair, request.side, request.type, request.timeInForce,
         request.price, request.quantity, sequence, requestHash]
     );
@@ -126,11 +126,11 @@ export const submitSpotOrderInTransaction = async (client, {
   }
 
   const { rows: [taker] } = await client.query(
-    \`INSERT INTO exchange_orders
+    `INSERT INTO exchange_orders
      (user_id, client_order_id, pair, side, order_type, time_in_force, price,
       original_quantity, remaining_quantity, filled_quantity, status, sequence, request_hash)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-     RETURNING *\`,
+     RETURNING *`,
     [
       userId, clientOrderId.trim(), request.pair, request.side, request.type, request.timeInForce,
       request.price, request.quantity, result.remainingQuantity, result.filledQuantity,
@@ -141,22 +141,22 @@ export const submitSpotOrderInTransaction = async (client, {
   const fillRows = [];
   for (const fill of result.fills) {
     const { rows: [maker] } = await client.query(
-      \`UPDATE exchange_orders
+      `UPDATE exchange_orders
        SET remaining_quantity = remaining_quantity - $2::numeric,
            filled_quantity = filled_quantity + $2::numeric,
            status = CASE WHEN remaining_quantity - $2::numeric = 0
              THEN 'FILLED' ELSE 'PARTIALLY_FILLED' END,
            updated_at = NOW()
        WHERE id = $1
-       RETURNING id, user_id, remaining_quantity, filled_quantity\`,
+       RETURNING id, user_id, remaining_quantity, filled_quantity`,
       [fill.makerOrderId, fill.quantity]
     );
-    if (!maker) throw new Error(\`Resting order \${fill.makerOrderId} disappeared during matching\`);
+    if (!maker) throw new Error(`Resting order ${fill.makerOrderId} disappeared during matching`);
     const { rows: [savedFill] } = await client.query(
-      \`INSERT INTO exchange_fills
+      `INSERT INTO exchange_fills
        (pair, maker_order_id, taker_order_id, maker_user_id, taker_user_id, price, quantity)
        VALUES ($1,$2,$3,$4,$5,$6,$7)
-       RETURNING *\`,
+       RETURNING *`,
       [request.pair, maker.id, taker.id, maker.user_id, userId, fill.price, fill.quantity]
     );
     fillRows.push(savedFill);
