@@ -3,45 +3,42 @@ import { useDispatch } from 'react-redux';
 import PropTypes from 'prop-types';
 import { Icon } from '@iconify/react';
 import menu2Fill from '@iconify/icons-eva/menu-2-fill';
-// material
 import { styled } from '@mui/material/styles';
 import { Box, Stack, AppBar, Toolbar, IconButton } from '@mui/material';
-// hooks
 import useCollapseDrawer from '../../hooks/useCollapseDrawer';
-// components
 import { MHidden } from '../../components/@material-extend';
-// import Searchbar from './Searchbar';
 import AccountPopover from './AccountPopover';
-// import LanguagePopover from './LanguagePopover';
-// import NotificationsPopover from './NotificationsPopover';
 import { getBalance, getPrices } from '../../redux/actions/dataAction';
-
-// ----------------------------------------------------------------------
 
 const DRAWER_WIDTH = 280;
 const COLLAPSE_WIDTH = 102;
-
 const APPBAR_MOBILE = 64;
-const APPBAR_DESKTOP = 92;
+const APPBAR_DESKTOP = 76;
 
 const RootStyle = styled(AppBar)(({ theme }) => ({
   boxShadow: 'none',
+  color: theme.palette.text.primary,
   backgroundColor: theme.palette.background.paper,
   borderBottom: `1px solid ${theme.palette.divider}`,
   [theme.breakpoints.up('lg')]: {
-    width: `calc(100% - ${DRAWER_WIDTH + 1}px)`
+    width: `calc(100% - ${DRAWER_WIDTH}px)`
   }
 }));
 
 const ToolbarStyle = styled(Toolbar)(({ theme }) => ({
   minHeight: APPBAR_MOBILE,
+  paddingLeft: theme.spacing(2),
+  paddingRight: theme.spacing(2),
+  [theme.breakpoints.up('sm')]: {
+    paddingLeft: theme.spacing(3),
+    paddingRight: theme.spacing(3)
+  },
   [theme.breakpoints.up('lg')]: {
     minHeight: APPBAR_DESKTOP,
-    padding: theme.spacing(0, 5)
+    paddingLeft: theme.spacing(4),
+    paddingRight: theme.spacing(4)
   }
 }));
-
-// ----------------------------------------------------------------------
 
 DashboardNavbar.propTypes = {
   onOpenSidebar: PropTypes.func
@@ -57,9 +54,7 @@ export default function DashboardNavbar({ onOpenSidebar }) {
 
   useEffect(() => {
     dispatch(getPrices());
-    const getPricesInterval = setInterval(() => {
-      dispatch(getPrices());
-    }, 30 * 1000);
+    const getPricesInterval = setInterval(() => dispatch(getPrices()), 30 * 1000);
     return () => clearInterval(getPricesInterval);
   }, [dispatch]);
 
@@ -73,17 +68,17 @@ export default function DashboardNavbar({ onOpenSidebar }) {
     >
       <ToolbarStyle>
         <MHidden width="lgUp">
-          <IconButton onClick={onOpenSidebar} sx={{ mr: 1, color: 'text.primary' }}>
+          <IconButton
+            onClick={onOpenSidebar}
+            aria-label="Open navigation menu"
+            edge="start"
+            sx={{ mr: 1, color: 'text.primary' }}
+          >
             <Icon icon={menu2Fill} />
           </IconButton>
         </MHidden>
-
-        {/* <Searchbar /> */}
         <Box sx={{ flexGrow: 1 }} />
-
         <Stack direction="row" alignItems="center" spacing={{ xs: 0.5, sm: 1.5 }}>
-          {/* <LanguagePopover /> */}
-          {/* <NotificationsPopover /> */}
           <AccountPopover />
         </Stack>
       </ToolbarStyle>
