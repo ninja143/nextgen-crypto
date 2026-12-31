@@ -41,6 +41,12 @@ export const submitSpotOrderInTransaction = async (client, {
   }
 
   const requestHash = hashRequest(request);
+  // Serialize idempotency checks across pairs: the pair lock below cannot
+  // protect the same clientOrderId submitted concurrently for different pairs.
+  await client.query(
+    'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+    [`${Number(userId)}:${clientOrderId.trim()}`]
+  );
   const existing = await client.query(
     `SELECT id, request_hash, status, original_quantity, remaining_quantity,
             filled_quantity, pair, side, order_type, time_in_force, price
