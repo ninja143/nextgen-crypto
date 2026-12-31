@@ -51,6 +51,7 @@ const sidebarConfig = [
     subheader: 'Trading & Verification',
     items: [
       { title: 'Liquidity Router', path: PATH_DASHBOARD.general.liquidityRouter, icon: ICONS.liquidityRouter },
+      { title: 'Liquidity Operations', path: PATH_DASHBOARD.general.liquidityOperations, icon: ICONS.liquidityOperations },
       {
         title: 'Execution Transparency',
         path: PATH_DASHBOARD.general.executionTransparency,
