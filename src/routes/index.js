@@ -168,6 +168,7 @@ const InstitutionalApiKeys = Loadable(lazy(() => import('../pages/InstitutionalA
 const ComplianceAdmin = Loadable(lazy(() => import('../pages/ComplianceAdmin')));
 const DerivativesDesk = Loadable(lazy(() => import('../pages/DerivativesDesk')));
 const LiquidityRouter = Loadable(lazy(() => import('../pages/LiquidityRouter')));
+const LiquidityOperationsCenter = Loadable(lazy(() => import('../pages/LiquidityOperationsCenter')));
 const CopyTrading = Loadable(lazy(() => import('../pages/CopyTrading')));
 const ReferralAffiliate = Loadable(lazy(() => import('../pages/ReferralAffiliate')));
 const OtcDesk = Loadable(lazy(() => import('../pages/OtcDesk')));
