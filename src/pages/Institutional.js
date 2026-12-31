@@ -57,6 +57,24 @@ const getPendingActionLabel = (pendingAction) => {
   return 'Unfreeze account';
 };
 
+const getPendingActionDescription = ({ pendingAction, action, amount, coin, subs, fromId, toId }) => {
+  if (pendingAction?.type !== 'transfer') {
+    const verb = pendingAction?.nextStatus === 'FROZEN' ? 'Freezing' : 'Unfreezing';
+    return `${verb} ${pendingAction?.sub?.code || 'this sub-account'} will change its ability to participate in institutional fund movements. Please verify the account before proceeding.`;
+  }
+
+  const fromCode = subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected';
+  const toCode = subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected';
+  const accountDetail =
+    action === 'DEPOSIT'
+      ? ` Target: ${toCode}.`
+      : action === 'WITHDRAWAL'
+        ? ` Source: ${fromCode}.`
+        : ` From: ${fromCode}; to: ${toCode}.`;
+
+  return `You are about to submit a ${action.toLowerCase()} of ${amount || '0'} ${coin}.${accountDetail} This moves funds between the selected institutional accounts.`;
+};
+
 export default function Institutional() {
   const [desk, setDesk] = useState(null);
   const [subs, setSubs] = useState([]);
@@ -530,30 +548,7 @@ export default function Institutional() {
           <DialogTitle>{getPendingActionTitle(pendingAction)}</DialogTitle>
           <DialogContent>
             <Typography variant="body2" color="text.secondary">
-              {pendingAction?.type === 'transfer' ? (
-                <>
-                  You are about to submit a {action.toLowerCase()} of {amount || '0'} {coin}.
-                  {action === 'DEPOSIT' && (
-                    <> Target: {subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected'}.</>
-                  )}
-                  {action === 'WITHDRAWAL' && (
-                    <> Source: {subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected'}.</>
-                  )}
-                  {action === 'BETWEEN' && (
-                    <>
-                      From: {subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected'}; to:{' '}
-                      {subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected'}.
-                    </>
-                  )}{' '}
-                  This moves funds between the selected institutional accounts.
-                </>
-              ) : (
-                <>
-                  {pendingAction?.nextStatus === 'FROZEN' ? 'Freezing' : 'Unfreezing'}{' '}
-                  {pendingAction?.sub?.code || 'this sub-account'} will change its ability to participate in
-                  institutional fund movements. Please verify the account before proceeding.
-                </>
-              )}
+              {getPendingActionDescription({ pendingAction, action, amount, coin, subs, fromId, toId })}
             </Typography>
           </DialogContent>
           <DialogActions>
