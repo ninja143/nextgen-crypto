@@ -39,11 +39,7 @@ export default function AdminAuditTrail() {
       const response = await axios.get('/api/v1/admin/audit-logs', { params: { limit: 100 } });
       setEntries(response.data?.data?.audit_logs || []);
     } catch (err) {
-      setError(
-        err.response?.data?.message?.error ||
-          err.message ||
-          'Unable to load audit records. Admin access is required.'
-      );
+      setError(err.response?.data?.message?.error || err.message || 'Unable to load audit records. Admin access is required.');
     } finally {
       setLoading(false);
     }
@@ -63,7 +59,11 @@ export default function AdminAuditTrail() {
         entry.user_id,
         entry.ip_address,
         typeof entry.details === 'string' ? entry.details : JSON.stringify(entry.details || {})
-      ].some((value) => String(value ?? '').toLowerCase().includes(needle))
+      ].some((value) =>
+        String(value ?? '')
+          .toLowerCase()
+          .includes(needle)
+      )
     );
   }, [entries, query]);
 
@@ -81,11 +81,7 @@ export default function AdminAuditTrail() {
             spacing={2}
           >
             <Box>
-              <Typography
-                variant="h3"
-                component="h1"
-                sx={{ fontSize: { xs: '1.65rem', md: '2rem' } }}
-              >
+              <Typography variant="h3" component="h1" sx={{ fontSize: { xs: '1.65rem', md: '2rem' } }}>
                 Admin audit trail
               </Typography>
               <Typography color="text.secondary" sx={{ mt: 0.75 }}>
@@ -97,8 +93,8 @@ export default function AdminAuditTrail() {
             </Button>
           </Stack>
           <Alert severity="info">
-            Read-only view. Events and details are displayed as recorded by the backend; this page
-            cannot edit or delete audit history.
+            Read-only view. Events and details are displayed as recorded by the backend; this page cannot edit or delete
+            audit history.
           </Alert>
           {error && <Alert severity="error">{error}</Alert>}
           <Card>
@@ -141,9 +137,7 @@ export default function AdminAuditTrail() {
                       {!loading &&
                         filteredEntries.map((entry) => (
                           <TableRow hover key={entry.id}>
-                            <TableCell sx={{ whiteSpace: 'nowrap' }}>
-                              {formatDate(entry.created_at)}
-                            </TableCell>
+                            <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDate(entry.created_at)}</TableCell>
                             <TableCell>
                               <Typography variant="body2" fontWeight={600}>
                                 {entry.action || '—'}
@@ -152,9 +146,7 @@ export default function AdminAuditTrail() {
                             <TableCell>{entry.email || '—'}</TableCell>
                             <TableCell>{entry.user_id ?? '—'}</TableCell>
                             <TableCell>{entry.ip_address || '—'}</TableCell>
-                            <TableCell
-                              sx={{ maxWidth: 360, whiteSpace: 'normal', overflowWrap: 'anywhere' }}
-                            >
+                            <TableCell sx={{ maxWidth: 360, whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
                               <Typography
                                 variant="caption"
                                 component="pre"
