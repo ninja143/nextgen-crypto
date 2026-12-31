@@ -30,6 +30,7 @@ import Page from '../components/Page';
 export default function PortfolioMargin() {
   const [account, setAccount] = useState(null);
   const [positions, setPositions] = useState([]);
+  const [storedHealth, setStoredHealth] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
@@ -70,16 +71,17 @@ export default function PortfolioMargin() {
 
   const fetchHealth = useCallback(async () => {
     try {
-      const res = await axios.get('/api/v1/margin/health');
-      return res.data.data;
+      const res = await axios.get('/api/v1/transparency/margin-health');
+      setStoredHealth(res.data.data || null);
     } catch {
-      return null;
+      setStoredHealth(null);
     }
   }, []);
 
   useEffect(() => {
     fetchAccount();
     fetchPositions();
+    fetchHealth();
 
     const accessToken = window.localStorage.getItem('accessToken');
     const socket = io(
@@ -91,32 +93,33 @@ export default function PortfolioMargin() {
     );
 
     socketRef.current = socket;
-
-    socket.on('connect', () => {
-      console.log('Price WebSocket connected:', socket.id);
-    });
-
-    socket.on('connect_error', (err) => {
-      console.error('Price WebSocket connection error:', err.message);
-    });
-
     socket.on('price-update', (data) => {
       setLivePrices((prev) => ({ ...prev, [data.symbol]: data }));
     });
 
-    // Subscribe to price rooms for each open position symbol
-    positions.forEach((pos) => {
-      if (!subscribedSymbols.has(pos.symbol)) {
-        socket.emit('join-price-room', pos.symbol);
-        setSubscribedSymbols((prev) => new Set([...prev, pos.symbol]));
-      }
+    socket.on('connect_error', (err) => {
+      setError(err.message || 'Price feed connection failed');
     });
 
     return () => {
-      subscribedSymbols.forEach((symbol) => socket.emit('leave-price-room', symbol));
       socket.disconnect();
+      socketRef.current = null;
     };
-  }, [fetchAccount, fetchPositions, positions, subscribedSymbols]);
+  }, [fetchAccount, fetchPositions, fetchHealth]);
+
+  useEffect(() => {
+    const socket = socketRef.current;
+    if (!socket) return;
+
+    const activeSymbols = new Set(positions.map((position) => position.symbol));
+    setSubscribedSymbols((current) => {
+      const next = new Set([...current].filter((symbol) => activeSymbols.has(symbol)));
+      current.forEach((symbol) => {
+        if (!activeSymbols.has(symbol)) socket.emit('leave-price-room', symbol);
+      });
+      return next.size === current.size ? current : next;
+    });
+  }, [positions]);
 
   const handleTransfer = async (e) => {
     e.preventDefault();
@@ -195,7 +198,7 @@ export default function PortfolioMargin() {
     });
   };
 
-  const health = account ? fetchHealth() : null;
+  const health = storedHealth;
 
   return (
     <Page title="Portfolio Margin" subtitle="Cross-collateralized margin trading with health factor monitoring">
@@ -256,53 +259,25 @@ export default function PortfolioMargin() {
             </Card>
           </Grid>
 
-          {/* Health Factor */}
+          {/* Stored margin state — intentionally not presented as a live valuation. */}
           {health && (
             <Grid item xs={12}>
               <Card>
-                <CardHeader title="Margin Health Factor" />
+                <CardHeader title="Stored Margin State" subheader="Not marked to market" />
                 <CardContent>
-                  <Grid container spacing={2}>
-                    <Grid item xs={12} sm={6}>
-                      <Paper
-                        sx={{
-                          p: 2,
-                          textAlign: 'center',
-                          border: health.isLiquidationRisk ? '2px solid #f44336' : '1px solid'
-                        }}
-                      >
-                        <Typography variant="overline" color="text.secondary">
-                          Equity
-                        </Typography>
-                        <Typography variant="h4">{health.equity} USDT</Typography>
-                      </Paper>
-                    </Grid>
-                    <Grid item xs={12} sm={6}>
-                      <Paper
-                        sx={{
-                          p: 2,
-                          textAlign: 'center',
-                          border: health.isLiquidationRisk ? '2px solid #f44336' : '1px solid'
-                        }}
-                      >
-                        <Typography variant="overline" color="text.secondary">
-                          Maintenance Margin
-                        </Typography>
-                        <Typography variant="h4">{health.maintenanceMarginRequired} USDT</Typography>
-                      </Paper>
-                    </Grid>
-                  </Grid>
-                  <Box sx={{ mt: 2, display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 2 }}>
-                    <Typography variant="h3">{health.marginLevel}</Typography>
-                    <Chip
-                      label={health.isLiquidationRisk ? 'Liquidation Risk' : 'Healthy'}
-                      color={health.isLiquidationRisk ? 'error' : 'success'}
-                      size="small"
-                    />
-                  </Box>
-                  <Typography variant="caption" color="text.secondary" sx={{ display: 'block', textAlign: 'center' }}>
-                    Margin level below 100% indicates liquidation risk
-                  </Typography>
+                  <Alert severity="warning" sx={{ mb: 2 }}>
+                    Stored collateral and entry data are not a live valuation. Equity, liquidation distance, and
+                    real-time margin health are not calculated by this view.
+                  </Alert>
+                  {health.available ? (
+                    <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+                      <Chip label={health.valuation_status || 'UNVALUED'} color="warning" />
+                      <Chip label={`Stored positions: ${health.positions?.length || 0}`} />
+                      <Chip label={`Max leverage: ${health.account?.max_leverage ?? '—'}x`} />
+                    </Box>
+                  ) : (
+                    <Typography color="text.secondary">No stored margin account is available.</Typography>
+                  )}
                 </CardContent>
               </Card>
             </Grid>
