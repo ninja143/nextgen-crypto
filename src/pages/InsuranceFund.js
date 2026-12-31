@@ -50,6 +50,26 @@ const entryLabel = {
   ADMIN_WITHDRAWAL: 'Withdrawal'
 };
 
+
+const getConfirmationCopy = (confirmation) => {
+  if (confirmation?.action === 'adl') {
+    return {
+      title: 'Confirm liquidation and ADL',
+      message: `This will settle and liquidate position ${confirmation.positionId}. The action cannot be undone. Confirm the position and mark price before proceeding.`
+    };
+  }
+  if (confirmation?.action === 'deposit') {
+    return {
+      title: 'Confirm fund deposit',
+      message: `This will record a treasury deposit of ${confirmation.amount} USDT in the insurance fund ledger.`
+    };
+  }
+  return {
+    title: 'Confirm fund withdrawal',
+    message: `This will withdraw ${confirmation?.amount} USDT from the insurance fund. The backend will reject amounts above the available balance.`
+  };
+};
+
 export default function InsuranceFund() {
   const [fund, setFund] = useState(null);
   const [ledger, setLedger] = useState([]);
@@ -431,19 +451,11 @@ export default function InsuranceFund() {
 
       <Dialog open={Boolean(confirmation)} onClose={() => setConfirmation(null)} maxWidth="xs" fullWidth>
         <DialogTitle>
-          {confirmation?.action === 'adl'
-            ? 'Confirm liquidation and ADL'
-            : confirmation?.action === 'deposit'
-              ? 'Confirm fund deposit'
-              : 'Confirm fund withdrawal'}
+          {getConfirmationCopy(confirmation).title}
         </DialogTitle>
         <DialogContent>
           <Typography variant="body2" color="text.secondary">
-            {confirmation?.action === 'adl'
-              ? `This will settle and liquidate position ${confirmation.positionId}. The action cannot be undone. Confirm the position and mark price before proceeding.`
-              : confirmation?.action === 'deposit'
-                ? `This will record a treasury deposit of ${confirmation.amount} USDT in the insurance fund ledger.`
-                : `This will withdraw ${confirmation?.amount} USDT from the insurance fund. The backend will reject amounts above the available balance.`}
+            {getConfirmationCopy(confirmation).message}
           </Typography>
           <Alert severity="warning" sx={{ mt: 2 }}>
             These operations require administrator permissions and change fund or position state.
