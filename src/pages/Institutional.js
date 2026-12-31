@@ -45,6 +45,18 @@ const ACTION_COLORS = { DEPOSIT: 'success', WITHDRAWAL: 'warning', BETWEEN: 'inf
 const ROLES = ['ADMIN', 'TREASURY', 'TRADER', 'VIEWER'];
 const ACTIONS = ['DEPOSIT', 'WITHDRAWAL', 'BETWEEN'];
 
+const getPendingActionTitle = (pendingAction) => {
+  if (pendingAction?.type === 'transfer') return 'Confirm institutional fund transfer';
+  if (pendingAction?.nextStatus === 'FROZEN') return 'Freeze sub-account?';
+  return 'Unfreeze sub-account?';
+};
+
+const getPendingActionLabel = (pendingAction) => {
+  if (pendingAction?.type === 'transfer') return 'Confirm transfer';
+  if (pendingAction?.nextStatus === 'FROZEN') return 'Freeze account';
+  return 'Unfreeze account';
+};
+
 export default function Institutional() {
   const [desk, setDesk] = useState(null);
   const [subs, setSubs] = useState([]);
@@ -515,13 +527,7 @@ export default function Institutional() {
           maxWidth="xs"
           fullWidth
         >
-          <DialogTitle>
-            {pendingAction?.type === 'transfer'
-              ? 'Confirm institutional fund transfer'
-              : pendingAction?.nextStatus === 'FROZEN'
-                ? 'Freeze sub-account?'
-                : 'Unfreeze sub-account?'}
-          </DialogTitle>
+          <DialogTitle>{getPendingActionTitle(pendingAction)}</DialogTitle>
           <DialogContent>
             <Typography variant="body2" color="text.secondary">
               {pendingAction?.type === 'transfer' ? (
@@ -535,8 +541,8 @@ export default function Institutional() {
                   )}
                   {action === 'BETWEEN' && (
                     <>
-                      {' '}From: {subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected'};
-                      {' '}to: {subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected'}.
+                      From: {subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected'}; to:{' '}
+                      {subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected'}.
                     </>
                   )}
                   {' '}This moves funds between the selected institutional accounts.
@@ -544,8 +550,8 @@ export default function Institutional() {
               ) : (
                 <>
                   {pendingAction?.nextStatus === 'FROZEN' ? 'Freezing' : 'Unfreezing'}{' '}
-                  {pendingAction?.sub?.code || 'this sub-account'} will change its ability to participate in
-                  institutional fund movements. Please verify the account before proceeding.
+                  {pendingAction?.sub?.code || 'this sub-account'} will change its ability to participate in institutional
+                  fund movements. Please verify the account before proceeding.
                 </>
               )}
             </Typography>
@@ -570,11 +576,7 @@ export default function Institutional() {
                 }
               }}
             >
-              {pendingAction?.type === 'transfer'
-                ? 'Confirm transfer'
-                : pendingAction?.nextStatus === 'FROZEN'
-                  ? 'Freeze account'
-                  : 'Unfreeze account'}
+              {getPendingActionLabel(pendingAction)}
             </Button>
           </DialogActions>
         </Dialog>
