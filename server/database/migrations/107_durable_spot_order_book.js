@@ -9,14 +9,14 @@ export const up = async (poolArg) => {
   const client = await dbPool.connect();
   try {
     await client.query('BEGIN');
-    await client.query(\`
+    await client.query(`
       CREATE TABLE IF NOT EXISTS exchange_order_books (
         pair VARCHAR(30) PRIMARY KEY,
         sequence BIGINT NOT NULL DEFAULT 0,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
-    \`);
-    await client.query(\`
+    `);
+    await client.query(`
       CREATE TABLE IF NOT EXISTS exchange_orders (
         id BIGSERIAL PRIMARY KEY,
         user_id INTEGER NOT NULL REFERENCES users(id),
@@ -38,17 +38,17 @@ export const up = async (poolArg) => {
         CHECK (filled_quantity + remaining_quantity = original_quantity),
         CHECK ((order_type = 'MARKET' AND price IS NULL) OR (order_type = 'LIMIT' AND price > 0))
       )
-    \`);
-    await client.query(\`
+    `);
+    await client.query(`
       CREATE INDEX IF NOT EXISTS idx_exchange_orders_book_priority
       ON exchange_orders (pair, side, price, sequence)
       WHERE status IN ('OPEN', 'PARTIALLY_FILLED') AND remaining_quantity > 0
-    \`);
-    await client.query(\`
+    `);
+    await client.query(`
       CREATE INDEX IF NOT EXISTS idx_exchange_orders_user_created
       ON exchange_orders (user_id, created_at DESC)
-    \`);
-    await client.query(\`
+    `);
+    await client.query(`
       CREATE TABLE IF NOT EXISTS exchange_fills (
         id BIGSERIAL PRIMARY KEY,
         pair VARCHAR(30) NOT NULL,
@@ -61,11 +61,11 @@ export const up = async (poolArg) => {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (maker_order_id, taker_order_id)
       )
-    \`);
-    await client.query(\`
+    `);
+    await client.query(`
       CREATE INDEX IF NOT EXISTS idx_exchange_fills_pair_created
       ON exchange_fills (pair, created_at DESC)
-    \`);
+    `);
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK');
