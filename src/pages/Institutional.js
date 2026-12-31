@@ -7,6 +7,10 @@ import {
   Card,
   CardContent,
   CardHeader,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   Grid,
   Button,
   TextField,
@@ -41,6 +45,37 @@ const ACTION_COLORS = { DEPOSIT: 'success', WITHDRAWAL: 'warning', BETWEEN: 'inf
 const ROLES = ['ADMIN', 'TREASURY', 'TRADER', 'VIEWER'];
 const ACTIONS = ['DEPOSIT', 'WITHDRAWAL', 'BETWEEN'];
 
+const getPendingActionTitle = (pendingAction) => {
+  if (pendingAction?.type === 'transfer') return 'Confirm institutional fund transfer';
+  if (pendingAction?.nextStatus === 'FROZEN') return 'Freeze sub-account?';
+  return 'Unfreeze sub-account?';
+};
+
+const getPendingActionLabel = (pendingAction) => {
+  if (pendingAction?.type === 'transfer') return 'Confirm transfer';
+  if (pendingAction?.nextStatus === 'FROZEN') return 'Freeze account';
+  return 'Unfreeze account';
+};
+
+const getPendingActionDescription = ({ pendingAction, action, amount, coin, subs, fromId, toId }) => {
+  if (pendingAction?.type !== 'transfer') {
+    const verb = pendingAction?.nextStatus === 'FROZEN' ? 'Freezing' : 'Unfreezing';
+    return `${verb} ${
+      pendingAction?.sub?.code || 'this sub-account'
+    } will change its ability to participate in institutional fund movements. Please verify the account before proceeding.`;
+  }
+
+  const fromCode = subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected';
+  const toCode = subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected';
+  let accountDetail = ` From: ${fromCode}; to: ${toCode}.`;
+  if (action === 'DEPOSIT') accountDetail = ` Target: ${toCode}.`;
+  if (action === 'WITHDRAWAL') accountDetail = ` Source: ${fromCode}.`;
+
+  return `You are about to submit a ${action.toLowerCase()} of ${
+    amount || '0'
+  } ${coin}.${accountDetail} This moves funds between the selected institutional accounts.`;
+};
+
 export default function Institutional() {
   const [desk, setDesk] = useState(null);
   const [subs, setSubs] = useState([]);
@@ -49,6 +84,7 @@ export default function Institutional() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [success, setSuccess] = useState(null);
+  const [pendingAction, setPendingAction] = useState(null);
 
   // create sub-account
   const [subLabel, setSubLabel] = useState('');
@@ -282,7 +318,15 @@ export default function Institutional() {
                   <Grid item xs={12} sm={3}>
                     <FormControl fullWidth size="small">
                       <InputLabel>Action</InputLabel>
-                      <Select value={action} onChange={(e) => setAction(e.target.value)} label="Action">
+                      <Select
+                        value={action}
+                        onChange={(e) => {
+                          setAction(e.target.value);
+                          setFromId('');
+                          setToId('');
+                        }}
+                        label="Action"
+                      >
                         {ACTIONS.map((a) => (
                           <MenuItem key={a} value={a}>
                             {a}
@@ -314,7 +358,7 @@ export default function Institutional() {
                   <Grid item xs={12} sm={3}>
                     <Button
                       variant="contained"
-                      onClick={sendTransfer}
+                      onClick={() => setPendingAction({ type: 'transfer' })}
                       disabled={loading}
                       fullWidth
                       size="small"
@@ -328,8 +372,8 @@ export default function Institutional() {
                       <FormControl fullWidth size="small">
                         <InputLabel>{action === 'DEPOSIT' ? 'Target sub-account' : 'Source sub-account'}</InputLabel>
                         <Select
-                          value={toId}
-                          onChange={(e) => setToId(e.target.value)}
+                          value={action === 'BETWEEN' ? fromId : toId}
+                          onChange={(e) => (action === 'BETWEEN' ? setFromId(e.target.value) : setToId(e.target.value))}
                           label={action === 'DEPOSIT' ? 'Target sub-account' : 'Source sub-account'}
                         >
                           {subs.map((s) => (
@@ -346,8 +390,8 @@ export default function Institutional() {
                       <FormControl fullWidth size="small">
                         <InputLabel>{action === 'WITHDRAWAL' ? 'Source sub-account' : 'Target sub-account'}</InputLabel>
                         <Select
-                          value={fromId}
-                          onChange={(e) => setFromId(e.target.value)}
+                          value={action === 'BETWEEN' ? toId : fromId}
+                          onChange={(e) => (action === 'BETWEEN' ? setToId(e.target.value) : setFromId(e.target.value))}
                           label={action === 'WITHDRAWAL' ? 'Source sub-account' : 'Target sub-account'}
                         >
                           {subs.map((s) => (
@@ -415,7 +459,13 @@ export default function Institutional() {
                           size="small"
                           variant="outlined"
                           startIcon={s.status === 'FROZEN' ? <UnfreezeIcon /> : <FreezeIcon />}
-                          onClick={() => toggleFreeze(s)}
+                          onClick={() =>
+                            setPendingAction({
+                              type: 'status',
+                              sub: s,
+                              nextStatus: s.status === 'FROZEN' ? 'ACTIVE' : 'FROZEN'
+                            })
+                          }
                           disabled={loading}
                         >
                           {s.status === 'FROZEN' ? 'Unfreeze' : 'Freeze'}
@@ -490,6 +540,42 @@ export default function Institutional() {
             </TableContainer>
           </CardContent>
         </Card>
+        <Dialog
+          open={Boolean(pendingAction)}
+          onClose={() => !loading && setPendingAction(null)}
+          maxWidth="xs"
+          fullWidth
+        >
+          <DialogTitle>{getPendingActionTitle(pendingAction)}</DialogTitle>
+          <DialogContent>
+            <Typography variant="body2" color="text.secondary">
+              {getPendingActionDescription({ pendingAction, action, amount, coin, subs, fromId, toId })}
+            </Typography>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setPendingAction(null)} disabled={loading}>
+              Cancel
+            </Button>
+            <Button
+              variant="contained"
+              color={pendingAction?.type === 'status' && pendingAction?.nextStatus === 'FROZEN' ? 'warning' : 'primary'}
+              disabled={loading}
+              onClick={async () => {
+                const actionToConfirm = pendingAction;
+                setPendingAction(null);
+                if (actionToConfirm?.type === 'transfer') await sendTransfer();
+                if (actionToConfirm?.type === 'status') {
+                  await toggleFreeze({
+                    ...actionToConfirm.sub,
+                    status: actionToConfirm.nextStatus === 'ACTIVE' ? 'FROZEN' : 'ACTIVE'
+                  });
+                }
+              }}
+            >
+              {getPendingActionLabel(pendingAction)}
+            </Button>
+          </DialogActions>
+        </Dialog>
       </Box>
     </Page>
   );
