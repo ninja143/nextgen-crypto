@@ -109,6 +109,7 @@ export default function Router() {
         { path: 'compliance-admin', element: <ComplianceAdmin /> },
         { path: 'derivatives-desk', element: <DerivativesDesk /> },
         { path: 'liquidity-router', element: <LiquidityRouter /> },
+        { path: 'liquidity-operations', element: <LiquidityOperationsCenter /> }
         { path: 'copy-trading', element: <CopyTrading /> },
         { path: 'referral-affiliate', element: <ReferralAffiliate /> },
         { path: 'otc-desk', element: <OtcDesk /> },
