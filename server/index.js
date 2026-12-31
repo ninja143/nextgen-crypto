@@ -44,6 +44,7 @@ import { ensureLedgerAccount, ensureUserLedgerAccount, ensureInstitutionalSubAcc
 import { ledgerInternals } from './services/ledger/ledgerValidation.js';
 import { up as initializeLedgerFoundation } from './database/migrations/014_ledger_foundation.js';
 import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
+import { up as initializeDurableSpotOrderBook } from './database/migrations/107_durable_spot_order_book.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -8101,6 +8102,7 @@ async function start() {
     await initializeMobile();
     await initializeLedgerFoundation();
     await initializeTransactionLifecycle();
+    await initializeDurableSpotOrderBook();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('❌ Database schema initialization failed; refusing to start:', err);
