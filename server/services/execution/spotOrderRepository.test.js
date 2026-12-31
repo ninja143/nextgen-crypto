@@ -76,7 +76,7 @@ test('cancels only the authenticated owner order under the pair lock', async () 
         return { rows: [{ id: 42, user_id: 7, pair: 'BTC/USDT', status: 'PARTIALLY_FILLED', remaining_quantity: '0.4', filled_quantity: '0.6' }] };
       }
       if (statement.includes('UPDATE exchange_orders')) {
-        return { rows: [{ id: 42, pair: 'BTC/USDT', side: 'BUY', order_type: 'LIMIT', status: 'CANCELLED', original_quantity: '1', remaining_quantity: '0.4', filled_quantity: '0.6' }] };
+        return { rows: [{ id: 42, pair: 'BTC/USDT', side: 'BUY', order_type: 'LIMIT', status: 'PARTIALLY_FILLED_CANCELLED', original_quantity: '1', remaining_quantity: '0.4', filled_quantity: '0.6' }] };
       }
       return { rows: [] };
     }
@@ -84,7 +84,7 @@ test('cancels only the authenticated owner order under the pair lock', async () 
 
   const result = await cancelSpotOrderInTransaction(client, { userId: 7, orderId: 42 });
   assert.equal(calls[1].statement.includes('pg_advisory_xact_lock'), true);
-  assert.equal(result.status, 'CANCELLED');
+  assert.equal(result.status, 'PARTIALLY_FILLED_CANCELLED');
   assert.equal(result.remaining_quantity, '0.4');
   assert.equal(result.filled_quantity, '0.6');
 });
