@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import axios from 'axios';
 import { Icon } from '@iconify/react';
+import { Link as RouterLink } from 'react-router-dom';
 import {
   Alert,
   Box,
@@ -256,8 +257,8 @@ export default function MarketOverview() {
                     <TableCell align="right">
                       <Button
                         size="small"
-                        component="a"
-                        href={PATH_DASHBOARD.general.derivativesDesk}
+                        component={RouterLink}
+                        to={PATH_DASHBOARD.general.derivativesDesk}
                         variant="text"
                       >
                         Trade
