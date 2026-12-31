@@ -50,7 +50,6 @@ const entryLabel = {
   ADMIN_WITHDRAWAL: 'Withdrawal'
 };
 
-
 const getConfirmationCopy = (confirmation) => {
   if (confirmation?.action === 'adl') {
     return {
@@ -85,6 +84,7 @@ export default function InsuranceFund() {
   const [adlPositionId, setAdlPositionId] = useState('');
   const [adlMark, setAdlMark] = useState('');
   const [confirmation, setConfirmation] = useState(null);
+  const invalidAdlMark = adlMark !== '' && (!Number.isFinite(Number(adlMark)) || Number(adlMark) <= 0);
 
   const flash = (msg) => {
     setSuccess(null);
@@ -429,6 +429,8 @@ export default function InsuranceFund() {
               fullWidth
               value={adlMark}
               onChange={(e) => setAdlMark(e.target.value)}
+              error={invalidAdlMark}
+              helperText={invalidAdlMark ? 'Enter a positive mark price.' : 'If omitted, the backend may use a configured symbol mark or entry price.'}
             />
             <Typography variant="body2" color="text.secondary">
               Settlement shortfall beyond the trader's collateral is covered by the insurance fund. Surplus is returned
@@ -442,7 +444,7 @@ export default function InsuranceFund() {
           <Button
             variant="contained"
             onClick={() => setConfirmation({ action: 'adl', positionId: adlPositionId, markPrice: adlMark })}
-            disabled={loading || !Number.isInteger(Number(adlPositionId)) || Number(adlPositionId) <= 0}
+            disabled={loading || !Number.isInteger(Number(adlPositionId)) || Number(adlPositionId) <= 0 || invalidAdlMark}
           >
             Review ADL
           </Button>
@@ -450,9 +452,7 @@ export default function InsuranceFund() {
       </Dialog>
 
       <Dialog open={Boolean(confirmation)} onClose={() => setConfirmation(null)} maxWidth="xs" fullWidth>
-        <DialogTitle>
-          {getConfirmationCopy(confirmation).title}
-        </DialogTitle>
+        <DialogTitle>{getConfirmationCopy(confirmation).title}</DialogTitle>
         <DialogContent>
           <Typography variant="body2" color="text.secondary">
             {getConfirmationCopy(confirmation).message}
@@ -462,7 +462,9 @@ export default function InsuranceFund() {
           </Alert>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setConfirmation(null)} disabled={loading}>Cancel</Button>
+          <Button onClick={() => setConfirmation(null)} disabled={loading}>
+            Cancel
+          </Button>
           <Button
             variant="contained"
             color={confirmation?.action === 'adl' || confirmation?.action === 'withdraw' ? 'error' : 'primary'}
