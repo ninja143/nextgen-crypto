@@ -100,7 +100,11 @@ const sidebarConfig = [
       { title: 'KYC & AML', path: PATH_DASHBOARD.general.kycCompliance, icon: ICONS.compliance },
       { title: 'Compliance Administration', path: PATH_DASHBOARD.general.complianceAdmin, icon: ICONS.complianceAdmin },
       { title: 'User Directory', path: PATH_DASHBOARD.admin.users, icon: ICONS.adminUsers },
-      { title: 'Financial Operations', path: PATH_DASHBOARD.admin.financialOperations, icon: ICONS.financialOperations },
+      {
+        title: 'Financial Operations',
+        path: PATH_DASHBOARD.admin.financialOperations,
+        icon: ICONS.financialOperations
+      },
       { title: 'Admin Audit Trail', path: '/en-US/admin/audit-logs', icon: ICONS.auditTrail }
     ]
   },
