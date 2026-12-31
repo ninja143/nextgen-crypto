@@ -59,6 +59,8 @@ export const up = async (poolArg) => {
         price NUMERIC(30, 8) NOT NULL CHECK (price > 0),
         quantity NUMERIC(30, 8) NOT NULL CHECK (quantity > 0),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CHECK (maker_order_id <> taker_order_id),
+        CHECK (maker_user_id <> taker_user_id),
         UNIQUE (maker_order_id, taker_order_id)
       )
     `);
