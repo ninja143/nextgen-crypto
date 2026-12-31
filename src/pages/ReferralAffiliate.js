@@ -132,20 +132,40 @@ export default function ReferralAffiliate() {
         {profile && (
           <>
             <Card sx={{ mb: 3 }}>
-              <CardContent sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 2 }}>
+              <CardContent
+                sx={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 2
+                }}
+              >
                 <Box>
-                  <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>Your referral code</Typography>
-                  <Typography variant="body2" color="text.secondary">Share this code with people you invite to NextGen Crypto.</Typography>
-                  <Typography variant="h6" sx={{ mt: 1, letterSpacing: 1 }}>{referralCode || 'Not available'}</Typography>
+                  <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                    Your referral code
+                  </Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    Share this code with people you invite to NextGen Crypto.
+                  </Typography>
+                  <Typography variant="h6" sx={{ mt: 1, letterSpacing: 1 }}>
+                    {referralCode || 'Not available'}
+                  </Typography>
                 </Box>
-                <Button variant="outlined" disabled={!referralCode} onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(referralCode);
-                    flash('Referral code copied.');
-                  } catch {
-                    setError('Clipboard access is unavailable in this browser.');
-                  }
-                }}>Copy code</Button>
+                <Button
+                  variant="outlined"
+                  disabled={!referralCode}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(referralCode);
+                      flash('Referral code copied.');
+                    } catch {
+                      setError('Clipboard access is unavailable in this browser.');
+                    }
+                  }}
+                >
+                  Copy code
+                </Button>
               </CardContent>
             </Card>
             <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 1, sm: 2, md: 4 }, gap: 2, mb: 3 }}>
@@ -237,7 +257,12 @@ export default function ReferralAffiliate() {
             title="Payout Pipeline"
             subheader="Sweep pending earnings into your USDT wallet. Minimum payout threshold applies."
             action={
-              <Button variant="contained" color="primary" disabled={payingOut || !profile || Number(profile.pending_earnings_usdt || 0) <= 0} onClick={() => setPayoutConfirmOpen(true)}>
+              <Button
+                variant="contained"
+                color="primary"
+                disabled={payingOut || !profile || Number(profile.pending_earnings_usdt || 0) <= 0}
+                onClick={() => setPayoutConfirmOpen(true)}
+              >
                 {payingOut ? 'Processing…' : 'Request Payout'}
               </Button>
             }
@@ -367,7 +392,9 @@ export default function ReferralAffiliate() {
           </DialogContent>
           <DialogActions>
             <Button onClick={() => setPayoutConfirmOpen(false)}>Cancel</Button>
-            <Button variant="contained" onClick={requestPayout} disabled={payingOut}>Confirm payout</Button>
+            <Button variant="contained" onClick={requestPayout} disabled={payingOut}>
+              Confirm payout
+            </Button>
           </DialogActions>
         </Dialog>
       </Box>
