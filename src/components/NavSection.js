@@ -88,6 +88,9 @@ function NavItem({ item, isShow }) {
     return (
       <>
         <ListItemStyle
+          component="button"
+          aria-expanded={open}
+          aria-label={`${title} navigation section`}
           onClick={handleOpen}
           sx={{
             ...(isActiveRoot && activeRootStyle)
@@ -181,6 +184,16 @@ NavSection.propTypes = {
 export default function NavSection({ navConfig, isShow = true, ...other }) {
   const { user } = useAuth();
   const AdminItems = [
+    {
+      title: 'Overview',
+      path: PATH_DASHBOARD.admin.overview,
+      icon: <Icon icon="carbon:dashboard" style={{ fontSize: '25px' }} />
+    },
+    {
+      title: 'Compliance',
+      path: PATH_DASHBOARD.general.complianceAdmin,
+      icon: <Icon icon="carbon:security" style={{ fontSize: '25px' }} />
+    },
     {
       title: 'Send Message',
       path: PATH_DASHBOARD.admin.sendMessage,

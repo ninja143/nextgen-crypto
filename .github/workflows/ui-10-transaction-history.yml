@@ -1,0 +1,25 @@
+name: UI-10 Transaction History
+on:
+  push:
+    branches:
+      - feature/ui-10-transaction-history
+  pull_request:
+    branches:
+      - release/dev
+    paths:
+      - 'src/**'
+      - '.github/workflows/ui-10-transaction-history.yml'
+      - 'package.json'
+      - 'package-lock.json'
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build

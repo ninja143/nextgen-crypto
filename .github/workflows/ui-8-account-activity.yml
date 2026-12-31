@@ -1,0 +1,23 @@
+name: UI-8 Account Activity
+on:
+  pull_request:
+    branches: [release/dev]
+    paths:
+      - 'src/pages/AccountActivity.js'
+      - 'src/routes/**'
+      - 'src/layouts/dashboard/SidebarConfig.js'
+      - '.github/workflows/ui-8-account-activity.yml'
+  push:
+    branches: [feature/ui-8-account-activity]
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build

@@ -1,0 +1,25 @@
+name: UI-15 Portfolio Margin Valuation Safety
+on:
+  push:
+    branches:
+      - feature/ui-15-portfolio-margin-valuation-safety
+  pull_request:
+    branches:
+      - release/dev
+    paths:
+      - 'src/**'
+      - '.github/workflows/ui-15-portfolio-margin-valuation-safety.yml'
+      - 'package.json'
+      - 'package-lock.json'
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build

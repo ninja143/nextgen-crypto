@@ -50,6 +50,25 @@ const entryLabel = {
   ADMIN_WITHDRAWAL: 'Withdrawal'
 };
 
+const getConfirmationCopy = (confirmation) => {
+  if (confirmation?.action === 'adl') {
+    return {
+      title: 'Confirm liquidation and ADL',
+      message: `This will settle and liquidate position ${confirmation.positionId}. The action cannot be undone. Confirm the position and mark price before proceeding.`
+    };
+  }
+  if (confirmation?.action === 'deposit') {
+    return {
+      title: 'Confirm fund deposit',
+      message: `This will record a treasury deposit of ${confirmation.amount} USDT in the insurance fund ledger.`
+    };
+  }
+  return {
+    title: 'Confirm fund withdrawal',
+    message: `This will withdraw ${confirmation?.amount} USDT from the insurance fund. The backend will reject amounts above the available balance.`
+  };
+};
+
 export default function InsuranceFund() {
   const [fund, setFund] = useState(null);
   const [ledger, setLedger] = useState([]);
@@ -64,6 +83,8 @@ export default function InsuranceFund() {
   const [adlOpen, setAdlOpen] = useState(false);
   const [adlPositionId, setAdlPositionId] = useState('');
   const [adlMark, setAdlMark] = useState('');
+  const [confirmation, setConfirmation] = useState(null);
+  const invalidAdlMark = adlMark !== '' && (!Number.isFinite(Number(adlMark)) || Number(adlMark) <= 0);
 
   const flash = (msg) => {
     setSuccess(null);
@@ -242,7 +263,12 @@ export default function InsuranceFund() {
                     onChange={(e) => setDepositAmount(e.target.value)}
                     sx={{ width: 140 }}
                   />
-                  <Button variant="outlined" startIcon={<DepositIcon />} onClick={deposit} disabled={loading}>
+                  <Button
+                    variant="outlined"
+                    startIcon={<DepositIcon />}
+                    onClick={() => setConfirmation({ action: 'deposit', amount: depositAmount })}
+                    disabled={loading || !Number.isFinite(Number(depositAmount)) || Number(depositAmount) <= 0}
+                  >
                     Deposit to Fund
                   </Button>
                 </Box>
@@ -255,7 +281,12 @@ export default function InsuranceFund() {
                     onChange={(e) => setWithdrawAmount(e.target.value)}
                     sx={{ width: 140 }}
                   />
-                  <Button variant="outlined" startIcon={<WithdrawIcon />} onClick={withdraw} disabled={loading}>
+                  <Button
+                    variant="outlined"
+                    startIcon={<WithdrawIcon />}
+                    onClick={() => setConfirmation({ action: 'withdraw', amount: withdrawAmount })}
+                    disabled={loading || !Number.isFinite(Number(withdrawAmount)) || Number(withdrawAmount) <= 0}
+                  >
                     Sweep to Treasury
                   </Button>
                 </Box>
@@ -392,23 +423,67 @@ export default function InsuranceFund() {
               onChange={(e) => setAdlPositionId(e.target.value)}
             />
             <TextField
-              label="Mark price (optional — defaults to feed)"
+              label="Mark price (optional)"
               type="number"
               size="small"
               fullWidth
               value={adlMark}
               onChange={(e) => setAdlMark(e.target.value)}
+              error={invalidAdlMark}
+              helperText={
+                invalidAdlMark
+                  ? 'Enter a positive mark price.'
+                  : 'If omitted, the backend may use a configured symbol mark or entry price.'
+              }
             />
             <Typography variant="body2" color="text.secondary">
               Settlement shortfall beyond the trader's collateral is covered by the insurance fund. Surplus is returned
-              to the trader.
+              to the trader. If no mark price is supplied, the backend uses its configured symbol mark or falls back to
+              the position entry price; this is not guaranteed to be a live market price.
             </Typography>
           </Box>
         </DialogContent>
         <DialogActions sx={{ p: 2.5, gap: 1 }}>
           <Button onClick={() => setAdlOpen(false)}>Cancel</Button>
-          <Button variant="contained" onClick={runAdl} disabled={loading}>
-            Settle Position
+          <Button
+            variant="contained"
+            onClick={() => setConfirmation({ action: 'adl', positionId: adlPositionId, markPrice: adlMark })}
+            disabled={
+              loading || !Number.isInteger(Number(adlPositionId)) || Number(adlPositionId) <= 0 || invalidAdlMark
+            }
+          >
+            Review ADL
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={Boolean(confirmation)} onClose={() => setConfirmation(null)} maxWidth="xs" fullWidth>
+        <DialogTitle>{getConfirmationCopy(confirmation).title}</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary">
+            {getConfirmationCopy(confirmation).message}
+          </Typography>
+          <Alert severity="warning" sx={{ mt: 2 }}>
+            These operations require administrator permissions and change fund or position state.
+          </Alert>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setConfirmation(null)} disabled={loading}>
+            Cancel
+          </Button>
+          <Button
+            variant="contained"
+            color={confirmation?.action === 'adl' || confirmation?.action === 'withdraw' ? 'error' : 'primary'}
+            disabled={loading}
+            onClick={async () => {
+              const action = confirmation?.action;
+              setConfirmation(null);
+              if (action === 'adl') await runAdl();
+              if (action === 'deposit') await deposit();
+              if (action === 'withdraw') await withdraw();
+            }}
+          >
+            Confirm {confirmation?.action === 'adl' ? 'ADL' : confirmation?.action}
           </Button>
         </DialogActions>
       </Dialog>

@@ -17,7 +17,12 @@ import {
   Alert,
   Chip,
   Typography,
-  LinearProgress
+  LinearProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogContentText,
+  DialogTitle
 } from '@mui/material';
 import axios from '../utils/axios';
 import Page from '../components/Page';
@@ -34,6 +39,8 @@ export default function ReferralAffiliate() {
   const [payouts, setPayouts] = useState([]);
   const [referees, setReferees] = useState([]);
   const [tiers, setTiers] = useState([]);
+  const [referralCode, setReferralCode] = useState('');
+  const [payoutConfirmOpen, setPayoutConfirmOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [payingOut, setPayingOut] = useState(false);
   const [error, setError] = useState(null);
@@ -48,8 +55,12 @@ export default function ReferralAffiliate() {
   const fetchDashboard = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await axios.get('/api/v1/affiliate/dashboard');
+      const [res, referralRes] = await Promise.all([
+        axios.get('/api/v1/affiliate/dashboard'),
+        axios.get('/api/v1/referrals')
+      ]);
       const d = res.data.data || {};
+      setReferralCode(referralRes.data?.data?.referral_code || '');
       setProfile(d.profile);
       setCommissions(d.commissions || []);
       setPayouts(d.payouts || []);
@@ -67,6 +78,7 @@ export default function ReferralAffiliate() {
   }, [fetchDashboard]);
 
   const requestPayout = async () => {
+    setPayoutConfirmOpen(false);
     setPayingOut(true);
     flash(null);
     try {
@@ -119,6 +131,43 @@ export default function ReferralAffiliate() {
 
         {profile && (
           <>
+            <Card sx={{ mb: 3 }}>
+              <CardContent
+                sx={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 2
+                }}
+              >
+                <Box>
+                  <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                    Your referral code
+                  </Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    Share this code with people you invite to NextGen Crypto.
+                  </Typography>
+                  <Typography variant="h6" sx={{ mt: 1, letterSpacing: 1 }}>
+                    {referralCode || 'Not available'}
+                  </Typography>
+                </Box>
+                <Button
+                  variant="outlined"
+                  disabled={!referralCode}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(referralCode);
+                      flash('Referral code copied.');
+                    } catch {
+                      setError('Clipboard access is unavailable in this browser.');
+                    }
+                  }}
+                >
+                  Copy code
+                </Button>
+              </CardContent>
+            </Card>
             <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 1, sm: 2, md: 4 }, gap: 2, mb: 3 }}>
               <Card>
                 <CardContent>
@@ -208,7 +257,12 @@ export default function ReferralAffiliate() {
             title="Payout Pipeline"
             subheader="Sweep pending earnings into your USDT wallet. Minimum payout threshold applies."
             action={
-              <Button variant="contained" color="primary" disabled={payingOut || !profile} onClick={requestPayout}>
+              <Button
+                variant="contained"
+                color="primary"
+                disabled={payingOut || !profile || Number(profile.pending_earnings_usdt || 0) <= 0}
+                onClick={() => setPayoutConfirmOpen(true)}
+              >
                 {payingOut ? 'Processing…' : 'Request Payout'}
               </Button>
             }
@@ -219,8 +273,8 @@ export default function ReferralAffiliate() {
                 No payouts processed yet.
               </Typography>
             ) : (
-              <TableContainer>
-                <Table size="small">
+              <TableContainer sx={{ overflowX: 'auto' }}>
+                <Table size="small" sx={{ minWidth: 560 }}>
                   <TableHead>
                     <TableRow>
                       <TableCell>Date</TableCell>
@@ -255,8 +309,8 @@ export default function ReferralAffiliate() {
                 No commissions recorded yet. Share your referral link to start earning.
               </Typography>
             ) : (
-              <TableContainer>
-                <Table size="small">
+              <TableContainer sx={{ overflowX: 'auto' }}>
+                <Table size="small" sx={{ minWidth: 760 }}>
                   <TableHead>
                     <TableRow>
                       <TableCell>Trader</TableCell>
@@ -297,8 +351,8 @@ export default function ReferralAffiliate() {
                 No direct referrals yet.
               </Typography>
             ) : (
-              <TableContainer>
-                <Table size="small">
+              <TableContainer sx={{ overflowX: 'auto' }}>
+                <Table size="small" sx={{ minWidth: 480 }}>
                   <TableHead>
                     <TableRow>
                       <TableCell>Name</TableCell>
@@ -326,6 +380,23 @@ export default function ReferralAffiliate() {
             Loading affiliate dashboard…
           </Typography>
         )}
+        <Dialog open={payoutConfirmOpen} onClose={() => setPayoutConfirmOpen(false)}>
+          <DialogTitle>Confirm affiliate payout</DialogTitle>
+          <DialogContent>
+            <DialogContentText>
+              This will transfer your available pending affiliate earnings to your USDT wallet. Continue?
+            </DialogContentText>
+            <Typography variant="subtitle1" sx={{ mt: 2, fontWeight: 700 }}>
+              {usdt(profile?.pending_earnings_usdt)} USDT
+            </Typography>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setPayoutConfirmOpen(false)}>Cancel</Button>
+            <Button variant="contained" onClick={requestPayout} disabled={payingOut}>
+              Confirm payout
+            </Button>
+          </DialogActions>
+        </Dialog>
       </Box>
     </Page>
   );

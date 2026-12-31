@@ -29,6 +29,28 @@ import Page from '../components/Page';
 
 const COINS = ['USDT', 'BTC', 'ETH'];
 
+const getConfirmationTitle = (action) => {
+  if (action?.type === 'create') return 'Review custody proposal';
+  if (action?.type === 'approve') return 'Confirm proposal approval';
+  return 'Reject custody proposal?';
+};
+
+const getConfirmationLabel = (action) => {
+  if (action?.type === 'create') return 'Create proposal';
+  if (action?.type === 'approve') return 'Record approval';
+  return 'Reject proposal';
+};
+
+const getConfirmationDescription = (action) => {
+  if (action?.type === 'create') {
+    return 'This creates an immutable proposal for signer review. It does not broadcast a blockchain transaction or move funds.';
+  }
+  if (action?.type === 'approve') {
+    return 'Your approval is recorded against this proposal. Reaching the threshold only marks it READY; this action does not execute a transaction or move funds.';
+  }
+  return 'This marks the proposal as rejected. Rejection is recorded and the proposal will no longer be eligible for approval.';
+};
+
 export default function MultiSigCustody() {
   const [vaults, setVaults] = useState([]);
   const [selectedVault, setSelectedVault] = useState(null);
@@ -38,6 +60,7 @@ export default function MultiSigCustody() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [success, setSuccess] = useState(null);
+  const [pendingAction, setPendingAction] = useState(null);
 
   // create vault dialog
   const [createOpen, setCreateOpen] = useState(false);
@@ -143,8 +166,7 @@ export default function MultiSigCustody() {
     }
   };
 
-  const createProposal = async (e) => {
-    e.preventDefault();
+  const submitProposal = async () => {
     setLoading(true);
     try {
       await axios.post('/api/v1/multisig/proposals', {
@@ -165,6 +187,11 @@ export default function MultiSigCustody() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const createProposal = (e) => {
+    e.preventDefault();
+    setPendingAction({ type: 'create' });
   };
 
   const signProposal = async (id) => {
@@ -234,7 +261,7 @@ export default function MultiSigCustody() {
                   variant="outlined"
                   color="warning"
                   disabled={loading}
-                  onClick={() => signProposal(p.id)}
+                  onClick={() => setPendingAction({ type: 'approve', proposal: p })}
                 >
                   Approve
                 </Button>
@@ -245,7 +272,7 @@ export default function MultiSigCustody() {
                   variant="text"
                   color="error"
                   disabled={loading}
-                  onClick={() => rejectProposal(p.id)}
+                  onClick={() => setPendingAction({ type: 'reject', proposal: p })}
                 >
                   Reject
                 </Button>
@@ -539,9 +566,10 @@ export default function MultiSigCustody() {
                 inputProps={{ min: 0.00000001 }}
               />
               <TextField
-                label="Destination (optional)"
+                label="Destination"
                 value={pDestination}
                 onChange={(e) => setPDestination(e.target.value)}
+                required
               />
               <TextField
                 label="Description (optional)"
@@ -559,6 +587,79 @@ export default function MultiSigCustody() {
               disabled={loading || !pAmount || Number(pAmount) <= 0}
             >
               Submit
+            </Button>
+          </DialogActions>
+        </Dialog>
+
+        <Dialog
+          open={Boolean(pendingAction)}
+          onClose={() => !loading && setPendingAction(null)}
+          maxWidth="sm"
+          fullWidth
+        >
+          <DialogTitle>{getConfirmationTitle(pendingAction)}</DialogTitle>
+          <DialogContent>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+              {getConfirmationDescription(pendingAction)}
+            </Typography>
+            {pendingAction?.type === 'create' && (
+              <Box sx={{ display: 'grid', gap: 0.75 }}>
+                <Typography variant="body2">
+                  <strong>Vault:</strong> {selectedVault?.name} (#{selectedVault?.id})
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Asset:</strong> {pCoin}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Amount:</strong> {pAmount}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Destination:</strong> {pDestination}
+                </Typography>
+                {pDescription && (
+                  <Typography variant="body2">
+                    <strong>Description:</strong> {pDescription}
+                  </Typography>
+                )}
+              </Box>
+            )}
+            {pendingAction?.proposal && (
+              <Box sx={{ display: 'grid', gap: 0.75 }}>
+                <Typography variant="body2">
+                  <strong>Proposal:</strong> #{pendingAction.proposal.id}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Asset:</strong> {pendingAction.proposal.coin}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Amount:</strong> {pendingAction.proposal.amount}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Destination:</strong> {pendingAction.proposal.destination || '—'}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Current status:</strong> {pendingAction.proposal.status}
+                </Typography>
+              </Box>
+            )}
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setPendingAction(null)} disabled={loading}>
+              Cancel
+            </Button>
+            <Button
+              variant="contained"
+              color={pendingAction?.type === 'reject' ? 'error' : 'primary'}
+              disabled={loading}
+              onClick={async () => {
+                const action = pendingAction;
+                setPendingAction(null);
+                if (action?.type === 'create') await submitProposal();
+                if (action?.type === 'approve') await signProposal(action.proposal.id);
+                if (action?.type === 'reject') await rejectProposal(action.proposal.id);
+              }}
+            >
+              {getConfirmationLabel(pendingAction)}
             </Button>
           </DialogActions>
         </Dialog>

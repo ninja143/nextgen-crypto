@@ -1,0 +1,27 @@
+name: UI-21 Accessible Responsive Dashboard Shell
+
+on:
+  push:
+    branches:
+      - feature/ui-21-accessible-responsive-dashboard-shell
+  pull_request:
+    branches:
+      - release/dev
+    paths:
+      - 'src/**'
+      - '.github/workflows/ui-21-accessible-responsive-dashboard-shell.yml'
+      - 'package.json'
+      - 'package-lock.json'
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
