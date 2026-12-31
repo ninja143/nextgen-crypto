@@ -80,9 +80,7 @@ export default function NotificationCenter() {
       );
     } catch {
       setErrors((current) =>
-        current.includes('Could not update notification')
-          ? current
-          : [...current, 'Could not update notification']
+        current.includes('Could not update notification') ? current : [...current, 'Could not update notification']
       );
     } finally {
       setBusyId(null);
@@ -98,9 +96,7 @@ export default function NotificationCenter() {
       setDevices((current) => current.filter((item) => item.id !== device.id));
     } catch {
       setErrors((current) =>
-        current.includes('Could not remove device')
-          ? current
-          : [...current, 'Could not remove device']
+        current.includes('Could not remove device') ? current : [...current, 'Could not remove device']
       );
     } finally {
       setBusyId(null);
