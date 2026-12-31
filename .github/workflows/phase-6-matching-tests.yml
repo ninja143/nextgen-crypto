@@ -8,10 +8,13 @@ on:
       - 'server/services/execution/matchingEngine.test.js'
       - 'server/services/execution/spotOrderRepository.js'
       - 'server/services/execution/spotOrderRepository.test.js'
+      - 'server/services/execution/pairConfiguration.js'
+      - 'server/services/execution/pairConfiguration.test.js'
       - 'server/database/migrations/107_durable_spot_order_book.js'
       - 'server/database/migrations/107_durable_spot_order_book.test.js'
       - 'server/database/migrations/108_exchange_fill_integrity.js'
       - 'server/database/migrations/108_exchange_fill_integrity.test.js'
+      - 'server/database/migrations/109_spot_pair_execution_config.js'
       - 'server/index.js'
       - 'server/services/execution/legacyOrderExecutionGuard.js'
       - 'server/services/execution/legacyOrderExecutionGuard.test.js'
@@ -24,10 +27,13 @@ on:
       - 'server/services/execution/matchingEngine.test.js'
       - 'server/services/execution/spotOrderRepository.js'
       - 'server/services/execution/spotOrderRepository.test.js'
+      - 'server/services/execution/pairConfiguration.js'
+      - 'server/services/execution/pairConfiguration.test.js'
       - 'server/database/migrations/107_durable_spot_order_book.js'
       - 'server/database/migrations/107_durable_spot_order_book.test.js'
       - 'server/database/migrations/108_exchange_fill_integrity.js'
       - 'server/database/migrations/108_exchange_fill_integrity.test.js'
+      - 'server/database/migrations/109_spot_pair_execution_config.js'
       - 'server/index.js'
       - 'server/services/execution/legacyOrderExecutionGuard.js'
       - 'server/services/execution/legacyOrderExecutionGuard.test.js'
@@ -47,9 +53,11 @@ jobs:
           node-version: 22
       - name: Install project dependencies
         run: npm ci
-      - name: Check matching and repository syntax
-        run: node --check server/index.js && node --check server/services/execution/legacyOrderExecutionGuard.js && node --check server/services/execution/matchingEngine.js && node --check server/services/execution/spotOrderRepository.js && node --check server/database/migrations/107_durable_spot_order_book.js && node --check server/database/migrations/108_exchange_fill_integrity.js
+      - name: Check matching, configuration and repository syntax
+        run: node --check server/index.js && node --check server/services/execution/legacyOrderExecutionGuard.js && node --check server/services/execution/matchingEngine.js && node --check server/services/execution/spotOrderRepository.js && node --check server/services/execution/pairConfiguration.js && node --check server/database/migrations/107_durable_spot_order_book.js && node --check server/database/migrations/108_exchange_fill_integrity.js && node --check server/database/migrations/109_spot_pair_execution_config.js
       - name: Run matching engine tests
         run: npm run test:matching
+      - name: Run pair configuration tests
+        run: node --test server/services/execution/pairConfiguration.test.js
       - name: Run legacy execution guard tests
         run: node --test server/services/execution/legacyOrderExecutionGuard.test.js
