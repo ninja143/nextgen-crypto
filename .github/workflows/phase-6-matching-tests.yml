@@ -13,6 +13,8 @@ on:
       - 'server/database/migrations/108_exchange_fill_integrity.js'
       - 'server/database/migrations/108_exchange_fill_integrity.test.js'
       - 'server/index.js'
+      - 'server/services/execution/legacyOrderExecutionGuard.js'
+      - 'server/services/execution/legacyOrderExecutionGuard.test.js'
       - 'package.json'
       - '.github/workflows/phase-6-matching-tests.yml'
   push:
@@ -27,6 +29,8 @@ on:
       - 'server/database/migrations/108_exchange_fill_integrity.js'
       - 'server/database/migrations/108_exchange_fill_integrity.test.js'
       - 'server/index.js'
+      - 'server/services/execution/legacyOrderExecutionGuard.js'
+      - 'server/services/execution/legacyOrderExecutionGuard.test.js'
       - 'package.json'
       - '.github/workflows/phase-6-matching-tests.yml'
 
@@ -44,6 +48,8 @@ jobs:
       - name: Install project dependencies
         run: npm ci
       - name: Check matching and repository syntax
-        run: node --check server/index.js && node --check server/services/execution/matchingEngine.js && node --check server/services/execution/spotOrderRepository.js && node --check server/database/migrations/107_durable_spot_order_book.js && node --check server/database/migrations/108_exchange_fill_integrity.js
+        run: node --check server/index.js && node --check server/services/execution/legacyOrderExecutionGuard.js && node --check server/services/execution/matchingEngine.js && node --check server/services/execution/spotOrderRepository.js && node --check server/database/migrations/107_durable_spot_order_book.js && node --check server/database/migrations/108_exchange_fill_integrity.js
       - name: Run matching engine tests
         run: npm run test:matching
+      - name: Run legacy execution guard tests
+        run: node --test server/services/execution/legacyOrderExecutionGuard.test.js
