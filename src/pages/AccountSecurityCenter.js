@@ -38,7 +38,8 @@ export default function AccountSecurityCenter() {
           </Box>
 
           <Alert severity="info">
-            This page links to existing security update flows. Device sessions, two-factor status, recovery settings and audit history are not verified here.
+            This page links to existing security update flows. Device sessions, two-factor status, recovery settings and
+            audit history are not verified here.
           </Alert>
 
           <Box
