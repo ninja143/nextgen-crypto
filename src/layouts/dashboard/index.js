@@ -39,7 +39,7 @@ const MainStyle = styled('main')(({ theme }) => ({
 
 export default function DashboardLayout() {
   const theme = useTheme();
-  const { collapseClick, isCollapse } = useCollapseDrawer();
+  const { collapseClick } = useCollapseDrawer();
   const [open, setOpen] = useState(false);
   const drawerWidth = collapseClick ? COLLAPSE_WIDTH : DRAWER_WIDTH;
 
