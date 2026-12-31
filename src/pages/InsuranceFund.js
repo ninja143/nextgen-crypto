@@ -430,7 +430,11 @@ export default function InsuranceFund() {
               value={adlMark}
               onChange={(e) => setAdlMark(e.target.value)}
               error={invalidAdlMark}
-              helperText={invalidAdlMark ? 'Enter a positive mark price.' : 'If omitted, the backend may use a configured symbol mark or entry price.'}
+              helperText={
+                invalidAdlMark
+                  ? 'Enter a positive mark price.'
+                  : 'If omitted, the backend may use a configured symbol mark or entry price.'
+              }
             />
             <Typography variant="body2" color="text.secondary">
               Settlement shortfall beyond the trader's collateral is covered by the insurance fund. Surplus is returned
@@ -444,7 +448,9 @@ export default function InsuranceFund() {
           <Button
             variant="contained"
             onClick={() => setConfirmation({ action: 'adl', positionId: adlPositionId, markPrice: adlMark })}
-            disabled={loading || !Number.isInteger(Number(adlPositionId)) || Number(adlPositionId) <= 0 || invalidAdlMark}
+            disabled={
+              loading || !Number.isInteger(Number(adlPositionId)) || Number(adlPositionId) <= 0 || invalidAdlMark
+            }
           >
             Review ADL
           </Button>
