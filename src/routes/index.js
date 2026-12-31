@@ -75,6 +75,7 @@ export default function Router() {
       children: [
         { index: true, element: <Navigate to="/en-US/wallet" replace /> },
         { path: 'wallet', element: <Wallet /> },
+        { path: 'activity', element: <AccountActivity /> },
         { path: 'deposit', element: <Deposit /> },
         { path: 'withdraw', element: <Withdraw /> },
         { path: 'friendly-transfer', element: <FriendlyTransfer /> },
@@ -149,6 +150,7 @@ const GetAccountName = Loadable(lazy(() => import('../pages/authentication/GetAc
 const VerifyCode = Loadable(lazy(() => import('../pages/authentication/VerifyCode')));
 // Dashboard
 const Wallet = Loadable(lazy(() => import('../pages/Wallet')));
+const AccountActivity = Loadable(lazy(() => import('../pages/AccountActivity')));
 const Deposit = Loadable(lazy(() => import('../pages/Deposit')));
 const Withdraw = Loadable(lazy(() => import('../pages/Withdraw')));
 const FriendlyTransfer = Loadable(lazy(() => import('../pages/FriendlyTransfer')));
