@@ -287,7 +287,11 @@ export default function Institutional() {
                   <Grid item xs={12} sm={3}>
                     <FormControl fullWidth size="small">
                       <InputLabel>Action</InputLabel>
-                      <Select value={action} onChange={(e) => setAction(e.target.value)} label="Action">
+                      <Select value={action} onChange={(e) => {
+                          setAction(e.target.value);
+                          setFromId('');
+                          setToId('');
+                        }} label="Action">
                         {ACTIONS.map((a) => (
                           <MenuItem key={a} value={a}>
                             {a}
@@ -333,8 +337,10 @@ export default function Institutional() {
                       <FormControl fullWidth size="small">
                         <InputLabel>{action === 'DEPOSIT' ? 'Target sub-account' : 'Source sub-account'}</InputLabel>
                         <Select
-                          value={toId}
-                          onChange={(e) => setToId(e.target.value)}
+                          value={action === 'BETWEEN' ? fromId : toId}
+                          onChange={(e) =>
+                            action === 'BETWEEN' ? setFromId(e.target.value) : setToId(e.target.value)
+                          }
                           label={action === 'DEPOSIT' ? 'Target sub-account' : 'Source sub-account'}
                         >
                           {subs.map((s) => (
@@ -351,8 +357,10 @@ export default function Institutional() {
                       <FormControl fullWidth size="small">
                         <InputLabel>{action === 'WITHDRAWAL' ? 'Source sub-account' : 'Target sub-account'}</InputLabel>
                         <Select
-                          value={fromId}
-                          onChange={(e) => setFromId(e.target.value)}
+                          value={action === 'BETWEEN' ? toId : fromId}
+                          onChange={(e) =>
+                            action === 'BETWEEN' ? setToId(e.target.value) : setFromId(e.target.value)
+                          }
                           label={action === 'WITHDRAWAL' ? 'Source sub-account' : 'Target sub-account'}
                         >
                           {subs.map((s) => (
