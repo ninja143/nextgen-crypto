@@ -75,11 +75,15 @@ export default function NotificationCenter() {
     setBusyId(`notification-${notification.id}`);
     try {
       await axios.patch(`/api/v1/mobile/notifications/${notification.id}`);
-      setNotifications((current) => current.map((item) => (
-        item.id === notification.id ? { ...item, read: true } : item
-      )));
+      setNotifications((current) =>
+        current.map((item) => (item.id === notification.id ? { ...item, read: true } : item))
+      );
     } catch {
-      setErrors((current) => (current.includes('Could not update notification') ? current : [...current, 'Could not update notification']));
+      setErrors((current) =>
+        current.includes('Could not update notification')
+          ? current
+          : [...current, 'Could not update notification']
+      );
     } finally {
       setBusyId(null);
     }
@@ -93,7 +97,11 @@ export default function NotificationCenter() {
       await axios.delete(`/api/v1/mobile/devices/${device.id}`);
       setDevices((current) => current.filter((item) => item.id !== device.id));
     } catch {
-      setErrors((current) => (current.includes('Could not remove device') ? current : [...current, 'Could not remove device']));
+      setErrors((current) =>
+        current.includes('Could not remove device')
+          ? current
+          : [...current, 'Could not remove device']
+      );
     } finally {
       setBusyId(null);
     }
@@ -148,7 +156,9 @@ export default function NotificationCenter() {
                 <Chip color={unreadCount ? 'primary' : 'default'} label={`${unreadCount} unread`} />
               </Stack>
               {loading && (
-                <Typography color="text.secondary" sx={{ py: 3 }}>Loading notifications…</Typography>
+                <Typography color="text.secondary" sx={{ py: 3 }}>
+                  Loading notifications…
+                </Typography>
               )}
               {!loading && notifications.length === 0 && (
                 <Box sx={{ py: 4, textAlign: 'center' }}>
@@ -179,7 +189,12 @@ export default function NotificationCenter() {
                         <Box sx={{ minWidth: 0 }}>
                           <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
                             <Typography variant="subtitle2">{item.title}</Typography>
-                            <Chip size="small" variant="outlined" color={notificationTone(item.ntype)} label={item.ntype || 'Info'} />
+                            <Chip
+                              size="small"
+                              variant="outlined"
+                              color={notificationTone(item.ntype)}
+                              label={item.ntype || 'Info'}
+                            />
                             {!item.read && <Chip size="small" color="primary" label="Unread" />}
                           </Stack>
                           <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, overflowWrap: 'anywhere' }}>
@@ -218,7 +233,9 @@ export default function NotificationCenter() {
                 Devices currently associated with your account. Removing a device revokes its registration.
               </Typography>
               {loading && (
-                <Typography color="text.secondary" sx={{ py: 3 }}>Loading registered devices…</Typography>
+                <Typography color="text.secondary" sx={{ py: 3 }}>
+                  Loading registered devices…
+                </Typography>
               )}
               {!loading && devices.length === 0 && (
                 <Box sx={{ py: 4, textAlign: 'center' }}>
