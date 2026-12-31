@@ -11,6 +11,7 @@ const getIcon = (name) => (
 );
 
 const ICONS = {
+  overview: <Icon icon="carbon:dashboard" style={{ fontSize: '25px' }} />,
   user: <Icon icon="ic:baseline-security" style={{ fontSize: '25px' }} />,
   deposit: getIcon('ic_ecommerce'),
   wallet: <Icon icon="clarity:wallet-solid" style={{ fontSize: '25px' }} />,
@@ -28,7 +29,8 @@ const ICONS = {
   strategies: <Icon icon="carbon:chart-multitype" style={{ fontSize: '25px' }} />,
   executionTransparency: <Icon icon="carbon:chart-line-data" style={{ fontSize: '25px' }} />,
   proofOfReserves: <Icon icon="carbon:security" style={{ fontSize: '25px' }} />,
-  liquidityRouter: <Icon icon="carbon:route" style={{ fontSize: '25px' }} />
+  liquidityRouter: <Icon icon="carbon:route" style={{ fontSize: '25px' }} />,
+  liquidityOperations: <Icon icon="carbon:network-3" style={{ fontSize: '25px' }} />
 };
 
 const sidebarConfig = [
@@ -37,6 +39,7 @@ const sidebarConfig = [
   {
     subheader: 'Payment',
     items: [
+      { title: 'Overview', path: PATH_DASHBOARD.general.overview, icon: ICONS.overview },
       { title: 'Markets', path: PATH_DASHBOARD.general.markets, icon: ICONS.markets },
       { title: 'Wallet', path: PATH_DASHBOARD.general.wallet, icon: ICONS.wallet },
       { title: 'Deposit', path: PATH_DASHBOARD.general.deposit, icon: ICONS.deposit },
@@ -53,6 +56,11 @@ const sidebarConfig = [
     items: [
       { title: 'Liquidity Router', path: PATH_DASHBOARD.general.liquidityRouter, icon: ICONS.liquidityRouter },
       {
+        title: 'Liquidity Operations',
+        path: PATH_DASHBOARD.general.liquidityOperations,
+        icon: ICONS.liquidityOperations
+      },
+      {
         title: 'Execution Transparency',
         path: PATH_DASHBOARD.general.executionTransparency,
         icon: ICONS.executionTransparency
@@ -66,7 +74,8 @@ const sidebarConfig = [
     items: [
       { title: 'Progressive Custody', path: PATH_DASHBOARD.general.progressiveCustody, icon: ICONS.custody },
       { title: 'AI Execution Agent', path: PATH_DASHBOARD.general.aiExecutionAgent, icon: ICONS.agent },
-      { title: 'Strategy Allocations', path: PATH_DASHBOARD.general.strategyAllocations, icon: ICONS.strategies }
+      { title: 'Strategy Allocations', path: PATH_DASHBOARD.general.strategyAllocations, icon: ICONS.strategies },
+      { title: 'Strategy Management', path: PATH_DASHBOARD.general.strategyManagement, icon: ICONS.strategies }
     ]
   },
 
