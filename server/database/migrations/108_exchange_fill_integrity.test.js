@@ -35,6 +35,7 @@ test('installs database-level exchange fill integrity validation transactionally
   assert.ok(functionSql.includes('exchange fill price violates maker limit'));
   assert.ok(functionSql.includes('exchange fill price violates taker limit'));
   assert.ok(functionSql.includes('exchange fill would overfill an order'));
+  assert.ok(functionSql.includes("pg_advisory_xact_lock(hashtextextended('spot-book:' || NEW.pair, 0))"));
   assert.ok(pool.statements.some((sql) => sql.includes('CREATE TRIGGER trg_validate_exchange_fill_insert')));
 });
 
