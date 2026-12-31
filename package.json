@@ -27,7 +27,7 @@
     "test:transparency": "node --test server/services/transparency/liquidationSimulator.test.js",
     "test:agent": "node --test server/services/agents/intentPolicy.test.js",
     "test:compliance": "node --test server/middleware/apiKeyAuth.test.js server/services/compliance/transactionMonitoring.test.js server/services/compliance/kycProvider.test.js",
-    "test:matching": "node --test server/services/execution/matchingEngine.test.js server/database/migrations/107_durable_spot_order_book.test.js"
+    "test:matching": "node --test server/services/execution/matchingEngine.test.js server/services/execution/spotOrderRepository.test.js server/database/migrations/107_durable_spot_order_book.test.js"
   },
   "config-overrides-path": "./config-overrides.cjs",
   "dependencies": {
