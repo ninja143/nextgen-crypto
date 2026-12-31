@@ -16,6 +16,7 @@ const ICONS = {
   deposit: getIcon('ic_ecommerce'),
   wallet: <Icon icon="clarity:wallet-solid" style={{ fontSize: '25px' }} />,
   markets: <Icon icon="carbon:chart-line" style={{ fontSize: '25px' }} />,
+  portfolioAnalytics: <Icon icon="carbon:chart-combo" style={{ fontSize: '25px' }} />,
   transactions: <Icon icon="carbon:transaction" style={{ fontSize: '25px' }} />,
   withdraw: <Icon icon="uil:money-withdrawal" style={{ fontSize: '25px' }} />,
   friendlyTransfer: <Icon icon="fa6-solid:money-bill-transfer" style={{ fontSize: '25px' }} />,
@@ -45,6 +46,7 @@ const sidebarConfig = [
     items: [
       { title: 'Overview', path: PATH_DASHBOARD.general.overview, icon: ICONS.overview },
       { title: 'Markets', path: PATH_DASHBOARD.general.markets, icon: ICONS.markets },
+      { title: 'Portfolio Analytics', path: PATH_DASHBOARD.general.portfolioAnalytics, icon: ICONS.portfolioAnalytics },
       { title: 'Wallet', path: PATH_DASHBOARD.general.wallet, icon: ICONS.wallet },
       { title: 'Transaction History', path: PATH_DASHBOARD.general.transactionHistory, icon: ICONS.transactions },
       { title: 'Deposit', path: PATH_DASHBOARD.general.deposit, icon: ICONS.deposit },
