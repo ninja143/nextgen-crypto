@@ -1,0 +1,32 @@
+name: UI-24 Admin Financial Operations
+
+on:
+  pull_request:
+    branches:
+      - release/dev
+    paths:
+      - 'src/**'
+      - '.github/workflows/ui-24-admin-financial-operations.yml'
+      - 'package.json'
+      - 'package-lock.json'
+  push:
+    branches:
+      - feature/ui-24-admin-financial-operations
+    paths:
+      - 'src/**'
+      - '.github/workflows/ui-24-admin-financial-operations.yml'
+      - 'package.json'
+      - 'package-lock.json'
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
