@@ -183,8 +183,9 @@ export default function TransactionHistory() {
                       </TableCell>
                     </TableRow>
                   )}
-                  {!loading && rows.map((item) => (
-                    <TableRow hover key={`${item.direction}-${item.id}`}>
+                  {!loading && (
+                    rows.map((item) => (
+                      <TableRow hover key={`${item.direction}-${item.id}`}>
                       <TableCell>
                         <Chip
                           size="small"
@@ -197,25 +198,24 @@ export default function TransactionHistory() {
                         {formatAmount(item.amount, item.coin)}
                       </TableCell>
                       <TableCell>
-                        <Chip
-                          size="small"
-                          label={item.status || 'Unknown'}
-                          color={statusColor(item.status)}
-                        />
+                        <Chip size="small" label={item.status || 'Unknown'} color={statusColor(item.status)} />
                       </TableCell>
                       <TableCell sx={{ maxWidth: 180, overflowWrap: 'anywhere' }}>
                         {item.txid || item.address || `#${item.id}`}
                       </TableCell>
                       <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDate(item.created_at)}</TableCell>
-                    </TableRow>
-                  ))}
+                      </TableRow>
+                    ))
+                  )}
                   {!loading && rows.length === 0 && (
                     <TableRow>
                       <TableCell colSpan={6}>
                         <Box sx={{ py: 5, textAlign: 'center' }}>
                           <Typography variant="subtitle1">No transactions found</Typography>
                           <Typography variant="body2" color="text.secondary">
-                            {deposits.length + withdrawals.length ? 'Try changing the transaction type or status filter.' : 'Your deposit and withdrawal records will appear here.'}
+                            {deposits.length + withdrawals.length
+                              ? 'Try changing the transaction type or status filter.'
+                              : 'Your deposit and withdrawal records will appear here.'}
                           </Typography>
                         </Box>
                       </TableCell>
