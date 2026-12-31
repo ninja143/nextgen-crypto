@@ -29,6 +29,7 @@ import {
   Typography
 } from '@mui/material';
 import { Icon } from '@iconify/react';
+import PropTypes from 'prop-types';
 import { Navigate } from 'react-router-dom';
 import axios from '../utils/axios';
 import useAuth from '../hooks/useAuth';
@@ -69,6 +70,11 @@ function DetailField({ label, value }) {
     </Box>
   );
 }
+
+DetailField.propTypes = {
+  label: PropTypes.string.isRequired,
+  value: PropTypes.any
+};
 
 export default function AdminFinancialOperations() {
   const { user } = useAuth();
