@@ -251,7 +251,7 @@ export default function AdminUserDirectory() {
                     </TableRow>
                   </TableHead>
                   <TableBody>
-                    {loading ? (
+                    {loading && (
                       <TableRow>
                         <TableCell colSpan={6}>
                           <Stack direction="row" justifyContent="center" py={4}>
@@ -259,7 +259,8 @@ export default function AdminUserDirectory() {
                           </Stack>
                         </TableCell>
                       </TableRow>
-                    ) : users.length > 0 ? (
+                    )}
+                    {!loading &&
                       users.map((item) => (
                         <TableRow hover key={item.id}>
                           <TableCell>
@@ -290,8 +291,8 @@ export default function AdminUserDirectory() {
                             </Button>
                           </TableCell>
                         </TableRow>
-                      ))
-                    ) : (
+                      ))}
+                    {!loading && users.length === 0 && (
                       <TableRow>
                         <TableCell colSpan={6}>
                           <Typography color="text.secondary" align="center" sx={{ py: 4 }}>
