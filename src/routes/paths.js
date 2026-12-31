@@ -25,6 +25,7 @@ export const PATH_AUTH = {
 export const PATH_DASHBOARD = {
   root: ROOTS_DASHBOARD,
   general: {
+    overview: path(ROOTS_DASHBOARD, '/overview'),
     wallet: path(ROOTS_DASHBOARD, '/wallet'),
     deposit: path(ROOTS_DASHBOARD, '/deposit'),
     withdraw: path(ROOTS_DASHBOARD, '/withdraw'),
