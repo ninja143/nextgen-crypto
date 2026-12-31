@@ -59,10 +59,7 @@ export default function TransactionHistory() {
   const refresh = useCallback(async () => {
     setLoading(true);
     setError('');
-    const results = await Promise.allSettled([
-      axios.get('/api/v1/deposits'),
-      axios.get('/api/v1/withdrawals')
-    ]);
+    const results = await Promise.allSettled([axios.get('/api/v1/deposits'), axios.get('/api/v1/withdrawals')]);
 
     const failures = [];
     if (results[0].status === 'fulfilled') {
@@ -93,15 +90,12 @@ export default function TransactionHistory() {
 
     return combined.filter((item) => {
       const matchesTab = tab === 'all' || item.direction === tab;
-      const matchesStatus = statusFilter === 'all'
-        || String(item.status || '').toUpperCase() === statusFilter;
+      const matchesStatus = statusFilter === 'all' || String(item.status || '').toUpperCase() === statusFilter;
       return matchesTab && matchesStatus;
     });
   }, [deposits, withdrawals, tab, statusFilter]);
 
-  const countLabel = tab === 'all'
-    ? `${deposits.length + withdrawals.length} records`
-    : `${rows.length} shown`;
+  const countLabel = tab === 'all' ? `${deposits.length + withdrawals.length} records` : `${rows.length} shown`;
 
   return (
     <Page title="Transaction History | NextGen Crypto">
@@ -221,9 +215,7 @@ export default function TransactionHistory() {
                         <Box sx={{ py: 5, textAlign: 'center' }}>
                           <Typography variant="subtitle1">No transactions found</Typography>
                           <Typography variant="body2" color="text.secondary">
-                            {deposits.length + withdrawals.length
-                              ? 'Try changing the transaction type or status filter.'
-                              : 'Your deposit and withdrawal records will appear here.'}
+                            {deposits.length + withdrawals.length ? 'Try changing the transaction type or status filter.' : 'Your deposit and withdrawal records will appear here.'}
                           </Typography>
                         </Box>
                       </TableCell>
