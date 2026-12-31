@@ -12,7 +12,7 @@ export class PairConfigurationError extends Error {
 const parsePrecision = (value, field) => {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 0 || parsed > 8) {
-    throw new PairConfigurationError(\`Configured \${field} must be an integer from 0 to 8\`);
+    throw new PairConfigurationError(`Configured ${field} must be an integer from 0 to 8`);
   }
   return parsed;
 };
@@ -20,28 +20,23 @@ const parsePrecision = (value, field) => {
 const parseFeeRate = (value, field) => {
   const normalized = String(value ?? '').trim();
   if (!RATE_PATTERN.test(normalized)) {
-    throw new PairConfigurationError(\`Configured \${field} must be a decimal rate from 0 inclusive to 1 exclusive\`);
+    throw new PairConfigurationError(`Configured ${field} must be a decimal rate from 0 inclusive to 1 exclusive`);
   }
   return normalized;
 };
 
-/**
- * Resolve only database-authoritative pair settings. A listed but unconfigured
- * pair is deliberately rejected; UI symbols and mock router fees are not
- * execution configuration.
- */
 export const getSpotPairConfiguration = async (client, pair) => {
   const normalizedPair = String(pair ?? '').trim().toUpperCase();
   const match = PAIR_PATTERN.exec(normalizedPair);
   if (!match) throw new PairConfigurationError('Invalid spot pair', 'PAIR_INVALID');
 
   const { rows } = await client.query(
-    \`SELECT base_currency, quote_currency, status,
+    `SELECT base_currency, quote_currency, status,
             base_precision, quote_precision, maker_fee_rate, taker_fee_rate
      FROM trading_pairs
      WHERE UPPER(base_currency) = $1 AND UPPER(quote_currency) = $2
      ORDER BY id
-     LIMIT 2\`,
+     LIMIT 2`,
     [match[1], match[2]]
   );
   if (rows.length > 1) {
@@ -59,7 +54,7 @@ export const getSpotPairConfiguration = async (client, pair) => {
   }
 
   return Object.freeze({
-    pair: \`\${String(row.base_currency).toUpperCase()}/\${String(row.quote_currency).toUpperCase()}\`,
+    pair: `${String(row.base_currency).toUpperCase()}/${String(row.quote_currency).toUpperCase()}`,
     baseCurrency: String(row.base_currency).toUpperCase(),
     quoteCurrency: String(row.quote_currency).toUpperCase(),
     basePrecision: parsePrecision(row.base_precision, 'base precision'),
