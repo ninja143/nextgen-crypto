@@ -32,6 +32,7 @@ export const PATH_DASHBOARD = {
     friendlyTransfer: path(ROOTS_DASHBOARD, '/friendly-transfer'),
     memberTier: path(ROOTS_DASHBOARD, '/memberTier'),
     faq: path(ROOTS_DASHBOARD, '/faq'),
+    notificationCenter: path(ROOTS_DASHBOARD, '/notifications'),
     aiCopilot: path(ROOTS_DASHBOARD, '/ai-copilot'),
     proofOfReserves: path(ROOTS_DASHBOARD, '/proof-of-reserves'),
     executionTransparency: path(ROOTS_DASHBOARD, '/execution-transparency'),
