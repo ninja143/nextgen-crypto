@@ -49,6 +49,50 @@ test('acquires a transaction-scoped idempotency lock before reading an existing 
   assert.equal(result.order.id, 42);
 });
 
+test('returns persisted fills when an order submission is replayed', async () => {
+  const persistedOrder = {
+    ...existingOrder,
+    id: 77,
+    status: 'FILLED',
+    original_quantity: '1',
+    remaining_quantity: '0',
+    filled_quantity: '1'
+  };
+  const persistedFills = [{
+    id: 501,
+    pair: 'BTC/USDT',
+    maker_order_id: 33,
+    taker_order_id: 77,
+    maker_user_id: 8,
+    taker_user_id: 7,
+    price: '99.5',
+    quantity: '1'
+  }];
+  const calls = [];
+  const client = {
+    async query(sql, params) {
+      const statement = String(sql);
+      calls.push({ statement, params });
+      if (statement.includes('FROM exchange_orders')) return { rows: [persistedOrder] };
+      if (statement.includes('FROM exchange_fills')) return { rows: persistedFills };
+      return { rows: [] };
+    }
+  };
+
+  const result = await submitSpotOrderInTransaction(client, {
+    userId: 7,
+    clientOrderId: 'client-123',
+    ...request
+  });
+
+  assert.equal(result.replayed, true);
+  assert.equal(result.order.id, 77);
+  assert.deepEqual(result.fills, persistedFills);
+  assert.ok(calls.some(({ statement, params }) =>
+    statement.includes('FROM exchange_fills') && params[0] === 77
+  ));
+});
+
 test('rejects reuse of an idempotency key for a different request', async () => {
   const client = createClient({ ...existingOrder, request_hash: '0'.repeat(64) });
   await assert.rejects(
