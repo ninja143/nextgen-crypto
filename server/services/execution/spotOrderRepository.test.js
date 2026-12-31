@@ -92,7 +92,7 @@ test('cancels only the authenticated owner order under the pair lock', async () 
 test('does not cancel an order in a terminal state', async () => {
   const client = {
     async query(sql) {
-      const statement = String(sql);
+      const statement = String(sql).replace(/\\s+/g, ' ').trim();
       if (statement.includes('SELECT id, pair FROM exchange_orders')) return { rows: [{ id: 42, pair: 'BTC/USDT' }] };
       if (statement.includes('pg_advisory_xact_lock')) return { rows: [] };
       if (statement.includes('SELECT id, user_id, pair, status')) return { rows: [{ id: 42, user_id: 7, pair: 'BTC/USDT', status: 'FILLED' }] };
