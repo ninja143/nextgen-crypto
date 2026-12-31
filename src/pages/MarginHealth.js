@@ -74,7 +74,10 @@ export default function MarginHealth() {
   const positions = margin?.positions || [];
 
   return (
-    <Page title="Margin Health History" subtitle="Review stored collateral and position snapshots with clear valuation status">
+    <Page
+      title="Margin Health History"
+      subtitle="Review stored collateral and position snapshots with clear valuation status"
+    >
       <Box sx={{ display: 'grid', gap: 3 }}>
         {error && <Alert severity="error">{error}</Alert>}
         {notice && <Alert severity="success">{notice}</Alert>}
@@ -95,11 +98,11 @@ export default function MarginHealth() {
             }
           />
           <CardContent>
-            {loading ? (
-              <Typography color="text.secondary">Loading margin records…</Typography>
-            ) : !margin?.available ? (
+            {loading && <Typography color="text.secondary">Loading margin records…</Typography>}
+            {!loading && !margin?.available && (
               <Typography color="text.secondary">No margin account is currently available for this account.</Typography>
-            ) : (
+            )}
+            {!loading && margin?.available && (
               <>
                 <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', mb: 2 }}>
                   <Chip label={margin.valuation_status || 'UNKNOWN'} color="warning" />
