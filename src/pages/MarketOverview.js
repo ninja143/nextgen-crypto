@@ -110,7 +110,15 @@ export default function MarketOverview() {
   const available = Object.keys(tickers).length;
   const movers = rows.filter((row) => Number.isFinite(row.change));
   const topMover = movers.reduce((best, row) => (!best || row.change > best.change ? row : best), null);
-  const topMoverLabel = loading ? 'Loading…' : (topMover ? topMover.symbol : '—');
+  let topMoverLabel = '—';
+  if (loading) topMoverLabel = 'Loading…';
+  else if (topMover) topMoverLabel = topMover.symbol;
+
+  const renderPrice = (row) => {
+    if (Number.isFinite(row.price)) return currency(row.price);
+    if (loading) return <Skeleton width={72} sx={{ ml: 'auto' }} />;
+    return '—';
+  };
 
   const refresh = () => fetchMarket(undefined, true);
 
@@ -233,7 +241,7 @@ export default function MarketOverview() {
                       </Stack>
                     </TableCell>
                     <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                      {Number.isFinite(row.price) ? currency(row.price) : (loading ? <Skeleton width={72} sx={{ ml: 'auto' }} /> : '—')}
+                      {renderPrice(row)}
                     </TableCell>
                     <TableCell align="right">
                       {Number.isFinite(row.change) ? (
