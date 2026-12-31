@@ -27,6 +27,7 @@ export const PATH_DASHBOARD = {
   general: {
     overview: path(ROOTS_DASHBOARD, '/overview'),
     wallet: path(ROOTS_DASHBOARD, '/wallet'),
+    markets: path(ROOTS_DASHBOARD, '/markets'),
     deposit: path(ROOTS_DASHBOARD, '/deposit'),
     withdraw: path(ROOTS_DASHBOARD, '/withdraw'),
     friendlyTransfer: path(ROOTS_DASHBOARD, '/friendly-transfer'),
