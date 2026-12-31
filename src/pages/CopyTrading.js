@@ -46,6 +46,8 @@ export default function CopyTrading() {
   const [followLeader, setFollowLeader] = useState(null);
   const [alloc, setAlloc] = useState('100');
   const [ddLimit, setDdLimit] = useState('25');
+  const [stopTarget, setStopTarget] = useState(null);
+  const [replicateConfirmOpen, setReplicateConfirmOpen] = useState(false);
 
   const flash = (msg) => {
     setSuccess(null);
@@ -129,6 +131,7 @@ export default function CopyTrading() {
   };
 
   const stopFollow = async (follow) => {
+    setStopTarget(null);
     setLoading(true);
     setError(null);
     try {
@@ -144,6 +147,7 @@ export default function CopyTrading() {
   };
 
   const runReplicate = async () => {
+    setReplicateConfirmOpen(false);
     setLoading(true);
     setReplicated(null);
     setError(null);
@@ -204,8 +208,8 @@ export default function CopyTrading() {
             {leaderboard.length === 0 ? (
               <Typography color="text.secondary">No traders available.</Typography>
             ) : (
-              <TableContainer>
-                <Table>
+              <TableContainer sx={{ overflowX: 'auto' }}>
+                <Table sx={{ minWidth: 920 }}>
                   <TableHead>
                     <TableRow>
                       <TableCell>#</TableCell>
@@ -297,8 +301,8 @@ export default function CopyTrading() {
               <Typography variant="subtitle2" sx={{ mb: 1 }}>
                 Recent Trades
               </Typography>
-              <TableContainer sx={{ mb: 2 }}>
-                <Table size="small">
+              <TableContainer sx={{ mb: 2, overflowX: 'auto' }}>
+                <Table size="small" sx={{ minWidth: 560 }}>
                   <TableHead>
                     <TableRow>
                       <TableCell>Ref</TableCell>
@@ -349,7 +353,7 @@ export default function CopyTrading() {
             subheader="Your active copy allocations and risk limits"
             action={
               <Box sx={{ display: 'flex', gap: 1 }}>
-                <Button size="small" variant="contained" onClick={runReplicate} disabled={loading}>
+                <Button size="small" variant="contained" onClick={() => setReplicateConfirmOpen(true)} disabled={loading || !follows.some((f) => f.status === 'active')}>
                   Replicate Now
                 </Button>
                 <Button size="small" variant="text" onClick={fetchFollows}>
@@ -364,8 +368,8 @@ export default function CopyTrading() {
                 Not following anyone yet. Pick a trader from the leaderboard above.
               </Typography>
             ) : (
-              <TableContainer>
-                <Table>
+              <TableContainer sx={{ overflowX: 'auto' }}>
+                <Table sx={{ minWidth: 720 }}>
                   <TableHead>
                     <TableRow>
                       <TableCell>Leader</TableCell>
@@ -408,7 +412,7 @@ export default function CopyTrading() {
                               </Button>
                             )}
                             {(f.status === 'active' || f.status === 'paused') && (
-                              <Button size="small" color="error" onClick={() => stopFollow(f)}>
+                              <Button size="small" color="error" onClick={() => setStopTarget(f)}>
                                 Stop
                               </Button>
                             )}
@@ -427,8 +431,8 @@ export default function CopyTrading() {
           <Card sx={{ mb: 3 }}>
             <CardHeader title="Last Replication Run" subheader={`${replicated.total} copied trades`} />
             <CardContent>
-              <TableContainer>
-                <Table size="small">
+              <TableContainer sx={{ overflowX: 'auto' }}>
+                <Table size="small" sx={{ minWidth: 620 }}>
                   <TableHead>
                     <TableRow>
                       <TableCell>Leader</TableCell>
@@ -465,8 +469,8 @@ export default function CopyTrading() {
                 No copied trades yet. Use Replicate Now on a follow to mirror its signals.
               </Typography>
             ) : (
-              <TableContainer>
-                <Table size="small">
+              <TableContainer sx={{ overflowX: 'auto' }}>
+                <Table size="small" sx={{ minWidth: 980 }}>
                   <TableHead>
                     <TableRow>
                       <TableCell>Time</TableCell>
@@ -520,7 +524,8 @@ export default function CopyTrading() {
                 type="number"
                 value={alloc}
                 onChange={(e) => setAlloc(e.target.value)}
-                inputProps={{ min: 10 }}
+                inputProps={{ min: 10, step: 'any' }}
+                error={alloc !== '' && (!Number.isFinite(Number(alloc)) || Number(alloc) < 10)}
                 helperText="Minimum 10 USDT"
               />
               <TextField
@@ -528,15 +533,44 @@ export default function CopyTrading() {
                 type="number"
                 value={ddLimit}
                 onChange={(e) => setDdLimit(e.target.value)}
-                inputProps={{ min: 5, max: 80 }}
+                inputProps={{ min: 5, max: 80, step: 'any' }}
+                error={ddLimit !== '' && (!Number.isFinite(Number(ddLimit)) || Number(ddLimit) < 5 || Number(ddLimit) > 80)}
                 helperText="5–80%. Auto-pauses when realized losses hit this limit."
               />
             </Box>
           </DialogContent>
           <DialogActions>
             <Button onClick={() => setFollowOpen(false)}>Cancel</Button>
-            <Button type="submit" variant="contained" onClick={submitFollow} disabled={loading}>
+            <Button type="submit" variant="contained" onClick={submitFollow} disabled={loading || Number(alloc) < 10 || !Number.isFinite(Number(alloc)) || Number(ddLimit) < 5 || Number(ddLimit) > 80 || !Number.isFinite(Number(ddLimit))}>
               Start Following
+            </Button>
+          </DialogActions>
+        </Dialog>
+        <Dialog open={Boolean(stopTarget)} onClose={() => setStopTarget(null)}>
+          <DialogTitle>Stop copy trading?</DialogTitle>
+          <DialogContent>
+            <Typography variant="body2" color="text.secondary">
+              Stopping {stopTarget?.leader_name} closes your currently open copied trades and changes this follow to stopped. This action cannot be resumed.
+            </Typography>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setStopTarget(null)}>Keep following</Button>
+            <Button color="error" variant="contained" onClick={() => stopFollow(stopTarget)} disabled={loading}>
+              Stop following
+            </Button>
+          </DialogActions>
+        </Dialog>
+        <Dialog open={replicateConfirmOpen} onClose={() => setReplicateConfirmOpen(false)}>
+          <DialogTitle>Run copy-trade replication?</DialogTitle>
+          <DialogContent>
+            <Typography variant="body2" color="text.secondary">
+              This requests the backend to generate and record copied trades for all your active follows. It will update realized PnL and may automatically pause a follow if its configured drawdown threshold is reached.
+            </Typography>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setReplicateConfirmOpen(false)}>Cancel</Button>
+            <Button variant="contained" onClick={runReplicate} disabled={loading}>
+              Confirm replication
             </Button>
           </DialogActions>
         </Dialog>
