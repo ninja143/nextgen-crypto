@@ -51,10 +51,13 @@ function IconCollapse({ onToggleCollapse, collapseClick }) {
   return (
     <Tooltip title="Mini Menu">
       <CardActionArea
+        component="button"
+        aria-label={collapseClick ? 'Expand navigation' : 'Collapse navigation'}
+        aria-pressed={collapseClick}
         onClick={onToggleCollapse}
         sx={{
-          width: 18,
-          height: 18,
+          width: 28,
+          height: 28,
           display: 'flex',
           cursor: 'pointer',
           borderRadius: '50%',
@@ -119,8 +122,8 @@ export default function DashboardSidebar({ isOpenSidebar, onCloseSidebar }) {
       <Stack
         spacing={3}
         sx={{
-          px: 2.5,
-          pt: 3,
+          px: isCollapse ? 1.5 : 2.5,
+          pt: { xs: 2, lg: 2.5 },
           pb: 2,
           ...(isCollapse && {
             alignItems: 'center'
@@ -128,7 +131,7 @@ export default function DashboardSidebar({ isOpenSidebar, onCloseSidebar }) {
         }}
       >
         <Stack direction="row" alignItems="center" justifyContent="space-between">
-          <Box component={RouterLink} to="/" sx={{ display: 'inline-flex' }}>
+          <Box component={RouterLink} to="/" aria-label="NextGen Crypto home" sx={{ display: 'inline-flex' }}>
             <Logo />
           </Box>
 
@@ -179,8 +182,14 @@ export default function DashboardSidebar({ isOpenSidebar, onCloseSidebar }) {
           open={isOpenSidebar}
           onClose={onCloseSidebar}
           PaperProps={{
-            sx: { width: DRAWER_WIDTH }
+            sx: {
+              width: DRAWER_WIDTH,
+              bgcolor: 'background.default',
+              borderRight: `1px solid ${theme.palette.divider}`,
+              pt: 'env(safe-area-inset-top)'
+            }
           }}
+          ModalProps={{ keepMounted: true }}
         >
           {renderContent}
         </Drawer>
@@ -195,6 +204,10 @@ export default function DashboardSidebar({ isOpenSidebar, onCloseSidebar }) {
           PaperProps={{
             sx: {
               width: DRAWER_WIDTH,
+              transition: theme.transitions.create('width', {
+                duration: theme.transitions.duration.shorter
+              }),
+              '@media (prefers-reduced-motion: reduce)': { transition: 'none' },
               borderRight: `1px solid ${theme.palette.divider}`,
               bgcolor: 'background.default',
               ...(isCollapse && {
