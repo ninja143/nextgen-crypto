@@ -1,14 +1,47 @@
-<<<<<<< HEAD
-# NextGen Crypto Exchange - Implementation Plan
+# NextGen Crypto — Implementation Plan
 
-## Project Overview
-NextGen Crypto Exchange is a clean, standalone project for institutional-grade crypto trading features. Created without git history or prior author metadata for a fresh repository.
-=======
-# WideCrypto - Comprehensive Implementation Plan
+## Project overview
+NextGen Crypto is a hybrid crypto trading platform for retail and institutional customers. The implementation must be grounded in the repository's actual APIs, persistence models, risk controls, and configured provider capabilities.
 
-## Project Overview
-WideCrypto is a cryptocurrency platform built with Node.js/Express + React, using MongoDB. It currently connects to Binance API for market prices and includes user authentication, wallets, tiers, deposits/withdrawals, friendly transfers, admin features, and email verification.
->>>>>>> b936670edf6b53f5c1b8fb39f6d232aa289afaba
+## Delivery principles
+- Keep one feature branch and one pull request per phase; use multiple focused commits within that branch.
+- Audit existing routes, services, schemas, and UI before adding functionality.
+- Never fabricate market data, balances, fees, execution results, or provider capabilities.
+- Keep unconfigured external execution and custody integrations fail-closed.
+- Require deterministic tests, financial-integrity checks, and accessible responsive UI validation.
+- Do not deploy to production, enable live execution, broadcast transactions, or move funds as part of automated development.
+
+## Phase status
+- **Phase 0 — Foundation and ledger:** foundational persistence and ledger validation workflows are present; retain regression coverage.
+- **Phase 1 — Execution:** execution validation is present; complete durable order lifecycle and settlement integration before live enablement.
+- **Phase 2 — Transparency:** proof-verification workflow is present; continue auditability and evidence completeness.
+- **Phase 3 — Custody and agent guardrails:** validation workflow is present; keep signing, custody and autonomous actions guarded.
+- **Phase 4 — Compliance and institutional API:** compliance and institutional API validation workflow is present; provider activation remains configuration-dependent.
+- **Phase 5 — Financial integrity:** financial-integrity validation workflow is present; reserve coverage and independent attestation remain release blockers until configured and evidenced.
+- **Phase 6 — Platform completion:** open PR #9 contains the matching-engine and platform work. It remains incomplete until durable order lifecycle, concurrency-safe persistence, ledger-backed settlement and reconciliation are implemented and verified.
+
+## Phase 6 acceptance gates
+1. Persist orders and fills transactionally with concurrency-safe locking and idempotency.
+2. Integrate matching with ledger-backed settlement; never mutate customer balances outside the audited ledger path.
+3. Cover partial fills, cancellation races, duplicate submissions, rejected orders, rollback, and reconciliation with integration tests.
+4. Keep external provider adapters disabled unless credentials, contracts and sandbox verification are available.
+5. Pass backend tests, database integration tests, frontend lint/build, security checks and regression workflows.
+6. Merge only after implementation review confirms every acceptance gate and the PR is no longer a draft.
+
+## Remaining release-readiness work
+- Verify reserve evidence and independent attestation before making solvency claims.
+- Complete derivatives exposure, margin and liquidation safeguards before enabling leveraged products.
+- Verify custody, KYC/AML and institutional operational controls against configured providers and documented policies.
+- Complete end-to-end, accessibility, responsive-layout, performance and security validation.
+
+## Change management
+Update this document when a phase's acceptance criteria are met. A green workflow alone does not imply a phase is complete or safe to merge.
+
+---
+
+## Archived feature inventory
+The historical feature inventory below is retained for traceability; it is not evidence that those features are implemented or currently supported.
+
 
 **Current Stack:**
 - **Backend**: Node.js, Express, MongoDB
