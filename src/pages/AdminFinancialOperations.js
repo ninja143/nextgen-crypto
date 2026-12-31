@@ -73,7 +73,7 @@ function DetailField({ label, value }) {
 
 DetailField.propTypes = {
   label: PropTypes.string.isRequired,
-  value: PropTypes.any
+  value: PropTypes.oneOfType([PropTypes.string, PropTypes.number, PropTypes.bool, PropTypes.object])
 };
 
 export default function AdminFinancialOperations() {
