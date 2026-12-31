@@ -64,7 +64,8 @@ const sidebarConfig = [
     items: [
       { title: 'Progressive Custody', path: PATH_DASHBOARD.general.progressiveCustody, icon: ICONS.custody },
       { title: 'AI Execution Agent', path: PATH_DASHBOARD.general.aiExecutionAgent, icon: ICONS.agent },
-      { title: 'Strategy Allocations', path: PATH_DASHBOARD.general.strategyAllocations, icon: ICONS.strategies }
+      { title: 'Strategy Allocations', path: PATH_DASHBOARD.general.strategyAllocations, icon: ICONS.strategies },
+      { title: 'Strategy Management', path: PATH_DASHBOARD.general.strategyManagement, icon: ICONS.strategies }
     ]
   },
 
