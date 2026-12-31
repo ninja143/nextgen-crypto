@@ -218,7 +218,8 @@ export const cancelSpotOrderInTransaction = async (client, { userId, orderId }) 
 
   const { rows: [cancelled] } = await client.query(
     `UPDATE exchange_orders
-     SET status = 'CANCELLED', updated_at = NOW()
+     SET status = CASE WHEN filled_quantity > 0 THEN 'PARTIALLY_FILLED_CANCELLED' ELSE 'CANCELLED' END,
+         updated_at = NOW()
      WHERE id = $1 AND user_id = $2 AND status IN ('OPEN', 'PARTIALLY_FILLED')
      RETURNING id, pair, side, order_type, status, original_quantity,
                remaining_quantity, filled_quantity, updated_at`,
