@@ -99,7 +99,8 @@ export default function Router() {
             { index: true, element: <Navigate to="/en-US/admin/overview" replace /> },
             { path: 'overview', element: <AdminOverview /> },
             { path: 'send-message', element: <SendMessage /> },
-            { path: 'send-email', element: <SendEmail /> }
+            { path: 'send-email', element: <SendEmail /> },
+            { path: 'audit-logs', element: <AdminAuditTrail /> }
           ]
         },
         { path: 'faq', element: <FAQ /> },
@@ -204,5 +205,6 @@ const NotFound = Loadable(lazy(() => import('../pages/Page404')));
 const AdminOverview = Loadable(lazy(() => import('../pages/AdminOverview')));
 const SendMessage = Loadable(lazy(() => import('../pages/SendMessage')));
 const SendEmail = Loadable(lazy(() => import('../pages/SendEmail')));
+const AdminAuditTrail = Loadable(lazy(() => import('../pages/AdminAuditTrail')));
 // Main
 const LandingPage = Loadable(lazy(() => import('../pages/LandingPage')));
