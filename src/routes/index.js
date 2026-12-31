@@ -78,6 +78,7 @@ export default function Router() {
         { path: 'wallet', element: <Wallet /> },
         { path: 'markets', element: <MarketOverview /> },
         { path: 'portfolio-analytics', element: <PortfolioAnalytics /> },
+        { path: 'orders', element: <OrderManagementCenter /> },
         { path: 'transactions', element: <TransactionHistory /> },
         { path: 'deposit', element: <Deposit /> },
         { path: 'withdraw', element: <Withdraw /> },
@@ -162,6 +163,7 @@ const UserOverview = Loadable(lazy(() => import('../pages/UserOverview')));
 const Wallet = Loadable(lazy(() => import('../pages/Wallet')));
 const MarketOverview = Loadable(lazy(() => import('../pages/MarketOverview')));
 const PortfolioAnalytics = Loadable(lazy(() => import('../pages/PortfolioAnalytics')));
+const OrderManagementCenter = Loadable(lazy(() => import('../pages/OrderManagementCenter')));
 const TransactionHistory = Loadable(lazy(() => import('../pages/TransactionHistory')));
 const Deposit = Loadable(lazy(() => import('../pages/Deposit')));
 const Withdraw = Loadable(lazy(() => import('../pages/Withdraw')));
