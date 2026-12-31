@@ -9,7 +9,7 @@ on:
       - 'src/layouts/dashboard/SidebarConfig.js'
       - '.github/workflows/ui-6-market-experience.yml'
   push:
-    branches: [feature/ui-6-market-experience]
+    branches: [feature/ui-6-market-experience-integrated]
 
 jobs:
   frontend:
