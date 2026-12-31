@@ -60,7 +60,9 @@ const getPendingActionLabel = (pendingAction) => {
 const getPendingActionDescription = ({ pendingAction, action, amount, coin, subs, fromId, toId }) => {
   if (pendingAction?.type !== 'transfer') {
     const verb = pendingAction?.nextStatus === 'FROZEN' ? 'Freezing' : 'Unfreezing';
-    return `${verb} ${pendingAction?.sub?.code || 'this sub-account'} will change its ability to participate in institutional fund movements. Please verify the account before proceeding.`;
+    return `${verb} ${
+      pendingAction?.sub?.code || 'this sub-account'
+    } will change its ability to participate in institutional fund movements. Please verify the account before proceeding.`;
   }
 
   const fromCode = subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected';
