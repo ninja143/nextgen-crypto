@@ -66,7 +66,16 @@ test('returns persisted fills when an order submission is replayed', async () =>
     maker_user_id: 8,
     taker_user_id: 7,
     price: '99.5',
-    quantity: '1'
+    quantity: '0.5'
+  }, {
+    id: 502,
+    pair: 'BTC/USDT',
+    maker_order_id: 77,
+    taker_order_id: 88,
+    maker_user_id: 7,
+    taker_user_id: 9,
+    price: '100',
+    quantity: '0.5'
   }];
   const calls = [];
   const client = {
@@ -88,9 +97,9 @@ test('returns persisted fills when an order submission is replayed', async () =>
   assert.equal(result.replayed, true);
   assert.equal(result.order.id, 77);
   assert.deepEqual(result.fills, persistedFills);
-  assert.ok(calls.some(({ statement, params }) =>
-    statement.includes('FROM exchange_fills') && params[0] === 77
-  ));
+  const fillRead = calls.find(({ statement }) => statement.includes('FROM exchange_fills'));
+  assert.equal(fillRead.params[0], 77);
+  assert.match(fillRead.statement, /maker_order_id = \$1 OR taker_order_id = \$1/);
 });
 
 test('rejects reuse of an idempotency key for a different request', async () => {

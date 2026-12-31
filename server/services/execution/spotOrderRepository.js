@@ -65,7 +65,7 @@ export const submitSpotOrderInTransaction = async (client, {
       `SELECT id, pair, maker_order_id, taker_order_id, maker_user_id, taker_user_id,
               price, quantity, created_at
        FROM exchange_fills
-       WHERE taker_order_id = $1
+       WHERE maker_order_id = $1 OR taker_order_id = $1
        ORDER BY id ASC`,
       [existing.rows[0].id]
     );
