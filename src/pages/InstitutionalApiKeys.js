@@ -8,6 +8,10 @@ import {
   CardHeader,
   Chip,
   Container,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   MenuItem,
   Table,
   TableBody,
@@ -36,6 +40,7 @@ export default function InstitutionalApiKeys() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [pendingAction, setPendingAction] = useState(null);
 
   const fetchKeys = useCallback(async () => {
     try {
@@ -246,7 +251,7 @@ export default function InstitutionalApiKeys() {
                         <Box sx={{ display: 'flex', gap: 0.5 }}>
                           <Button
                             size="small"
-                            onClick={() => rotateKey(item.id)}
+                            onClick={() => setPendingAction({ type: 'rotate', id: item.id, name: item.name })}
                             disabled={loading || (!item.is_active && !item.requires_rotation)}
                           >
                             Rotate
@@ -254,7 +259,7 @@ export default function InstitutionalApiKeys() {
                           <Button
                             size="small"
                             color="error"
-                            onClick={() => revokeKey(item.id)}
+                            onClick={() => setPendingAction({ type: 'revoke', id: item.id, name: item.name })}
                             disabled={loading || !item.is_active}
                           >
                             Revoke
@@ -273,6 +278,32 @@ export default function InstitutionalApiKeys() {
             </TableContainer>
           </CardContent>
         </Card>
+        <Dialog open={Boolean(pendingAction)} onClose={() => !loading && setPendingAction(null)} maxWidth="xs" fullWidth>
+          <DialogTitle>{pendingAction?.type === 'revoke' ? 'Revoke API key?' : 'Rotate API key?'}</DialogTitle>
+          <DialogContent>
+            <Typography variant="body2" color="text.secondary">
+              {pendingAction?.type === 'revoke'
+                ? `This immediately disables “${pendingAction?.name || 'this key'}”. Existing integrations using it will stop authenticating. The audit record is retained.`
+                : `Rotating “${pendingAction?.name || 'this key'}” immediately invalidates its current secret and creates a new one-time secret. Update the integration before continuing.`}
+            </Typography>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setPendingAction(null)} disabled={loading}>Cancel</Button>
+            <Button
+              color={pendingAction?.type === 'revoke' ? 'error' : 'primary'}
+              variant="contained"
+              disabled={loading}
+              onClick={async () => {
+                const action = pendingAction;
+                setPendingAction(null);
+                if (action?.type === 'revoke') await revokeKey(action.id);
+                if (action?.type === 'rotate') await rotateKey(action.id);
+              }}
+            >
+              {pendingAction?.type === 'revoke' ? 'Revoke key' : 'Rotate key'}
+            </Button>
+          </DialogActions>
+        </Dialog>
       </Container>
     </Page>
   );
