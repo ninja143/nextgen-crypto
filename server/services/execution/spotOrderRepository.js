@@ -79,10 +79,10 @@ export const submitSpotOrderInTransaction = async (client, {
     'SELECT sequence FROM exchange_order_books WHERE pair = $1 FOR UPDATE',
     [request.pair]
   );
-  const sequence = Number(book.sequence) + 1;
+  const sequence = BigInt(book.sequence) + 1n;
   await client.query(
     'UPDATE exchange_order_books SET sequence = $2, updated_at = NOW() WHERE pair = $1',
-    [request.pair, sequence]
+    [request.pair, sequence.toString()]
   );
 
   const { rows: restingRows } = await client.query(
@@ -109,7 +109,7 @@ export const submitSpotOrderInTransaction = async (client, {
       timeInForce: request.timeInForce,
       price: request.price,
       quantity: request.quantity,
-      sequence
+      sequence: sequence.toString()
     },
     restingOrders: restingRows.map((row) => ({
       id: String(row.id),
@@ -120,7 +120,7 @@ export const submitSpotOrderInTransaction = async (client, {
       timeInForce: row.timeInForce,
       price: row.price,
       quantity: row.quantity,
-      sequence: Number(row.sequence)
+      sequence: row.sequence
     }))
   });
 
