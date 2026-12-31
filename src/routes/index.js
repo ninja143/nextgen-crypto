@@ -99,6 +99,7 @@ export default function Router() {
         { path: 'progressive-custody', element: <ProgressiveCustody /> },
         { path: 'ai-execution-agent', element: <AgentExecution /> },
         { path: 'strategy-allocations', element: <StrategyAllocations /> },
+        { path: 'strategy-management', element: <StrategyManagementCenter /> }
         { path: 'ai-copilot', element: <AITradingCopilot /> },
         { path: 'proof-of-reserves', element: <ZKPProofOfReserves /> },
         { path: 'execution-transparency', element: <ExecutionTransparency /> },
