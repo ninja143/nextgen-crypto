@@ -46,6 +46,7 @@ import { up as initializeLedgerFoundation } from './database/migrations/014_ledg
 import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
 import { up as initializeDurableSpotOrderBook } from './database/migrations/107_durable_spot_order_book.js';
 import { up as initializeExchangeFillIntegrity } from './database/migrations/108_exchange_fill_integrity.js';
+import { up as initializeSpotPairExecutionConfig } from './database/migrations/109_spot_pair_execution_config.js';
 import { assertLegacyOrderExecutionSupported } from './services/execution/legacyOrderExecutionGuard.js';
 import Redis from 'ioredis';
 
@@ -8107,6 +8108,7 @@ async function start() {
     await initializeTransactionLifecycle();
     await initializeDurableSpotOrderBook();
     await initializeExchangeFillIntegrity();
+    await initializeSpotPairExecutionConfig();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('❌ Database schema initialization failed; refusing to start:', err);
