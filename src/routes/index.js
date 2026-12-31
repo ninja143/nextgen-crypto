@@ -76,7 +76,7 @@ export default function Router() {
         { index: true, element: <Navigate to="/en-US/overview" replace /> },
         { path: 'overview', element: <UserOverview /> },
         { path: 'wallet', element: <Wallet /> },
-        { path: 'activity', element: <AccountActivity /> },
+        { path: 'markets', element: <MarketOverview /> },
         { path: 'transactions', element: <TransactionHistory /> },
         { path: 'deposit', element: <Deposit /> },
         { path: 'withdraw', element: <Withdraw /> },
@@ -159,7 +159,7 @@ const VerifyCode = Loadable(lazy(() => import('../pages/authentication/VerifyCod
 // Dashboard
 const UserOverview = Loadable(lazy(() => import('../pages/UserOverview')));
 const Wallet = Loadable(lazy(() => import('../pages/Wallet')));
-const AccountActivity = Loadable(lazy(() => import('../pages/AccountActivity')));
+const MarketOverview = Loadable(lazy(() => import('../pages/MarketOverview')));
 const TransactionHistory = Loadable(lazy(() => import('../pages/TransactionHistory')));
 const Deposit = Loadable(lazy(() => import('../pages/Deposit')));
 const Withdraw = Loadable(lazy(() => import('../pages/Withdraw')));
