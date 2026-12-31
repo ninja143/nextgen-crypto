@@ -30,6 +30,11 @@ export const up = async (poolArg) => {
         maker_filled NUMERIC(30, 8);
         taker_filled NUMERIC(30, 8);
       BEGIN
+        -- Serialize all fill inserts for this pair. The repository takes this same
+        -- transaction-scoped lock before matching; the trigger also protects direct
+        -- database writers from concurrent aggregate-overfill races.
+        PERFORM pg_advisory_xact_lock(hashtextextended('spot-book:' || NEW.pair, 0));
+
         SELECT pair, side, user_id, order_type, price, original_quantity
         INTO maker_pair, maker_side, maker_user, maker_type, maker_price, maker_original
         FROM exchange_orders WHERE id = NEW.maker_order_id FOR SHARE;
