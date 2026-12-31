@@ -147,9 +147,10 @@ export default function NotificationCenter() {
                 </Box>
                 <Chip color={unreadCount ? 'primary' : 'default'} label={`${unreadCount} unread`} />
               </Stack>
-              {loading ? (
+              {loading && (
                 <Typography color="text.secondary" sx={{ py: 3 }}>Loading notifications…</Typography>
-              ) : notifications.length === 0 ? (
+              )}
+              {!loading && notifications.length === 0 && (
                 <Box sx={{ py: 4, textAlign: 'center' }}>
                   <Icon icon="carbon:notification" width="32" />
                   <Typography sx={{ mt: 1 }}>No notifications yet</Typography>
@@ -157,7 +158,8 @@ export default function NotificationCenter() {
                     New account notifications will appear here.
                   </Typography>
                 </Box>
-              ) : (
+              )}
+              {!loading && notifications.length > 0 && (
                 <Stack divider={<Divider flexItem />} spacing={0}>
                   {notifications.map((item) => (
                     <Stack
@@ -215,9 +217,10 @@ export default function NotificationCenter() {
               <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
                 Devices currently associated with your account. Removing a device revokes its registration.
               </Typography>
-              {loading ? (
+              {loading && (
                 <Typography color="text.secondary" sx={{ py: 3 }}>Loading registered devices…</Typography>
-              ) : devices.length === 0 ? (
+              )}
+              {!loading && devices.length === 0 && (
                 <Box sx={{ py: 4, textAlign: 'center' }}>
                   <Icon icon="carbon:devices" width="32" />
                   <Typography sx={{ mt: 1 }}>No registered devices</Typography>
@@ -225,7 +228,8 @@ export default function NotificationCenter() {
                     Devices will appear here after they are registered with your account.
                   </Typography>
                 </Box>
-              ) : (
+              )}
+              {!loading && devices.length > 0 && (
                 <Stack divider={<Divider flexItem />} spacing={0}>
                   {devices.map((device) => (
                     <Stack
@@ -237,7 +241,7 @@ export default function NotificationCenter() {
                       sx={{ py: 2 }}
                     >
                       <Stack direction="row" spacing={1.5} alignItems="center">
-                        <Icon icon={device.platform === 'ios' ? 'carbon:mobile' : 'carbon:mobile-device'} width="26" />
+                        <Icon icon="carbon:mobile" width="26" />
                         <Box>
                           <Typography variant="subtitle2">
                             {device.device_model || `${String(device.platform || 'Mobile').toUpperCase()} device`}
