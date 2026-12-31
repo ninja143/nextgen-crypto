@@ -15,6 +15,7 @@ const ICONS = {
   user: <Icon icon="ic:baseline-security" style={{ fontSize: '25px' }} />,
   deposit: getIcon('ic_ecommerce'),
   wallet: <Icon icon="clarity:wallet-solid" style={{ fontSize: '25px' }} />,
+  transactions: <Icon icon="carbon:transaction" style={{ fontSize: '25px' }} />, 
   withdraw: <Icon icon="uil:money-withdrawal" style={{ fontSize: '25px' }} />,
   friendlyTransfer: <Icon icon="fa6-solid:money-bill-transfer" style={{ fontSize: '25px' }} />,
   memberTier: <Icon icon="carbon:skill-level-intermediate" style={{ fontSize: '25px' }} />,
@@ -40,6 +41,7 @@ const sidebarConfig = [
     items: [
       { title: 'Overview', path: PATH_DASHBOARD.general.overview, icon: ICONS.overview },
       { title: 'Wallet', path: PATH_DASHBOARD.general.wallet, icon: ICONS.wallet },
+      { title: 'Transaction History', path: PATH_DASHBOARD.general.transactionHistory, icon: ICONS.transactions },
       { title: 'Deposit', path: PATH_DASHBOARD.general.deposit, icon: ICONS.deposit },
       { title: 'Withdraw', path: PATH_DASHBOARD.general.withdraw, icon: ICONS.withdraw },
       { title: 'Friendly Transfer', path: PATH_DASHBOARD.general.friendlyTransfer, icon: ICONS.friendlyTransfer },
