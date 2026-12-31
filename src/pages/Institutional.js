@@ -287,11 +287,15 @@ export default function Institutional() {
                   <Grid item xs={12} sm={3}>
                     <FormControl fullWidth size="small">
                       <InputLabel>Action</InputLabel>
-                      <Select value={action} onChange={(e) => {
+                      <Select
+                        value={action}
+                        onChange={(e) => {
                           setAction(e.target.value);
                           setFromId('');
                           setToId('');
-                        }} label="Action">
+                        }}
+                        label="Action"
+                      >
                         {ACTIONS.map((a) => (
                           <MenuItem key={a} value={a}>
                             {a}
@@ -338,9 +342,7 @@ export default function Institutional() {
                         <InputLabel>{action === 'DEPOSIT' ? 'Target sub-account' : 'Source sub-account'}</InputLabel>
                         <Select
                           value={action === 'BETWEEN' ? fromId : toId}
-                          onChange={(e) =>
-                            action === 'BETWEEN' ? setFromId(e.target.value) : setToId(e.target.value)
-                          }
+                          onChange={(e) => (action === 'BETWEEN' ? setFromId(e.target.value) : setToId(e.target.value))}
                           label={action === 'DEPOSIT' ? 'Target sub-account' : 'Source sub-account'}
                         >
                           {subs.map((s) => (
@@ -358,9 +360,7 @@ export default function Institutional() {
                         <InputLabel>{action === 'WITHDRAWAL' ? 'Source sub-account' : 'Target sub-account'}</InputLabel>
                         <Select
                           value={action === 'BETWEEN' ? toId : fromId}
-                          onChange={(e) =>
-                            action === 'BETWEEN' ? setToId(e.target.value) : setFromId(e.target.value)
-                          }
+                          onChange={(e) => (action === 'BETWEEN' ? setToId(e.target.value) : setFromId(e.target.value))}
                           label={action === 'WITHDRAWAL' ? 'Source sub-account' : 'Target sub-account'}
                         >
                           {subs.map((s) => (
@@ -428,7 +428,13 @@ export default function Institutional() {
                           size="small"
                           variant="outlined"
                           startIcon={s.status === 'FROZEN' ? <UnfreezeIcon /> : <FreezeIcon />}
-                          onClick={() => setPendingAction({ type: 'status', sub: s, nextStatus: s.status === 'FROZEN' ? 'ACTIVE' : 'FROZEN' })}
+                          onClick={() =>
+                            setPendingAction({
+                              type: 'status',
+                              sub: s,
+                              nextStatus: s.status === 'FROZEN' ? 'ACTIVE' : 'FROZEN'
+                            })
+                          }
                           disabled={loading}
                         >
                           {s.status === 'FROZEN' ? 'Unfreeze' : 'Freeze'}
@@ -518,9 +524,30 @@ export default function Institutional() {
           </DialogTitle>
           <DialogContent>
             <Typography variant="body2" color="text.secondary">
-              {pendingAction?.type === 'transfer'
-                ? `You are about to submit a ${action.toLowerCase()} of ${amount || '0'} ${coin}.${action === 'DEPOSIT' ? ` Target: ${subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected'}.` : ''}${action === 'WITHDRAWAL' ? ` Source: ${subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected'}.` : ''}${action === 'BETWEEN' ? ` From: ${subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected'}; to: ${subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected'}.` : ''} This moves funds between the selected institutional accounts.`
-                : `${pendingAction?.nextStatus === 'FROZEN' ? 'Freezing' : 'Unfreezing'} ${pendingAction?.sub?.code || 'this sub-account'} will change its ability to participate in institutional fund movements. Please verify the account before proceeding.`}
+              {pendingAction?.type === 'transfer' ? (
+                <>
+                  You are about to submit a {action.toLowerCase()} of {amount || '0'} {coin}.
+                  {action === 'DEPOSIT' && (
+                    <> Target: {subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected'}.</>
+                  )}
+                  {action === 'WITHDRAWAL' && (
+                    <> Source: {subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected'}.</>
+                  )}
+                  {action === 'BETWEEN' && (
+                    <>
+                      {' '}From: {subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected'};
+                      {' '}to: {subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected'}.
+                    </>
+                  )}
+                  {' '}This moves funds between the selected institutional accounts.
+                </>
+              ) : (
+                <>
+                  {pendingAction?.nextStatus === 'FROZEN' ? 'Freezing' : 'Unfreezing'}{' '}
+                  {pendingAction?.sub?.code || 'this sub-account'} will change its ability to participate in
+                  institutional fund movements. Please verify the account before proceeding.
+                </>
+              )}
             </Typography>
           </DialogContent>
           <DialogActions>
@@ -536,7 +563,10 @@ export default function Institutional() {
                 setPendingAction(null);
                 if (actionToConfirm?.type === 'transfer') await sendTransfer();
                 if (actionToConfirm?.type === 'status') {
-                  await toggleFreeze({ ...actionToConfirm.sub, status: actionToConfirm.nextStatus === 'ACTIVE' ? 'FROZEN' : 'ACTIVE' });
+                  await toggleFreeze({
+                    ...actionToConfirm.sub,
+                    status: actionToConfirm.nextStatus === 'ACTIVE' ? 'FROZEN' : 'ACTIVE'
+                  });
                 }
               }}
             >
