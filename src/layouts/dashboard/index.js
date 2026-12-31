@@ -22,7 +22,7 @@ const MainStyle = styled('main')(({ theme }) => ({
   minWidth: 0,
   minHeight: '100vh',
   overflowX: 'hidden',
-  paddingTop: APP_BAR_MOBILE + theme.spacing(3),
+  paddingTop: `calc(${APP_BAR_MOBILE}px + ${theme.spacing(3)})`,
   paddingBottom: theme.spacing(6),
   paddingLeft: theme.spacing(2),
   paddingRight: theme.spacing(2),
@@ -31,7 +31,7 @@ const MainStyle = styled('main')(({ theme }) => ({
     paddingRight: theme.spacing(3)
   },
   [theme.breakpoints.up('lg')]: {
-    paddingTop: APP_BAR_DESKTOP + theme.spacing(3),
+    paddingTop: `calc(${APP_BAR_DESKTOP}px + ${theme.spacing(3)})`,
     paddingLeft: theme.spacing(4),
     paddingRight: theme.spacing(4)
   }
@@ -41,7 +41,7 @@ export default function DashboardLayout() {
   const theme = useTheme();
   const { collapseClick, isCollapse } = useCollapseDrawer();
   const [open, setOpen] = useState(false);
-  const drawerWidth = collapseClick && isCollapse ? COLLAPSE_WIDTH : DRAWER_WIDTH;
+  const drawerWidth = collapseClick ? COLLAPSE_WIDTH : DRAWER_WIDTH;
 
   return (
     <RootStyle>
