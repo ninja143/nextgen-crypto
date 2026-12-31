@@ -49,6 +49,10 @@ export default function CopyTrading() {
   const [stopTarget, setStopTarget] = useState(null);
   const [replicateConfirmOpen, setReplicateConfirmOpen] = useState(false);
 
+  const isDrawdownInvalid =
+    ddLimit !== '' &&
+    (!Number.isFinite(Number(ddLimit)) || Number(ddLimit) < 5 || Number(ddLimit) > 80);
+
   const flash = (msg) => {
     setSuccess(null);
     setError(null);
@@ -540,10 +544,7 @@ export default function CopyTrading() {
                 value={ddLimit}
                 onChange={(e) => setDdLimit(e.target.value)}
                 inputProps={{ min: 5, max: 80, step: 'any' }}
-                error={
-                  ddLimit !== '' &&
-                  (!Number.isFinite(Number(ddLimit)) || Number(ddLimit) < 5 || Number(ddLimit) > 80)
-                }
+                error={isDrawdownInvalid}
                 helperText="5–80%. Auto-pauses when realized losses hit this limit."
               />
             </Box>
