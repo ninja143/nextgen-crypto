@@ -13,7 +13,7 @@ const COLLAPSE_WIDTH = 102;
 const RootStyle = styled('div')({
   display: 'flex',
   minHeight: '100vh',
-  minHeight: '100dvh',
+  '@supports (height: 100dvh)': { minHeight: '100dvh' },
   width: '100%',
   overflow: 'hidden'
 });
