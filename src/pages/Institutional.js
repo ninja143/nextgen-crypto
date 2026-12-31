@@ -7,6 +7,10 @@ import {
   Card,
   CardContent,
   CardHeader,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   Grid,
   Button,
   TextField,
@@ -49,6 +53,7 @@ export default function Institutional() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [success, setSuccess] = useState(null);
+  const [pendingAction, setPendingAction] = useState(null);
 
   // create sub-account
   const [subLabel, setSubLabel] = useState('');
@@ -314,7 +319,7 @@ export default function Institutional() {
                   <Grid item xs={12} sm={3}>
                     <Button
                       variant="contained"
-                      onClick={sendTransfer}
+                      onClick={() => setPendingAction({ type: 'transfer' })}
                       disabled={loading}
                       fullWidth
                       size="small"
@@ -415,7 +420,7 @@ export default function Institutional() {
                           size="small"
                           variant="outlined"
                           startIcon={s.status === 'FROZEN' ? <UnfreezeIcon /> : <FreezeIcon />}
-                          onClick={() => toggleFreeze(s)}
+                          onClick={() => setPendingAction({ type: 'status', sub: s, nextStatus: s.status === 'FROZEN' ? 'ACTIVE' : 'FROZEN' })}
                           disabled={loading}
                         >
                           {s.status === 'FROZEN' ? 'Unfreeze' : 'Freeze'}
@@ -490,6 +495,51 @@ export default function Institutional() {
             </TableContainer>
           </CardContent>
         </Card>
+        <Dialog
+          open={Boolean(pendingAction)}
+          onClose={() => !loading && setPendingAction(null)}
+          maxWidth="xs"
+          fullWidth
+        >
+          <DialogTitle>
+            {pendingAction?.type === 'transfer'
+              ? 'Confirm institutional fund transfer'
+              : pendingAction?.nextStatus === 'FROZEN'
+                ? 'Freeze sub-account?'
+                : 'Unfreeze sub-account?'}
+          </DialogTitle>
+          <DialogContent>
+            <Typography variant="body2" color="text.secondary">
+              {pendingAction?.type === 'transfer'
+                ? `You are about to submit a ${action.toLowerCase()} of ${amount || '0'} ${coin}.${action === 'DEPOSIT' ? ` Target: ${subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected'}.` : ''}${action === 'WITHDRAWAL' ? ` Source: ${subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected'}.` : ''}${action === 'BETWEEN' ? ` From: ${subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected'}; to: ${subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected'}.` : ''} This moves funds between the selected institutional accounts.`
+                : `${pendingAction?.nextStatus === 'FROZEN' ? 'Freezing' : 'Unfreezing'} ${pendingAction?.sub?.code || 'this sub-account'} will change its ability to participate in institutional fund movements. Please verify the account before proceeding.`}
+            </Typography>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setPendingAction(null)} disabled={loading}>
+              Cancel
+            </Button>
+            <Button
+              variant="contained"
+              color={pendingAction?.type === 'status' && pendingAction?.nextStatus === 'FROZEN' ? 'warning' : 'primary'}
+              disabled={loading}
+              onClick={async () => {
+                const actionToConfirm = pendingAction;
+                setPendingAction(null);
+                if (actionToConfirm?.type === 'transfer') await sendTransfer();
+                if (actionToConfirm?.type === 'status') {
+                  await toggleFreeze({ ...actionToConfirm.sub, status: actionToConfirm.nextStatus === 'ACTIVE' ? 'FROZEN' : 'ACTIVE' });
+                }
+              }}
+            >
+              {pendingAction?.type === 'transfer'
+                ? 'Confirm transfer'
+                : pendingAction?.nextStatus === 'FROZEN'
+                  ? 'Freeze account'
+                  : 'Unfreeze account'}
+            </Button>
+          </DialogActions>
+        </Dialog>
       </Box>
     </Page>
   );
