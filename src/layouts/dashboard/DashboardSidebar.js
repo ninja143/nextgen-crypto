@@ -52,7 +52,7 @@ function IconCollapse({ onToggleCollapse, collapseClick }) {
     <Tooltip title="Mini Menu">
       <CardActionArea
         component="button"
-        aria-label={collapseClick ? "Expand navigation" : "Collapse navigation"}
+        aria-label={collapseClick ? 'Expand navigation' : 'Collapse navigation'}
         aria-pressed={collapseClick}
         onClick={onToggleCollapse}
         sx={{
