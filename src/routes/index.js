@@ -110,6 +110,7 @@ export default function Router() {
         { path: 'compliance-admin', element: <ComplianceAdmin /> },
         { path: 'derivatives-desk', element: <DerivativesDesk /> },
         { path: 'liquidity-router', element: <LiquidityRouter /> },
+        { path: 'liquidity-operations', element: <LiquidityOperationsCenter /> },
         { path: 'copy-trading', element: <CopyTrading /> },
         { path: 'referral-affiliate', element: <ReferralAffiliate /> },
         { path: 'otc-desk', element: <OtcDesk /> },
@@ -168,6 +169,7 @@ const InstitutionalApiKeys = Loadable(lazy(() => import('../pages/InstitutionalA
 const ComplianceAdmin = Loadable(lazy(() => import('../pages/ComplianceAdmin')));
 const DerivativesDesk = Loadable(lazy(() => import('../pages/DerivativesDesk')));
 const LiquidityRouter = Loadable(lazy(() => import('../pages/LiquidityRouter')));
+const LiquidityOperationsCenter = Loadable(lazy(() => import('../pages/LiquidityOperationsCenter')));
 const CopyTrading = Loadable(lazy(() => import('../pages/CopyTrading')));
 const ReferralAffiliate = Loadable(lazy(() => import('../pages/ReferralAffiliate')));
 const OtcDesk = Loadable(lazy(() => import('../pages/OtcDesk')));

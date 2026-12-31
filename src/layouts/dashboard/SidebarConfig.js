@@ -27,7 +27,8 @@ const ICONS = {
   strategies: <Icon icon="carbon:chart-multitype" style={{ fontSize: '25px' }} />,
   executionTransparency: <Icon icon="carbon:chart-line-data" style={{ fontSize: '25px' }} />,
   proofOfReserves: <Icon icon="carbon:security" style={{ fontSize: '25px' }} />,
-  liquidityRouter: <Icon icon="carbon:route" style={{ fontSize: '25px' }} />
+  liquidityRouter: <Icon icon="carbon:route" style={{ fontSize: '25px' }} />,
+  liquidityOperations: <Icon icon="carbon:network-3" style={{ fontSize: '25px' }} />
 };
 
 const sidebarConfig = [
@@ -50,6 +51,11 @@ const sidebarConfig = [
     subheader: 'Trading & Verification',
     items: [
       { title: 'Liquidity Router', path: PATH_DASHBOARD.general.liquidityRouter, icon: ICONS.liquidityRouter },
+      {
+        title: 'Liquidity Operations',
+        path: PATH_DASHBOARD.general.liquidityOperations,
+        icon: ICONS.liquidityOperations
+      },
       {
         title: 'Execution Transparency',
         path: PATH_DASHBOARD.general.executionTransparency,
