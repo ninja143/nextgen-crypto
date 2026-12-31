@@ -60,6 +60,7 @@ export const PATH_DASHBOARD = {
     updateTrxKey: path(ROOTS_DASHBOARD, '/app/update-transaction-key')
   },
   admin: {
+    overview: path(ROOTS_DASHBOARD, '/admin/overview'),
     sendMessage: path(ROOTS_DASHBOARD, '/admin/send-message'),
     sendEmail: path(ROOTS_DASHBOARD, '/admin/send-email')
   }
