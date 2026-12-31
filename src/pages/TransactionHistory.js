@@ -183,30 +183,32 @@ export default function TransactionHistory() {
                       </TableCell>
                     </TableRow>
                   )}
-                  {!loading && (
+                  {!loading &&
                     rows.map((item) => (
                       <TableRow hover key={`${item.direction}-${item.id}`}>
-                      <TableCell>
-                        <Chip
-                          size="small"
-                          color={item.direction === 'DEPOSIT' ? 'success' : 'info'}
-                          label={item.direction === 'DEPOSIT' ? 'Deposit' : 'Withdrawal'}
-                        />
-                      </TableCell>
-                      <TableCell>{item.coin || '—'}</TableCell>
-                      <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-                        {formatAmount(item.amount, item.coin)}
-                      </TableCell>
-                      <TableCell>
-                        <Chip size="small" label={item.status || 'Unknown'} color={statusColor(item.status)} />
-                      </TableCell>
-                      <TableCell sx={{ maxWidth: 180, overflowWrap: 'anywhere' }}>
-                        {item.txid || item.address || `#${item.id}`}
-                      </TableCell>
-                      <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDate(item.created_at)}</TableCell>
+                        <TableCell>
+                          <Chip
+                            size="small"
+                            color={item.direction === 'DEPOSIT' ? 'success' : 'info'}
+                            label={item.direction === 'DEPOSIT' ? 'Deposit' : 'Withdrawal'}
+                          />
+                        </TableCell>
+                        <TableCell>{item.coin || '—'}</TableCell>
+                        <TableCell
+                          align="right"
+                          sx={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}
+                        >
+                          {formatAmount(item.amount, item.coin)}
+                        </TableCell>
+                        <TableCell>
+                          <Chip size="small" label={item.status || 'Unknown'} color={statusColor(item.status)} />
+                        </TableCell>
+                        <TableCell sx={{ maxWidth: 180, overflowWrap: 'anywhere' }}>
+                          {item.txid || item.address || `#${item.id}`}
+                        </TableCell>
+                        <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDate(item.created_at)}</TableCell>
                       </TableRow>
-                    ))
-                  )}
+                    ))}
                   {!loading && rows.length === 0 && (
                     <TableRow>
                       <TableCell colSpan={6}>
