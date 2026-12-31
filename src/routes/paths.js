@@ -36,6 +36,7 @@ export const PATH_DASHBOARD = {
     proofOfReserves: path(ROOTS_DASHBOARD, '/proof-of-reserves'),
     executionTransparency: path(ROOTS_DASHBOARD, '/execution-transparency'),
     portfolioMargin: path(ROOTS_DASHBOARD, '/portfolio-margin'),
+    marginHealth: path(ROOTS_DASHBOARD, '/margin-health'),
     multiSigCustody: path(ROOTS_DASHBOARD, '/multi-sig-custody'),
     kycCompliance: path(ROOTS_DASHBOARD, '/kyc-compliance'),
     institutionalApiKeys: path(ROOTS_DASHBOARD, '/institutional-api'),
