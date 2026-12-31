@@ -604,25 +604,49 @@ export default function MultiSigCustody() {
             </Typography>
             {pendingAction?.type === 'create' && (
               <Box sx={{ display: 'grid', gap: 0.75 }}>
-                <Typography variant="body2"><strong>Vault:</strong> {selectedVault?.name} (#{selectedVault?.id})</Typography>
-                <Typography variant="body2"><strong>Asset:</strong> {pCoin}</Typography>
-                <Typography variant="body2"><strong>Amount:</strong> {pAmount}</Typography>
-                <Typography variant="body2"><strong>Destination:</strong> {pDestination}</Typography>
-                {pDescription && <Typography variant="body2"><strong>Description:</strong> {pDescription}</Typography>}
+                <Typography variant="body2">
+                  <strong>Vault:</strong> {selectedVault?.name} (#{selectedVault?.id})
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Asset:</strong> {pCoin}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Amount:</strong> {pAmount}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Destination:</strong> {pDestination}
+                </Typography>
+                {pDescription && (
+                  <Typography variant="body2">
+                    <strong>Description:</strong> {pDescription}
+                  </Typography>
+                )}
               </Box>
             )}
             {pendingAction?.proposal && (
               <Box sx={{ display: 'grid', gap: 0.75 }}>
-                <Typography variant="body2"><strong>Proposal:</strong> #{pendingAction.proposal.id}</Typography>
-                <Typography variant="body2"><strong>Asset:</strong> {pendingAction.proposal.coin}</Typography>
-                <Typography variant="body2"><strong>Amount:</strong> {pendingAction.proposal.amount}</Typography>
-                <Typography variant="body2"><strong>Destination:</strong> {pendingAction.proposal.destination || '—'}</Typography>
-                <Typography variant="body2"><strong>Current status:</strong> {pendingAction.proposal.status}</Typography>
+                <Typography variant="body2">
+                  <strong>Proposal:</strong> #{pendingAction.proposal.id}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Asset:</strong> {pendingAction.proposal.coin}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Amount:</strong> {pendingAction.proposal.amount}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Destination:</strong> {pendingAction.proposal.destination || '—'}
+                </Typography>
+                <Typography variant="body2">
+                  <strong>Current status:</strong> {pendingAction.proposal.status}
+                </Typography>
               </Box>
             )}
           </DialogContent>
           <DialogActions>
-            <Button onClick={() => setPendingAction(null)} disabled={loading}>Cancel</Button>
+            <Button onClick={() => setPendingAction(null)} disabled={loading}>
+              Cancel
+            </Button>
             <Button
               variant="contained"
               color={pendingAction?.type === 'reject' ? 'error' : 'primary'}
