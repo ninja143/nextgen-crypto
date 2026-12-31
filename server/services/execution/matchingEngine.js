@@ -23,7 +23,7 @@ const comparePriority = (side) => (left, right) => {
     ? right.priceUnits - left.priceUnits
     : left.priceUnits - right.priceUnits;
   if (priceDifference !== 0n) return priceDifference > 0n ? 1 : -1;
-  return left.sequence - right.sequence;
+  return left.sequence < right.sequence ? -1 : left.sequence > right.sequence ? 1 : 0;
 };
 
 export const normalizeOrder = (order) => {
@@ -47,7 +47,7 @@ export const normalizeOrder = (order) => {
     quantityUnits,
     remainingUnits: quantityUnits,
     priceUnits,
-    sequence: Number(order.sequence || 0)
+    sequence: BigInt(order.sequence ?? 0)
   };
 };
 
