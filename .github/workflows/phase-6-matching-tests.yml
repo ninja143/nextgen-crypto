@@ -27,6 +27,6 @@ jobs:
         with:
           node-version: 22
       - name: Check matching and repository syntax
-        run: node --check server/services/execution/matchingEngine.js && node --check server/services/execution/spotOrderRepository.js && node --check server/database/migrations/107_durable_spot_order_book.js
+        run: node --check server/index.js && node --check server/services/execution/matchingEngine.js && node --check server/services/execution/spotOrderRepository.js && node --check server/database/migrations/107_durable_spot_order_book.js
       - name: Run matching engine tests
         run: npm run test:matching
