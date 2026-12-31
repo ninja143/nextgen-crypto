@@ -104,3 +104,48 @@ test('does not cancel an order in a terminal state', async () => {
     (error) => error.code === 'ORDER_NOT_CANCELLABLE'
   );
 });
+
+test('serializes new submissions with cancellation using the same pair lock', async () => {
+  const calls = [];
+  const client = {
+    async query(sql, params) {
+      const statement = String(sql);
+      calls.push({ statement, params });
+      if (statement.includes('FROM exchange_orders') && statement.includes('WHERE user_id = $1')) {
+        return { rows: [] };
+      }
+      if (statement.includes('SELECT pg_advisory_xact_lock') && params?.[0] === 'spot-book:BTC/USDT') {
+        return { rows: [] };
+      }
+      if (statement.includes('SELECT sequence FROM exchange_order_books')) {
+        return { rows: [{ sequence: 0 }] };
+      }
+      if (statement.includes('FROM exchange_orders') && statement.includes('side <> $2')) {
+        return { rows: [] };
+      }
+      if (statement.includes('INSERT INTO exchange_orders')) {
+        return { rows: [{
+          id: 99, user_id: 7, client_order_id: 'client-new', pair: 'BTC/USDT',
+          side: 'BUY', order_type: 'LIMIT', time_in_force: 'GTC', price: '100',
+          original_quantity: '1', remaining_quantity: '1', filled_quantity: '0',
+          status: 'OPEN', sequence: 1
+        }] };
+      }
+      return { rows: [] };
+    }
+  };
+
+  const result = await submitSpotOrderInTransaction(client, {
+    userId: 7, clientOrderId: 'client-new', ...request
+  });
+  const pairLockIndex = calls.findIndex(({ statement, params }) =>
+    statement.includes('pg_advisory_xact_lock') && params?.[0] === 'spot-book:BTC/USDT'
+  );
+  const bookInsertIndex = calls.findIndex(({ statement }) =>
+    statement.includes('INSERT INTO exchange_order_books')
+  );
+  assert.ok(pairLockIndex >= 0);
+  assert.ok(bookInsertIndex > pairLockIndex);
+  assert.equal(result.order.id, 99);
+  assert.equal(result.order.status, 'OPEN');
+});
