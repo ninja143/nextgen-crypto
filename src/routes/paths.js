@@ -41,6 +41,7 @@ export const PATH_DASHBOARD = {
     complianceAdmin: path(ROOTS_DASHBOARD, '/compliance-admin'),
     derivativesDesk: path(ROOTS_DASHBOARD, '/derivatives-desk'),
     liquidityRouter: path(ROOTS_DASHBOARD, '/liquidity-router'),
+    liquidityOperations: path(ROOTS_DASHBOARD, '/liquidity-operations'),
     copyTrading: path(ROOTS_DASHBOARD, '/copy-trading'),
     referralAffiliate: path(ROOTS_DASHBOARD, '/referral-affiliate'),
     otcDesk: path(ROOTS_DASHBOARD, '/otc-desk'),
