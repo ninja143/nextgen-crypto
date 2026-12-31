@@ -38,8 +38,7 @@ export default function AccountSecurityCenter() {
           </Box>
 
           <Alert severity="info">
-            This page links to the existing security update flows. It does not display unverified
-            device sessions, two-factor status, recovery settings or security audit history.
+            This page links to existing security update flows. Device sessions, two-factor status, recovery settings and audit history are not verified here.
           </Alert>
 
           <Box
