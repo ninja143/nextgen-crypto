@@ -34,6 +34,8 @@ test('creates durable order book schema in one transaction', async () => {
   assert.ok(pool.statements.some((sql) => sql.includes('CREATE TABLE IF NOT EXISTS exchange_orders')));
   assert.ok(pool.statements.some((sql) => sql.includes('CREATE TABLE IF NOT EXISTS exchange_fills')));
   assert.ok(pool.statements.some((sql) => sql.includes('UNIQUE (user_id, client_order_id)')));
+  assert.ok(pool.statements.some((sql) => sql.includes('CHECK (maker_order_id <> taker_order_id)')));
+  assert.ok(pool.statements.some((sql) => sql.includes('CHECK (maker_user_id <> taker_user_id)')));
 });
 
 test('rolls back and releases the client when schema creation fails', async () => {
