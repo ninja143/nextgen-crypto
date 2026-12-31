@@ -171,4 +171,65 @@ export const submitSpotOrderInTransaction = async (client, {
   return { order: taker, fills: fillRows, replayed: false };
 };
 
+
+/**
+ * Cancel a resting order inside a caller-owned PostgreSQL transaction.
+ * The same per-pair lock used by submission serializes cancel-vs-match races.
+ */
+export const cancelSpotOrderInTransaction = async (client, { userId, orderId }) => {
+  const normalizedUserId = Number(userId);
+  const normalizedOrderId = Number(orderId);
+  if (!Number.isSafeInteger(normalizedUserId) || normalizedUserId <= 0) {
+    throw new Error('A valid user id is required');
+  }
+  if (!Number.isSafeInteger(normalizedOrderId) || normalizedOrderId <= 0) {
+    throw new Error('A valid order id is required');
+  }
+
+  const { rows: [candidate] } = await client.query(
+    'SELECT id, pair FROM exchange_orders WHERE id = $1 AND user_id = $2',
+    [normalizedOrderId, normalizedUserId]
+  );
+  if (!candidate) {
+    const error = new Error('Order not found');
+    error.code = 'ORDER_NOT_FOUND';
+    throw error;
+  }
+
+  await client.query(
+    'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+    [`spot-book:${candidate.pair}`]
+  );
+  const { rows: [order] } = await client.query(
+    `SELECT id, user_id, pair, status, remaining_quantity, filled_quantity
+     FROM exchange_orders WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+    [normalizedOrderId, normalizedUserId]
+  );
+  if (!order) {
+    const error = new Error('Order not found');
+    error.code = 'ORDER_NOT_FOUND';
+    throw error;
+  }
+  if (!['OPEN', 'PARTIALLY_FILLED'].includes(order.status)) {
+    const error = new Error(`Order cannot be cancelled from status ${order.status}`);
+    error.code = 'ORDER_NOT_CANCELLABLE';
+    throw error;
+  }
+
+  const { rows: [cancelled] } = await client.query(
+    `UPDATE exchange_orders
+     SET status = 'CANCELLED', updated_at = NOW()
+     WHERE id = $1 AND user_id = $2 AND status IN ('OPEN', 'PARTIALLY_FILLED')
+     RETURNING id, pair, side, order_type, status, original_quantity,
+               remaining_quantity, filled_quantity, updated_at`,
+    [normalizedOrderId, normalizedUserId]
+  );
+  if (!cancelled) {
+    const error = new Error('Order changed before cancellation could be completed');
+    error.code = 'ORDER_STATE_CONFLICT';
+    throw error;
+  }
+  return cancelled;
+};
+
 export const spotOrderRepositoryInternals = { canonicalRequest, hashRequest };
