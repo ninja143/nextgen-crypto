@@ -230,7 +230,7 @@ export default function AccountActivity() {
                 </TableRow>
               </TableHead>
               <TableBody>
-                {loading ? (
+                {loading && (
                   <TableRow>
                     <TableCell colSpan={6}>
                       <Typography color="text.secondary" sx={{ py: 3, textAlign: 'center' }}>
@@ -238,22 +238,22 @@ export default function AccountActivity() {
                       </Typography>
                     </TableCell>
                   </TableRow>
-                ) : filteredActivity.length ? (
-                  filteredActivity.map((item) => (
-                    <TableRow hover key={item.id}>
-                      <TableCell>{item.type}</TableCell>
-                      <TableCell>{item.reference}</TableCell>
-                      <TableCell sx={{ maxWidth: 300, overflowWrap: 'anywhere' }}>{item.description}</TableCell>
-                      <TableCell align="right" sx={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{item.amount}</TableCell>
-                      <TableCell>
-                        <Chip size="small" label={item.status || 'Unknown'} color={statusColor(item.status)} />
-                      </TableCell>
-                      <TableCell sx={{ whiteSpace: 'nowrap' }}>
-                        {toDate(item.createdAt)?.toLocaleString() || '—'}
-                      </TableCell>
-                    </TableRow>
-                  ))
-                ) : (
+                )}
+                {!loading && filteredActivity.map((item) => (
+                  <TableRow hover key={item.id}>
+                    <TableCell>{item.type}</TableCell>
+                    <TableCell>{item.reference}</TableCell>
+                    <TableCell sx={{ maxWidth: 300, overflowWrap: 'anywhere' }}>{item.description}</TableCell>
+                    <TableCell align="right" sx={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{item.amount}</TableCell>
+                    <TableCell>
+                      <Chip size="small" label={item.status || 'Unknown'} color={statusColor(item.status)} />
+                    </TableCell>
+                    <TableCell sx={{ whiteSpace: 'nowrap' }}>
+                      {toDate(item.createdAt)?.toLocaleString() || '—'}
+                    </TableCell>
+                  </TableRow>
+                ))}
+                {!loading && filteredActivity.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={6}>
                       <Box sx={{ py: 5, textAlign: 'center' }}>
