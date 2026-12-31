@@ -1,0 +1,25 @@
+name: UI-6 Market Experience
+
+on:
+  pull_request:
+    branches: [release/dev]
+    paths:
+      - 'src/pages/MarketOverview.js'
+      - 'src/routes/**'
+      - 'src/layouts/dashboard/SidebarConfig.js'
+      - '.github/workflows/ui-6-market-experience.yml'
+  push:
+    branches: [feature/ui-6-market-experience]
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
