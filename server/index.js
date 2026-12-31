@@ -46,6 +46,7 @@ import { up as initializeLedgerFoundation } from './database/migrations/014_ledg
 import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
 import { up as initializeDurableSpotOrderBook } from './database/migrations/107_durable_spot_order_book.js';
 import { up as initializeExchangeFillIntegrity } from './database/migrations/108_exchange_fill_integrity.js';
+import { assertLegacyOrderExecutionSupported } from './services/execution/legacyOrderExecutionGuard.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -492,6 +493,7 @@ async function createOrder(userId, { pair, side, type, price, amount, time_in_fo
   if (!VALID_TIF.includes(time_in_force)) {
     throw new Error('Invalid time_in_force');
   }
+  assertLegacyOrderExecutionSupported(type);
   if (!amount || amount <= 0) {
     throw new Error('Amount required and must be > 0');
   }
