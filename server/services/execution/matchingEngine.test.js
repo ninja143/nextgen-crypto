@@ -86,3 +86,17 @@ test('self-trade rejection leaves resting quantities unchanged', () => {
   assert.equal(result.status, 'REJECTED');
   assert.equal(ownOrder.quantity, '1');
 });
+
+test('preserves FIFO ordering beyond JavaScript safe integer precision', () => {
+  const result = matchOrder({
+    incomingOrder: {
+      id: 't-large-seq', userId: 'buyer', pair: 'BTC/USDT',
+      side: 'BUY', type: 'LIMIT', price: '100', quantity: '1'
+    },
+    restingOrders: [
+      maker('s-later', 'SELL', '100', '1', '9007199254740993'),
+      maker('s-earlier', 'SELL', '100', '1', '9007199254740992')
+    ]
+  });
+  assert.deepEqual(result.fills.map((fill) => fill.makerOrderId), ['s-earlier']);
+});
