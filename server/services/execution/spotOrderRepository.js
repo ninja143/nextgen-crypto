@@ -64,6 +64,12 @@ export const submitSpotOrderInTransaction = async (client, {
     return { order: existing.rows[0], fills: [], replayed: true };
   }
 
+  // Use the same pair-scoped advisory lock as cancellation so a cancel
+  // cannot race with an incoming order while the order book is being mutated.
+  await client.query(
+    'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+    [`spot-book:${request.pair}`]
+  );
   await client.query(
     `INSERT INTO exchange_order_books (pair) VALUES ($1)
      ON CONFLICT (pair) DO NOTHING`,
