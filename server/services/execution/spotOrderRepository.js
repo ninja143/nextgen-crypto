@@ -61,7 +61,15 @@ export const submitSpotOrderInTransaction = async (client, {
       error.code = 'IDEMPOTENCY_CONFLICT';
       throw error;
     }
-    return { order: existing.rows[0], fills: [], replayed: true };
+    const { rows: fills } = await client.query(
+      `SELECT id, pair, maker_order_id, taker_order_id, maker_user_id, taker_user_id,
+              price, quantity, created_at
+       FROM exchange_fills
+       WHERE taker_order_id = $1
+       ORDER BY id ASC`,
+      [existing.rows[0].id]
+    );
+    return { order: existing.rows[0], fills, replayed: true };
   }
 
   // Use the same pair-scoped advisory lock as cancellation so a cancel
