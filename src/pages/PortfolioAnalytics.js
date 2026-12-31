@@ -110,7 +110,7 @@ export default function PortfolioAnalytics() {
   const totalValue = useMemo(() => pricedHoldings.reduce((sum, item) => sum + item.value, 0), [pricedHoldings]);
   const unpricedCount = holdings.length - pricedHoldings.length;
   const marketMove = useMemo(
-    () => pricedHoldings.reduce((sum, item) => sum + (item.value * (item.change || 0)) / 100, 0),
+    () => pricedHoldings.reduce((sum, item) => sum + (item.change > -100 ? (item.value * (item.change || 0)) / (100 + item.change) : 0), 0),
     [pricedHoldings]
   );
 
