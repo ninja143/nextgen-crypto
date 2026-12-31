@@ -25,6 +25,7 @@ export const PATH_AUTH = {
 export const PATH_DASHBOARD = {
   root: ROOTS_DASHBOARD,
   general: {
+    overview: path(ROOTS_DASHBOARD, '/overview'),
     wallet: path(ROOTS_DASHBOARD, '/wallet'),
     markets: path(ROOTS_DASHBOARD, '/markets'),
     deposit: path(ROOTS_DASHBOARD, '/deposit'),
@@ -42,6 +43,7 @@ export const PATH_DASHBOARD = {
     complianceAdmin: path(ROOTS_DASHBOARD, '/compliance-admin'),
     derivativesDesk: path(ROOTS_DASHBOARD, '/derivatives-desk'),
     liquidityRouter: path(ROOTS_DASHBOARD, '/liquidity-router'),
+    liquidityOperations: path(ROOTS_DASHBOARD, '/liquidity-operations'),
     copyTrading: path(ROOTS_DASHBOARD, '/copy-trading'),
     referralAffiliate: path(ROOTS_DASHBOARD, '/referral-affiliate'),
     otcDesk: path(ROOTS_DASHBOARD, '/otc-desk'),
@@ -53,6 +55,7 @@ export const PATH_DASHBOARD = {
     progressiveCustody: path(ROOTS_DASHBOARD, '/progressive-custody'),
     aiExecutionAgent: path(ROOTS_DASHBOARD, '/ai-execution-agent'),
     strategyAllocations: path(ROOTS_DASHBOARD, '/strategy-allocations'),
+    strategyManagement: path(ROOTS_DASHBOARD, '/strategy-management'),
     contactUS: path(ROOTS_DASHBOARD, '/contact-us')
   },
   app: {
@@ -61,6 +64,7 @@ export const PATH_DASHBOARD = {
     updateTrxKey: path(ROOTS_DASHBOARD, '/app/update-transaction-key')
   },
   admin: {
+    overview: path(ROOTS_DASHBOARD, '/admin/overview'),
     sendMessage: path(ROOTS_DASHBOARD, '/admin/send-message'),
     sendEmail: path(ROOTS_DASHBOARD, '/admin/send-email')
   }
