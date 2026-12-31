@@ -278,17 +278,28 @@ export default function InstitutionalApiKeys() {
             </TableContainer>
           </CardContent>
         </Card>
-        <Dialog open={Boolean(pendingAction)} onClose={() => !loading && setPendingAction(null)} maxWidth="xs" fullWidth>
+        <Dialog
+          open={Boolean(pendingAction)}
+          onClose={() => !loading && setPendingAction(null)}
+          maxWidth="xs"
+          fullWidth
+        >
           <DialogTitle>{pendingAction?.type === 'revoke' ? 'Revoke API key?' : 'Rotate API key?'}</DialogTitle>
           <DialogContent>
             <Typography variant="body2" color="text.secondary">
               {pendingAction?.type === 'revoke'
-                ? `This immediately disables “${pendingAction?.name || 'this key'}”. Existing integrations using it will stop authenticating. The audit record is retained.`
-                : `Rotating “${pendingAction?.name || 'this key'}” immediately invalidates its current secret and creates a new one-time secret. Update the integration before continuing.`}
+                ? `This immediately disables “${
+                    pendingAction?.name || 'this key'
+                  }”. Existing integrations using it will stop authenticating. The audit record is retained.`
+                : `Rotating “${
+                    pendingAction?.name || 'this key'
+                  }” immediately invalidates its current secret and creates a new one-time secret. Update the integration before continuing.`}
             </Typography>
           </DialogContent>
           <DialogActions>
-            <Button onClick={() => setPendingAction(null)} disabled={loading}>Cancel</Button>
+            <Button onClick={() => setPendingAction(null)} disabled={loading}>
+              Cancel
+            </Button>
             <Button
               color={pendingAction?.type === 'revoke' ? 'error' : 'primary'}
               variant="contained"
