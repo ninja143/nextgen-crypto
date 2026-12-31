@@ -39,7 +39,9 @@ export default function AdminAuditTrail() {
       const response = await axios.get('/api/v1/admin/audit-logs', { params: { limit: 100 } });
       setEntries(response.data?.data?.audit_logs || []);
     } catch (err) {
-      setError(err.response?.data?.message?.error || err.message || 'Unable to load audit records. Admin access is required.');
+      setError(
+        err.response?.data?.message?.error || err.message || 'Unable to load audit records. Admin access is required.'
+      );
     } finally {
       setLoading(false);
     }
