@@ -73,6 +73,7 @@ export const PATH_DASHBOARD = {
     overview: path(ROOTS_DASHBOARD, '/admin/overview'),
     sendMessage: path(ROOTS_DASHBOARD, '/admin/send-message'),
     sendEmail: path(ROOTS_DASHBOARD, '/admin/send-email'),
-    users: path(ROOTS_DASHBOARD, '/admin/users')
+    users: path(ROOTS_DASHBOARD, '/admin/users'),
+    financialOperations: path(ROOTS_DASHBOARD, '/admin/financial-operations')
   }
 };
