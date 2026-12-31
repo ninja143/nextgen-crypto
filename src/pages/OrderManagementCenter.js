@@ -209,7 +209,8 @@ export default function OrderManagementCenter() {
       <Dialog open={Boolean(selected)} onClose={() => setSelected(null)} fullWidth maxWidth="sm">
         <DialogTitle>Order details {selected ? `#${selected.id}` : ''}</DialogTitle>
         <DialogContent dividers>
-          {detailLoading ? <Box sx={{ display: 'grid', placeItems: 'center', py: 4 }}><CircularProgress size={28} /></Box> : detail ? (
+          {detailLoading && <Box sx={{ display: 'grid', placeItems: 'center', py: 4 }}><CircularProgress size={28} /></Box>}
+          {!detailLoading && detail && (
             <Stack spacing={2}>
               <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 2 }}>
                 {Object.entries(detail.order || {}).filter(([key]) => ['pair', 'side', 'type', 'price', 'amount', 'filled', 'status', 'created_at'].includes(key)).map(([key, value]) => (
@@ -227,7 +228,8 @@ export default function OrderManagementCenter() {
                 </Box>
               )) : <Typography variant="body2" color="text.secondary">No trade records are associated with this order.</Typography>}
             </Stack>
-          ) : <Typography color="text.secondary">Order details are unavailable.</Typography>}
+          )}
+          {!detailLoading && !detail && <Typography color="text.secondary">Order details are unavailable.</Typography>}
         </DialogContent>
         <DialogActions><Button onClick={() => setSelected(null)}>Close</Button></DialogActions>
       </Dialog>
