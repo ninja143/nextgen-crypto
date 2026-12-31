@@ -65,12 +65,9 @@ const getPendingActionDescription = ({ pendingAction, action, amount, coin, subs
 
   const fromCode = subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected';
   const toCode = subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected';
-  const accountDetail =
-    action === 'DEPOSIT'
-      ? ` Target: ${toCode}.`
-      : action === 'WITHDRAWAL'
-        ? ` Source: ${fromCode}.`
-        : ` From: ${fromCode}; to: ${toCode}.`;
+  let accountDetail = ` From: ${fromCode}; to: ${toCode}.`;
+  if (action === 'DEPOSIT') accountDetail = ` Target: ${toCode}.`;
+  if (action === 'WITHDRAWAL') accountDetail = ` Source: ${fromCode}.`;
 
   return `You are about to submit a ${action.toLowerCase()} of ${amount || '0'} ${coin}.${accountDetail} This moves funds between the selected institutional accounts.`;
 };
