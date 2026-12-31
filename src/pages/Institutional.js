@@ -544,14 +544,14 @@ export default function Institutional() {
                       From: {subs.find((item) => Number(item.id) === Number(fromId))?.code || 'not selected'}; to:{' '}
                       {subs.find((item) => Number(item.id) === Number(toId))?.code || 'not selected'}.
                     </>
-                  )}
-                  {' '}This moves funds between the selected institutional accounts.
+                  )}{' '}
+                  This moves funds between the selected institutional accounts.
                 </>
               ) : (
                 <>
                   {pendingAction?.nextStatus === 'FROZEN' ? 'Freezing' : 'Unfreezing'}{' '}
-                  {pendingAction?.sub?.code || 'this sub-account'} will change its ability to participate in institutional
-                  fund movements. Please verify the account before proceeding.
+                  {pendingAction?.sub?.code || 'this sub-account'} will change its ability to participate in
+                  institutional fund movements. Please verify the account before proceeding.
                 </>
               )}
             </Typography>
