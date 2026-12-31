@@ -50,8 +50,7 @@ export default function CopyTrading() {
   const [replicateConfirmOpen, setReplicateConfirmOpen] = useState(false);
 
   const isDrawdownInvalid =
-    ddLimit !== '' &&
-    (!Number.isFinite(Number(ddLimit)) || Number(ddLimit) < 5 || Number(ddLimit) > 80);
+    ddLimit !== '' && (!Number.isFinite(Number(ddLimit)) || Number(ddLimit) < 5 || Number(ddLimit) > 80);
 
   const flash = (msg) => {
     setSuccess(null);
