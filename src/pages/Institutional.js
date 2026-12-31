@@ -69,7 +69,9 @@ const getPendingActionDescription = ({ pendingAction, action, amount, coin, subs
   if (action === 'DEPOSIT') accountDetail = ` Target: ${toCode}.`;
   if (action === 'WITHDRAWAL') accountDetail = ` Source: ${fromCode}.`;
 
-  return `You are about to submit a ${action.toLowerCase()} of ${amount || '0'} ${coin}.${accountDetail} This moves funds between the selected institutional accounts.`;
+  return `You are about to submit a ${action.toLowerCase()} of ${
+    amount || '0'
+  } ${coin}.${accountDetail} This moves funds between the selected institutional accounts.`;
 };
 
 export default function Institutional() {
