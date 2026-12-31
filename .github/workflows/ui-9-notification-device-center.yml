@@ -1,0 +1,25 @@
+name: UI-9 Notification and Device Center
+on:
+  push:
+    branches:
+      - feature/ui-9-notification-device-center
+  pull_request:
+    branches:
+      - release/dev
+    paths:
+      - 'src/**'
+      - '.github/workflows/ui-9-notification-device-center.yml'
+      - 'package.json'
+      - 'package-lock.json'
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
