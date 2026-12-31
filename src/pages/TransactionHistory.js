@@ -194,10 +194,7 @@ export default function TransactionHistory() {
                           />
                         </TableCell>
                         <TableCell>{item.coin || '—'}</TableCell>
-                        <TableCell
-                          align="right"
-                          sx={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}
-                        >
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
                           {formatAmount(item.amount, item.coin)}
                         </TableCell>
                         <TableCell>
