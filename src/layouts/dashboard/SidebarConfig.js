@@ -30,7 +30,8 @@ const ICONS = {
   executionTransparency: <Icon icon="carbon:chart-line-data" style={{ fontSize: '25px' }} />,
   proofOfReserves: <Icon icon="carbon:security" style={{ fontSize: '25px' }} />,
   liquidityRouter: <Icon icon="carbon:route" style={{ fontSize: '25px' }} />,
-  liquidityOperations: <Icon icon="carbon:network-3" style={{ fontSize: '25px' }} />
+  liquidityOperations: <Icon icon="carbon:network-3" style={{ fontSize: '25px' }} />,
+  affiliate: <Icon icon="carbon:share-knowledge" style={{ fontSize: '25px' }} />
 };
 
 const sidebarConfig = [
@@ -45,7 +46,8 @@ const sidebarConfig = [
       { title: 'Deposit', path: PATH_DASHBOARD.general.deposit, icon: ICONS.deposit },
       { title: 'Withdraw', path: PATH_DASHBOARD.general.withdraw, icon: ICONS.withdraw },
       { title: 'Friendly Transfer', path: PATH_DASHBOARD.general.friendlyTransfer, icon: ICONS.friendlyTransfer },
-      { title: 'Member Tier', path: PATH_DASHBOARD.general.memberTier, icon: ICONS.memberTier }
+      { title: 'Member Tier', path: PATH_DASHBOARD.general.memberTier, icon: ICONS.memberTier },
+      { title: 'Referral & Affiliate', path: PATH_DASHBOARD.general.referralAffiliate, icon: ICONS.affiliate }
     ]
   },
 
