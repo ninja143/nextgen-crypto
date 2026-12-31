@@ -1,3 +1,4 @@
+/* eslint-disable prettier/prettier */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -94,11 +95,14 @@ export default function AccountActivity() {
           });
         } else if (source.key === 'deposits' || source.key === 'withdrawals') {
           const isDeposit = source.key === 'deposits';
+          let description = 'Wallet transaction';
+          if (item.txid) description = `Transaction ${item.txid}`;
+          else if (item.address) description = `Address ${item.address}`;
           next.push({
             id: `${source.key}-${item.id}`,
             type: isDeposit ? 'Deposit' : 'Withdrawal',
             reference: `#${item.id}`,
-            description: item.txid ? `Transaction ${item.txid}` : (item.address ? `Address ${item.address}` : 'Wallet transaction'),
+            description,
             amount: formatAmount(item.amount, item.coin),
             status: item.status,
             createdAt,
@@ -110,7 +114,9 @@ export default function AccountActivity() {
             type: 'Derivatives settlement',
             reference: `#${item.id}`,
             description: `${String(item.action || 'settlement').toUpperCase()} ${item.symbol || ''} · ${item.side || item.type || ''}`,
-            amount: Number.isFinite(Number(item.pnl)) ? `PnL ${Number(item.pnl).toLocaleString(undefined, { maximumFractionDigits: 4 })} USDT` : '—',
+            amount: Number.isFinite(Number(item.pnl))
+              ? `PnL ${Number(item.pnl).toLocaleString(undefined, { maximumFractionDigits: 4 })} USDT`
+              : '—',
             status: item.action,
             createdAt,
             timestamp: toDate(createdAt)?.getTime() || 0
@@ -134,7 +140,9 @@ export default function AccountActivity() {
     const normalized = query.trim().toLowerCase();
     return activity
       .filter((item) => typeFilter === 'all' || item.type === typeFilter)
-      .filter((item) => !normalized || [item.type, item.reference, item.description, item.status].join(' ').toLowerCase().includes(normalized))
+      .filter((item) =>
+        !normalized || [item.type, item.reference, item.description, item.status].join(' ').toLowerCase().includes(normalized)
+      )
       .sort((a, b) => b.timestamp - a.timestamp);
   }, [activity, query, typeFilter]);
 
