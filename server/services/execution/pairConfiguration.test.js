@@ -53,6 +53,13 @@ test('rejects inactive or unknown pairs', async () => {
   );
 });
 
+test('rejects duplicate pair rows instead of selecting an arbitrary configuration', async () => {
+  await assert.rejects(
+    () => getSpotPairConfiguration(createClient([configuredRow, configuredRow]), 'BTC/USDT'),
+    (error) => error.code === 'PAIR_CONFIGURATION_AMBIGUOUS'
+  );
+});
+
 test('rejects malformed pairs before querying the database', async () => {
   const client = createClient([]);
   await assert.rejects(

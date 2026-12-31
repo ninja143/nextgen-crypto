@@ -19,7 +19,7 @@ const parsePrecision = (value, field) => {
 
 const parseFeeRate = (value, field) => {
   const normalized = String(value ?? '').trim();
-  if (!RATE_PATTERN.test(normalized) || Number(normalized) >= 1) {
+  if (!RATE_PATTERN.test(normalized)) {
     throw new PairConfigurationError(\`Configured \${field} must be a decimal rate from 0 inclusive to 1 exclusive\`);
   }
   return normalized;
@@ -40,9 +40,13 @@ export const getSpotPairConfiguration = async (client, pair) => {
             base_precision, quote_precision, maker_fee_rate, taker_fee_rate
      FROM trading_pairs
      WHERE UPPER(base_currency) = $1 AND UPPER(quote_currency) = $2
-     LIMIT 1\`,
+     ORDER BY id
+     LIMIT 2\`,
     [match[1], match[2]]
   );
+  if (rows.length > 1) {
+    throw new PairConfigurationError('Spot pair has duplicate configuration rows', 'PAIR_CONFIGURATION_AMBIGUOUS');
+  }
   const row = rows[0];
   if (!row || row.status !== 'ACTIVE') {
     throw new PairConfigurationError('Spot pair is not active or is not configured', 'PAIR_NOT_ACTIVE');
