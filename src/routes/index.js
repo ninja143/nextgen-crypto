@@ -158,6 +158,7 @@ const FAQ = Loadable(lazy(() => import('../pages/FAQ')));
 const ProgressiveCustody = Loadable(lazy(() => import('../pages/ProgressiveCustody')));
 const AgentExecution = Loadable(lazy(() => import('../pages/AgentExecution')));
 const StrategyAllocations = Loadable(lazy(() => import('../pages/StrategyAllocations')));
+const StrategyManagementCenter = Loadable(lazy(() => import('../pages/StrategyManagementCenter')));
 const AITradingCopilot = Loadable(lazy(() => import('../pages/AITradingCopilot')));
 const ZKPProofOfReserves = Loadable(lazy(() => import('../pages/ZKPProofOfReserves')));
 const ExecutionTransparency = Loadable(lazy(() => import('../pages/ExecutionTransparency')));
