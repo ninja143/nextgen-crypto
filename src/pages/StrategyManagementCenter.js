@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert, Box, Button, Card, CardContent, Chip, CircularProgress, Grid,
-  MenuItem, Stack, Table, TableBody, TableCell, TableContainer, TableHead,
+  Stack, Table, TableBody, TableCell, TableContainer, TableHead,
   TableRow, TextField, Typography
 } from '@mui/material';
 import RefreshIcon from '@mui/icons-material/Refresh';
@@ -96,6 +96,10 @@ export default function StrategyManagementCenter() {
   const activeCount = allocations.filter((item) => item.status === 'ACTIVE').length;
   const pausedCount = allocations.filter((item) => item.status === 'PAUSED').length;
   const revokedCount = allocations.filter((item) => item.status === 'REVOKED').length;
+  const statusActionLabel = (item) => {
+    if (updatingId === item.id) return 'Updating…';
+    return item.status === 'ACTIVE' ? 'Pause' : 'Resume';
+  };
 
   return (
     <Page title="Strategy Management Center" subtitle="Allocation policies, exposure limits and lifecycle controls">
@@ -195,7 +199,7 @@ export default function StrategyManagementCenter() {
                           {item.status !== 'REVOKED' && (
                             <Stack direction="row" spacing={0.5}>
                               <Button size="small" disabled={updatingId !== null} onClick={() => changeStatus(item, item.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE')}>
-                                {updatingId === item.id ? 'Updating…' : item.status === 'ACTIVE' ? 'Pause' : 'Resume'}
+                                {statusActionLabel(item)}
                               </Button>
                               <Button size="small" color="error" disabled={updatingId !== null} onClick={() => changeStatus(item, 'REVOKED')}>Revoke</Button>
                             </Stack>
