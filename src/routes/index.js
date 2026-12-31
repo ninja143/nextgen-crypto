@@ -82,7 +82,8 @@ export default function Router() {
         {
           path: 'app',
           children: [
-            { index: true, element: <Navigate to="/en-US/app/four" replace /> },
+            { index: true, element: <Navigate to="/en-US/app/security" replace /> },
+            { path: 'security', element: <AccountSecurityCenter /> },
             { path: 'update-password', element: <UpdatePassword /> },
             { path: 'update-transaction-key', element: <UpdateTransactionKey /> }
           ]
@@ -176,6 +177,7 @@ const InsuranceFund = Loadable(lazy(() => import('../pages/InsuranceFund')));
 const Institutional = Loadable(lazy(() => import('../pages/Institutional')));
 const AlgoTrading = Loadable(lazy(() => import('../pages/AlgoTrading')));
 const ContactUs = Loadable(lazy(() => import('../pages/ContactUs')));
+const AccountSecurityCenter = Loadable(lazy(() => import('../pages/AccountSecurityCenter')));
 const UpdatePassword = Loadable(lazy(() => import('../pages/UpdatePassword')));
 const UpdateTransactionKey = Loadable(lazy(() => import('../pages/UpdateTransactionKey')));
 const NotFound = Loadable(lazy(() => import('../pages/Page404')));
