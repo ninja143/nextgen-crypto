@@ -28,6 +28,7 @@ export const PATH_DASHBOARD = {
     overview: path(ROOTS_DASHBOARD, '/overview'),
     wallet: path(ROOTS_DASHBOARD, '/wallet'),
     markets: path(ROOTS_DASHBOARD, '/markets'),
+    portfolioAnalytics: path(ROOTS_DASHBOARD, '/portfolio-analytics'),
     transactionHistory: path(ROOTS_DASHBOARD, '/transactions'),
     deposit: path(ROOTS_DASHBOARD, '/deposit'),
     withdraw: path(ROOTS_DASHBOARD, '/withdraw'),
