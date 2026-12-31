@@ -204,5 +204,6 @@ const NotFound = Loadable(lazy(() => import('../pages/Page404')));
 const AdminOverview = Loadable(lazy(() => import('../pages/AdminOverview')));
 const SendMessage = Loadable(lazy(() => import('../pages/SendMessage')));
 const SendEmail = Loadable(lazy(() => import('../pages/SendEmail')));
+const AdminUserDirectory = Loadable(lazy(() => import('../pages/AdminUserDirectory')));
 // Main
 const LandingPage = Loadable(lazy(() => import('../pages/LandingPage')));
