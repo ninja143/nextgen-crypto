@@ -186,7 +186,9 @@ export default function DashboardSidebar({ isOpenSidebar, onCloseSidebar }) {
               width: DRAWER_WIDTH,
               bgcolor: 'background.default',
               borderRight: `1px solid ${theme.palette.divider}`,
-              pt: 'env(safe-area-inset-top)'
+              pt: 'env(safe-area-inset-top)',
+              pb: 'env(safe-area-inset-bottom)',
+              overscrollBehavior: 'contain'
             }
           }}
           ModalProps={{ keepMounted: true }}
