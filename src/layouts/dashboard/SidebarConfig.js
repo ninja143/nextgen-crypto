@@ -20,6 +20,7 @@ const ICONS = {
   friendlyTransfer: <Icon icon="fa6-solid:money-bill-transfer" style={{ fontSize: '25px' }} />,
   memberTier: <Icon icon="carbon:skill-level-intermediate" style={{ fontSize: '25px' }} />,
   faq: <Icon icon="wpf:faq" style={{ fontSize: '25px' }} />,
+  notifications: <Icon icon="carbon:notification" style={{ fontSize: '25px' }} />,
   contactUS: <Icon icon="healthicons:contact-support" style={{ fontSize: '25px' }} />,
   apiKeys: <Icon icon="carbon:api" style={{ fontSize: '25px' }} />,
   compliance: <Icon icon="carbon:security" style={{ fontSize: '25px' }} />,
@@ -105,6 +106,7 @@ const sidebarConfig = [
         ]
       },
       { title: 'FAQs', path: PATH_DASHBOARD.general.faq, icon: ICONS.faq },
+      { title: 'Notifications & Devices', path: PATH_DASHBOARD.general.notificationCenter, icon: ICONS.notifications },
       { title: 'Contact Us', path: PATH_DASHBOARD.general.contactUS, icon: ICONS.contactUS }
     ]
   }
