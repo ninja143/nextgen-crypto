@@ -27,7 +27,8 @@ const ICONS = {
   strategies: <Icon icon="carbon:chart-multitype" style={{ fontSize: '25px' }} />,
   executionTransparency: <Icon icon="carbon:chart-line-data" style={{ fontSize: '25px' }} />,
   proofOfReserves: <Icon icon="carbon:security" style={{ fontSize: '25px' }} />,
-  liquidityRouter: <Icon icon="carbon:route" style={{ fontSize: '25px' }} />
+  liquidityRouter: <Icon icon="carbon:route" style={{ fontSize: '25px' }} />,
+  liquidityOperations: <Icon icon="carbon:network-3" style={{ fontSize: '25px' }} />
 };
 
 const sidebarConfig = [
