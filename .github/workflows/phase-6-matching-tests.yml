@@ -7,6 +7,7 @@ on:
       - 'server/services/execution/matchingEngine.js'
       - 'server/services/execution/matchingEngine.test.js'
       - 'server/services/execution/spotOrderRepository.js'
+      - 'server/services/execution/spotOrderRepository.test.js'
       - 'server/database/migrations/107_durable_spot_order_book.js'
       - 'server/database/migrations/107_durable_spot_order_book.test.js'
       - 'server/index.js'
