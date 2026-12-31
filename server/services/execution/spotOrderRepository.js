@@ -99,11 +99,16 @@ export const submitSpotOrderInTransaction = async (client, {
      FROM exchange_orders
      WHERE pair = $1 AND side <> $2
        AND status IN ('OPEN', 'PARTIALLY_FILLED') AND remaining_quantity > 0
+       AND (
+         $3 = 'MARKET'
+         OR ($2 = 'BUY' AND price <= $4::numeric)
+         OR ($2 = 'SELL' AND price >= $4::numeric)
+       )
      ORDER BY CASE WHEN side = 'SELL' THEN price END ASC,
               CASE WHEN side = 'BUY' THEN price END DESC,
               sequence ASC
      FOR UPDATE`,
-    [request.pair, request.side]
+    [request.pair, request.side, request.type, request.price]
   );
 
   const orderId = `pending-${Number(userId)}-${clientOrderId.trim()}`;

@@ -182,6 +182,12 @@ test('serializes new submissions with cancellation using the same pair lock', as
   const result = await submitSpotOrderInTransaction(client, {
     userId: 7, clientOrderId: 'client-new', ...request
   });
+  const restingQuery = calls.find(({ statement }) => statement.includes('side <> $2'));
+  assert.ok(restingQuery.statement.includes("$3 = 'MARKET'"));
+  assert.ok(restingQuery.statement.includes('price <= $4::numeric'));
+  assert.ok(restingQuery.statement.includes('price >= $4::numeric'));
+  assert.deepEqual(restingQuery.params, ['BTC/USDT', 'BUY', 'LIMIT', '100']);
+
   const pairLockIndex = calls.findIndex(({ statement, params }) =>
     statement.includes('pg_advisory_xact_lock') && params?.[0] === 'spot-book:BTC/USDT'
   );
