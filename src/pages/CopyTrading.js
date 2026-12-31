@@ -521,6 +521,7 @@ export default function CopyTrading() {
           <DialogContent>
             <Box
               component="form"
+              id="follow-form"
               onSubmit={submitFollow}
               sx={{ mt: 1, minWidth: 320, display: 'flex', flexDirection: 'column', gap: 2 }}
             >
@@ -539,10 +540,7 @@ export default function CopyTrading() {
                 value={ddLimit}
                 onChange={(e) => setDdLimit(e.target.value)}
                 inputProps={{ min: 5, max: 80, step: 'any' }}
-                error={
-                  ddLimit !== '' &&
-                  (!Number.isFinite(Number(ddLimit)) || Number(ddLimit) < 5 || Number(ddLimit) > 80)
-                }
+                error={ddLimit !== '' && (!Number.isFinite(Number(ddLimit)) || Number(ddLimit) < 5 || Number(ddLimit) > 80)}
                 helperText="5–80%. Auto-pauses when realized losses hit this limit."
               />
             </Box>
@@ -551,6 +549,7 @@ export default function CopyTrading() {
             <Button onClick={() => setFollowOpen(false)}>Cancel</Button>
             <Button
               type="submit"
+              form="follow-form"
               variant="contained"
               disabled={
                 loading ||
@@ -569,8 +568,8 @@ export default function CopyTrading() {
           <DialogTitle>Stop copy trading?</DialogTitle>
           <DialogContent>
             <Typography variant="body2" color="text.secondary">
-              Stopping {stopTarget?.leader_name} closes your currently open copied trades and changes this
-              follow to stopped. This action cannot be resumed.
+              Stopping {stopTarget?.leader_name} closes your currently open copied trades and changes this follow to
+              stopped. This action cannot be resumed.
             </Typography>
           </DialogContent>
           <DialogActions>
@@ -584,9 +583,8 @@ export default function CopyTrading() {
           <DialogTitle>Run copy-trade replication?</DialogTitle>
           <DialogContent>
             <Typography variant="body2" color="text.secondary">
-              This requests the backend to generate and record copied trades for all your active follows. It
-              will update realized PnL and may automatically pause a follow if its configured drawdown
-              threshold is reached.
+              This requests the backend to generate and record copied trades for all your active follows. It will update
+              realized PnL and may automatically pause a follow if its configured drawdown threshold is reached.
             </Typography>
           </DialogContent>
           <DialogActions>
