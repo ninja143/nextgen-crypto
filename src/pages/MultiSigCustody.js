@@ -41,6 +41,16 @@ const getConfirmationLabel = (action) => {
   return 'Reject proposal';
 };
 
+const getConfirmationDescription = (action) => {
+  if (action?.type === 'create') {
+    return 'This creates an immutable proposal for signer review. It does not broadcast a blockchain transaction or move funds.';
+  }
+  if (action?.type === 'approve') {
+    return 'Your approval is recorded against this proposal. Reaching the threshold only marks it READY; this action does not execute a transaction or move funds.';
+  }
+  return 'This marks the proposal as rejected. Rejection is recorded and the proposal will no longer be eligible for approval.';
+};
+
 export default function MultiSigCustody() {
   const [vaults, setVaults] = useState([]);
   const [selectedVault, setSelectedVault] = useState(null);
@@ -590,11 +600,7 @@ export default function MultiSigCustody() {
           <DialogTitle>{getConfirmationTitle(pendingAction)}</DialogTitle>
           <DialogContent>
             <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-              {pendingAction?.type === 'create'
-                ? 'This creates an immutable proposal for signer review. It does not broadcast a blockchain transaction or move funds.'
-                : pendingAction?.type === 'approve'
-                  ? 'Your approval is recorded against this proposal. Reaching the threshold only marks it READY; this action does not execute a transaction or move funds.'
-                  : 'This marks the proposal as rejected. Rejection is recorded and the proposal will no longer be eligible for approval.'}
+              {getConfirmationDescription(pendingAction)}
             </Typography>
             {pendingAction?.type === 'create' && (
               <Box sx={{ display: 'grid', gap: 0.75 }}>
