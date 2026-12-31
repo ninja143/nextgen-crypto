@@ -77,6 +77,7 @@ export default function Router() {
         { path: 'overview', element: <UserOverview /> },
         { path: 'wallet', element: <Wallet /> },
         { path: 'markets', element: <MarketOverview /> },
+        { path: 'transactions', element: <TransactionHistory /> },
         { path: 'deposit', element: <Deposit /> },
         { path: 'withdraw', element: <Withdraw /> },
         { path: 'friendly-transfer', element: <FriendlyTransfer /> },
@@ -84,7 +85,8 @@ export default function Router() {
         {
           path: 'app',
           children: [
-            { index: true, element: <Navigate to="/en-US/app/four" replace /> },
+            { index: true, element: <Navigate to="/en-US/app/security" replace /> },
+            { path: 'security', element: <AccountSecurityCenter /> },
             { path: 'update-password', element: <UpdatePassword /> },
             { path: 'update-transaction-key', element: <UpdateTransactionKey /> }
           ]
@@ -99,6 +101,7 @@ export default function Router() {
           ]
         },
         { path: 'faq', element: <FAQ /> },
+        { path: 'notifications', element: <NotificationCenter /> },
         { path: 'progressive-custody', element: <ProgressiveCustody /> },
         { path: 'ai-execution-agent', element: <AgentExecution /> },
         { path: 'strategy-allocations', element: <StrategyAllocations /> },
@@ -107,6 +110,7 @@ export default function Router() {
         { path: 'proof-of-reserves', element: <ZKPProofOfReserves /> },
         { path: 'execution-transparency', element: <ExecutionTransparency /> },
         { path: 'portfolio-margin', element: <PortfolioMargin /> },
+        { path: 'margin-health', element: <MarginHealth /> },
         { path: 'multi-sig-custody', element: <MultiSigCustody /> },
         { path: 'kyc-compliance', element: <KycCompliance /> },
         { path: 'institutional-api', element: <InstitutionalApiKeys /> },
@@ -156,11 +160,13 @@ const VerifyCode = Loadable(lazy(() => import('../pages/authentication/VerifyCod
 const UserOverview = Loadable(lazy(() => import('../pages/UserOverview')));
 const Wallet = Loadable(lazy(() => import('../pages/Wallet')));
 const MarketOverview = Loadable(lazy(() => import('../pages/MarketOverview')));
+const TransactionHistory = Loadable(lazy(() => import('../pages/TransactionHistory')));
 const Deposit = Loadable(lazy(() => import('../pages/Deposit')));
 const Withdraw = Loadable(lazy(() => import('../pages/Withdraw')));
 const FriendlyTransfer = Loadable(lazy(() => import('../pages/FriendlyTransfer')));
 const MemberTier = Loadable(lazy(() => import('../pages/MemberTier')));
 const FAQ = Loadable(lazy(() => import('../pages/FAQ')));
+const NotificationCenter = Loadable(lazy(() => import('../pages/NotificationCenter')));
 const ProgressiveCustody = Loadable(lazy(() => import('../pages/ProgressiveCustody')));
 const AgentExecution = Loadable(lazy(() => import('../pages/AgentExecution')));
 const StrategyAllocations = Loadable(lazy(() => import('../pages/StrategyAllocations')));
@@ -169,6 +175,7 @@ const AITradingCopilot = Loadable(lazy(() => import('../pages/AITradingCopilot')
 const ZKPProofOfReserves = Loadable(lazy(() => import('../pages/ZKPProofOfReserves')));
 const ExecutionTransparency = Loadable(lazy(() => import('../pages/ExecutionTransparency')));
 const PortfolioMargin = Loadable(lazy(() => import('../pages/PortfolioMargin')));
+const MarginHealth = Loadable(lazy(() => import('../pages/MarginHealth')));
 const MultiSigCustody = Loadable(lazy(() => import('../pages/MultiSigCustody')));
 const KycCompliance = Loadable(lazy(() => import('../pages/KycCompliance')));
 const InstitutionalApiKeys = Loadable(lazy(() => import('../pages/InstitutionalApiKeys')));
@@ -185,6 +192,7 @@ const InsuranceFund = Loadable(lazy(() => import('../pages/InsuranceFund')));
 const Institutional = Loadable(lazy(() => import('../pages/Institutional')));
 const AlgoTrading = Loadable(lazy(() => import('../pages/AlgoTrading')));
 const ContactUs = Loadable(lazy(() => import('../pages/ContactUs')));
+const AccountSecurityCenter = Loadable(lazy(() => import('../pages/AccountSecurityCenter')));
 const UpdatePassword = Loadable(lazy(() => import('../pages/UpdatePassword')));
 const UpdateTransactionKey = Loadable(lazy(() => import('../pages/UpdateTransactionKey')));
 const NotFound = Loadable(lazy(() => import('../pages/Page404')));
