@@ -4,9 +4,9 @@
  */
 export const assertLegacyOrderExecutionSupported = (type) => {
   const normalizedType = String(type || '').trim().toLowerCase();
-  if (normalizedType === 'market' || normalizedType === 'stop_market') {
+  if (['market', 'stop_market', 'stop_limit', 'trailing_stop'].includes(normalizedType)) {
     throw new Error(
-      'Market and stop-market orders are temporarily unavailable until durable matching, funds reservation, and ledger-backed settlement are integrated.'
+      'Market and stop orders are temporarily unavailable until durable matching, funds reservation, and ledger-backed settlement are integrated.'
     );
   }
 };
