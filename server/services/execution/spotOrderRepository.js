@@ -225,7 +225,8 @@ export const cancelSpotOrderInTransaction = async (client, { userId, orderId }) 
     [`spot-book:${candidate.pair}`]
   );
   const { rows: [order] } = await client.query(
-    `SELECT id, user_id, pair, status, remaining_quantity, filled_quantity
+    `SELECT id, user_id, pair, side, order_type, status, original_quantity,
+            remaining_quantity, filled_quantity, updated_at
      FROM exchange_orders WHERE id = $1 AND user_id = $2 FOR UPDATE`,
     [normalizedOrderId, normalizedUserId]
   );
@@ -233,6 +234,12 @@ export const cancelSpotOrderInTransaction = async (client, { userId, orderId }) 
     const error = new Error('Order not found');
     error.code = 'ORDER_NOT_FOUND';
     throw error;
+  }
+  // A retry after a successful cancellation is a read-only replay. This keeps
+  // the lifecycle idempotent and prevents a future reservation-release step
+  // from being applied twice when it is added to the same transaction.
+  if (['CANCELLED', 'PARTIALLY_FILLED_CANCELLED'].includes(order.status)) {
+    return order;
   }
   if (!['OPEN', 'PARTIALLY_FILLED'].includes(order.status)) {
     const error = new Error(`Order cannot be cancelled from status ${order.status}`);
