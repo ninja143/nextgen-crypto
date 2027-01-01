@@ -229,3 +229,38 @@ test('fails closed for an unconfigured pair before mutating the order book', asy
   assert.equal(calls.some(({ statement }) => statement.includes('INSERT INTO exchange_order_books')), false);
   assert.equal(calls.some(({ statement }) => statement.includes('INSERT INTO exchange_orders')), false);
 });
+
+
+test('replays an already-cancelled order without issuing a second update', async () => {
+  const calls = [];
+  const cancelledOrder = {
+    id: 42,
+    user_id: 7,
+    pair: 'BTC/USDT',
+    side: 'BUY',
+    order_type: 'LIMIT',
+    status: 'PARTIALLY_FILLED_CANCELLED',
+    original_quantity: '1',
+    remaining_quantity: '0.4',
+    filled_quantity: '0.6',
+    updated_at: '2027-01-01T00:00:00.000Z'
+  };
+  const client = {
+    async query(sql) {
+      const statement = String(sql);
+      calls.push(statement);
+      if (statement.includes('SELECT id, pair FROM exchange_orders')) {
+        return { rows: [{ id: 42, pair: 'BTC/USDT' }] };
+      }
+      if (statement.includes('SELECT pg_advisory_xact_lock')) return { rows: [] };
+      if (statement.includes('SELECT id, user_id, pair, side, order_type, status')) {
+        return { rows: [cancelledOrder] };
+      }
+      throw new Error('Unexpected query');
+    }
+  };
+
+  const result = await cancelSpotOrderInTransaction(client, { userId: 7, orderId: 42 });
+  assert.deepEqual(result, cancelledOrder);
+  assert.equal(calls.some((statement) => statement.includes('UPDATE exchange_orders')), false);
+});
