@@ -8287,9 +8287,8 @@ async function start() {
     'ETH/USDT': 3450.25,
     'BNB/USDT': 595.30,
   };
-  Object.entries(PRICE_FEED).forEach(([pair, price]) => {
-    smartOrderRouter.setReferencePrice(pair.split('/')[0], price);
-  });
+  // PRICE_FEED is synthetic display data. It must never seed execution reference prices.
+  // Trusted provider updates may populate SmartOrderRouter through liquidityRouter.onPriceUpdate.
 
   app.get('/api/v1/markets/quotes', (_req, res) => {
     res.status(200).json({
