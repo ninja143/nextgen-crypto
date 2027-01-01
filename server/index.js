@@ -8380,7 +8380,7 @@ async function start() {
     for (const pair of Object.keys(PRICE_FEED)) {
       const drift = (Math.random() - 0.5) * 0.004; // ±0.2%
       PRICE_FEED[pair] = Number((PRICE_FEED[pair] * (1 + drift)).toFixed(2));
-      smartOrderRouter.setReferencePrice(pair.split('/')[0], PRICE_FEED[pair]);
+      // Synthetic ticks are display-only and must never become execution reference prices.
     }
     priceNsp.to('ticker').emit('tick', Object.entries(PRICE_FEED).map(([pair, price]) => ({ pair, price })));
 
@@ -8393,81 +8393,8 @@ async function start() {
       });
     }
 
-    // Evaluate stop / trailing-stop triggers against latest mark prices
-    for (const pair of Object.keys(PRICE_FEED)) {
-      const markPrice = PRICE_FEED[pair];
-      const triggered = evaluateStopTriggers(pair, markPrice);
-      for (const o of triggered) {
-        // Remove from STOP_BOOK
-        const book = STOP_BOOK[pair];
-        if (book) {
-          const sideBook = book[o.side];
-          const idx = sideBook.findIndex(x => x.id === o.id);
-          if (idx !== -1) sideBook.splice(idx, 1);
-        }
-        // Mark the order triggered in DB
-        await query(
-          `UPDATE orders SET status = 'TRIGGERED' WHERE id = $1 AND status = 'PENDING'`,
-          [o.id]
-        );
-
-        if (o.type === 'stop_market') {
-          // Fire as a market order immediately
-          await query(
-            `INSERT INTO orders (user_id, pair, side, type, price, amount, filled, status, time_in_force)
-             VALUES ($1,$2,$3,'market',$4,$5,$6,'FILLED','GTC')`,
-            [o.userId, pair, o.side, o.price || markPrice, o.amount, o.amount]
-          );
-          await query(
-            `INSERT INTO trades (buy_order_id, sell_order_id, pair, price, amount)
-             VALUES (
-               CASE WHEN $3 = 'buy' THEN $1 ELSE NULL END,
-               CASE WHEN $3 = 'sell' THEN $1 ELSE NULL END,
-               $2,
-               $4,
-               $5
-             )`,
-            [null, pair, o.side, o.price || markPrice, o.amount]
-          );
-          await creditReferralCommission(o.userId, pair, o.price || markPrice, o.amount, true);
-          if (o.ocoPartnerId) {
-            await query(`UPDATE orders SET status = 'CANCELLED' WHERE id = $1 AND status = 'PENDING'`, [o.ocoPartnerId]);
-          }
-        } else if (o.type === 'stop_limit') {
-          // Rest as a limit order on the book once triggered
-          const sideBook = ORDER_BOOK[pair][o.side === 'buy' ? 'bids' : 'asks'];
-          sideBook.push([o.price, o.amount]);
-          broadcastOrderBook(pair);
-          if (o.ocoPartnerId) {
-            await query(`UPDATE orders SET status = 'CANCELLED' WHERE id = $1 AND status = 'PENDING'`, [o.ocoPartnerId]);
-          }
-        } else if (o.type === 'trailing_stop') {
-          // Re-arm with updated high/low water mark based on new price
-          const entry = {
-            id: o.id,
-            userId: o.userId,
-            side: o.side,
-            type: o.type,
-            price: o.price,
-            amount: o.amount,
-            trigger_price: o.trigger_price,
-            trailing_amount: o.trailing_amount,
-            high_water_mark: o.side === 'buy' ? Math.max(o.high_water_mark || o.trigger_price, markPrice) : o.high_water_mark,
-            low_water_mark: o.side === 'sell' ? Math.min(o.low_water_mark || o.trigger_price, markPrice) : o.low_water_mark,
-            ocoPartnerId: o.ocoPartnerId,
-          };
-          // Recompute effective trigger from water mark + trailing amount
-          if (o.side === 'buy') {
-            entry.trigger_price = Number((entry.high_water_mark * (1 - (o.trailing_amount / 100))).toFixed(2));
-          } else {
-            entry.trigger_price = Number((entry.low_water_mark * (1 + (o.trailing_amount / 100))).toFixed(2));
-          }
-          sideBook = book[o.side];
-          const ridx = sideBook.findIndex(x => x.id === o.id);
-          if (ridx !== -1) sideBook.splice(ridx, 1, entry);
-        }
-      }
-    }
+    // Stop and trailing-stop orders remain fail-closed until a trusted provider-price
+    // trigger service is integrated. Synthetic display ticks must not trigger execution.
   }, 2000);
 
   // ── Algo TWAP/VWAP slice scheduler — settles due slices at mark price ──
