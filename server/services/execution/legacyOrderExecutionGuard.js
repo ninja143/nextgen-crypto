@@ -1,12 +1,13 @@
 /**
- * Prevent the legacy order path from fabricating market fills. The durable
- * matching repository is not yet connected to reservation and settlement.
+ * Prevent the legacy order path from accepting orders without durable
+ * reservation and settlement. Even resting limit/iceberg orders are unsafe:
+ * the legacy book is in-memory and does not reserve customer liabilities.
  */
 export const assertLegacyOrderExecutionSupported = (type) => {
   const normalizedType = String(type || '').trim().toLowerCase();
-  if (['market', 'stop_market', 'stop_limit', 'trailing_stop'].includes(normalizedType)) {
+  if (['limit', 'market', 'stop_limit', 'stop_market', 'trailing_stop', 'iceberg'].includes(normalizedType)) {
     throw new Error(
-      'Market and stop orders are temporarily unavailable until durable matching, funds reservation, and ledger-backed settlement are integrated.'
+      'Orders are temporarily unavailable until durable matching, funds reservation, and ledger-backed settlement are integrated.'
     );
   }
 };
