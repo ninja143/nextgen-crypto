@@ -2,14 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assertLegacyOrderExecutionSupported } from './legacyOrderExecutionGuard.js';
 
-test('allows order types that do not claim immediate execution', () => {
-  assert.equal(assertLegacyOrderExecutionSupported('limit'), undefined);
-  assert.equal(assertLegacyOrderExecutionSupported('iceberg'), undefined);
+test('fails closed for every legacy order type until durable reservation and settlement are integrated', () => {
+  for (const type of ['limit', 'market', 'stop_limit', 'stop_market', 'trailing_stop', 'iceberg']) {
+    assert.throws(
+      () => assertLegacyOrderExecutionSupported(type),
+      /durable matching, funds reservation, and ledger-backed settlement/
+    );
+  }
 });
 
-test('fails closed for market orders until durable settlement is integrated', () => {
-  assert.throws(() => assertLegacyOrderExecutionSupported('market'), /durable matching, funds reservation, and ledger-backed settlement/);
-  assert.throws(() => assertLegacyOrderExecutionSupported('stop_market'), /durable matching, funds reservation, and ledger-backed settlement/);
-  assert.throws(() => assertLegacyOrderExecutionSupported('stop_limit'), /durable matching, funds reservation, and ledger-backed settlement/);
-  assert.throws(() => assertLegacyOrderExecutionSupported('trailing_stop'), /durable matching, funds reservation, and ledger-backed settlement/);
+test('normalizes order type before applying the legacy execution guard', () => {
+  assert.throws(
+    () => assertLegacyOrderExecutionSupported('  LIMIT  '),
+    /Orders are temporarily unavailable/
+  );
+});
+
+test('rejects unknown values only through the caller validation, not by treating them as executable', () => {
+  assert.equal(assertLegacyOrderExecutionSupported(''), undefined);
 });
