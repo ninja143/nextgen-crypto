@@ -8397,41 +8397,11 @@ async function start() {
     // trigger service is integrated. Synthetic display ticks must not trigger execution.
   }, 2000);
 
-  // ── Algo TWAP/VWAP slice scheduler — settles due slices at mark price ──
-  setInterval(async () => {
-    try {
-      const { rows: due } = await query(
-        `SELECT o.id AS order_id, o.user_id, o.pair, o.side, o.strategy, o.interval_sec, o.limit_price,
-                o.filled_quantity, o.avg_price, o.total_quantity,
-                s.id AS slice_id, s.slice_number, s.quantity AS slice_quantity
-         FROM algo_orders o
-         JOIN algo_slices s ON s.algo_order_id = o.id AND s.status = 'PENDING'
-         WHERE o.status = 'RUNNING' AND (o.next_slice_at IS NULL OR o.next_slice_at <= NOW())
-         LIMIT 50`
-      );
-      for (const row of due) {
-        let price = Number(PRICE_FEED[row.pair] || 0);
-        if (price > 0 && row.limit_price !== null) {
-          price = row.side === 'BUY' ? Math.min(price, Number(row.limit_price)) : Math.max(price, Number(row.limit_price));
-        }
-        if (price > 0) {
-          await settleAlgoSlice(
-            { user_id: row.user_id, pair: row.pair, side: row.side, filled_quantity: row.filled_quantity, avg_price: row.avg_price },
-            { id: row.slice_id, quantity: row.slice_quantity },
-            price
-          );
-        }
-        const { rows: [updated] } = await query(`SELECT filled_quantity, total_quantity FROM algo_orders WHERE id = $1`, [row.order_id]);
-        if (Number(updated.filled_quantity) >= Number(updated.total_quantity)) {
-          await query(`UPDATE algo_orders SET status = 'COMPLETED', updated_at = NOW() WHERE id = $1`, [row.order_id]);
-        } else {
-          await query(`UPDATE algo_orders SET next_slice_at = NOW() + make_interval(secs => $2), updated_at = NOW() WHERE id = $1`, [row.order_id, Number(row.interval_sec)]);
-        }
-      }
-    } catch (err) {
-      console.error('algo scheduler error:', err.message);
-    }
-  }, 5000);
+  // Legacy TWAP/VWAP settlement is intentionally disabled. It previously used
+  // PRICE_FEED (which includes synthetic display ticks) as an execution price.
+  // Re-enable only after trusted provider pricing and ledger-backed reservations,
+  // settlement, cancellation and reconciliation are integrated.
+
 
   // Institutional API-key namespace: read-only order snapshots with per-event key revalidation.
   const institutionalNsp = io.of('/institutional');
