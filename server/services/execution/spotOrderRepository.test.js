@@ -125,7 +125,7 @@ test('cancels only the authenticated owner order under the pair lock', async () 
       if (statement.includes('SELECT id, pair FROM exchange_orders')) {
         return { rows: [{ id: 42, pair: 'BTC/USDT' }] };
       }
-      if (statement.includes('SELECT id, user_id, pair, status')) {
+      if (statement.includes('SELECT id, user_id, pair, side, order_type, status')) {
         return { rows: [{ id: 42, user_id: 7, pair: 'BTC/USDT', status: 'PARTIALLY_FILLED', remaining_quantity: '0.4', filled_quantity: '0.6' }] };
       }
       if (statement.includes('UPDATE exchange_orders')) {
@@ -148,7 +148,7 @@ test('does not cancel an order in a terminal state', async () => {
       const statement = String(sql).replace(/\\s+/g, ' ').trim();
       if (statement.includes('SELECT id, pair FROM exchange_orders')) return { rows: [{ id: 42, pair: 'BTC/USDT' }] };
       if (statement.includes('pg_advisory_xact_lock')) return { rows: [] };
-      if (statement.includes('SELECT id, user_id, pair, status')) return { rows: [{ id: 42, user_id: 7, pair: 'BTC/USDT', status: 'FILLED' }] };
+      if (statement.includes('SELECT id, user_id, pair, side, order_type, status')) return { rows: [{ id: 42, user_id: 7, pair: 'BTC/USDT', status: 'FILLED' }] };
       throw new Error('Unexpected query');
     }
   };
