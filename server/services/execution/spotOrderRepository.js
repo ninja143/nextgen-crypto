@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { matchOrder } from './matchingEngine.js';
+import { getSpotPairConfiguration } from './pairConfiguration.js';
 
 const canonicalRequest = (order) => ({
   pair: String(order.pair || '').trim().toUpperCase(),
@@ -71,6 +72,10 @@ export const submitSpotOrderInTransaction = async (client, {
     );
     return { order: existing.rows[0], fills, replayed: true };
   }
+
+  // New orders require an explicitly reviewed active pair configuration.
+  // Resolve it before acquiring book locks or writing any order/fill rows.
+  const pairConfiguration = await getSpotPairConfiguration(client, request.pair);
 
   // Use the same pair-scoped advisory lock as cancellation so a cancel
   // cannot race with an incoming order while the order book is being mutated.
@@ -187,7 +192,7 @@ export const submitSpotOrderInTransaction = async (client, {
     fillRows.push(savedFill);
   }
 
-  return { order: taker, fills: fillRows, replayed: false };
+  return { order: taker, fills: fillRows, pairConfiguration, replayed: false };
 };
 
 

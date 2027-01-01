@@ -167,6 +167,7 @@ test('serializes new submissions with cancellation using the same pair lock', as
       if (statement.includes('FROM exchange_orders') && statement.includes('WHERE user_id = $1')) {
         return { rows: [] };
       }
+      if (statement.includes('FROM trading_pairs')) return { rows: [{ base_currency: 'BTC', quote_currency: 'USDT', status: 'ACTIVE', base_precision: 8, quote_precision: 2, maker_fee_rate: '0.001', taker_fee_rate: '0.002' }] };
       if (statement.includes('SELECT pg_advisory_xact_lock') && params?.[0] === 'spot-book:BTC/USDT') {
         return { rows: [] };
       }
@@ -207,4 +208,24 @@ test('serializes new submissions with cancellation using the same pair lock', as
   assert.ok(bookInsertIndex > pairLockIndex);
   assert.equal(result.order.id, 99);
   assert.equal(result.order.status, 'OPEN');
+  assert.equal(result.pairConfiguration.pair, 'BTC/USDT');
+});
+
+test('fails closed for an unconfigured pair before mutating the order book', async () => {
+  const calls = [];
+  const client = {
+    async query(sql, params) {
+      const statement = String(sql);
+      calls.push({ statement, params });
+      if (statement.includes('FROM exchange_orders') && statement.includes('WHERE user_id = $1')) return { rows: [] };
+      if (statement.includes('FROM trading_pairs')) return { rows: [] };
+      return { rows: [] };
+    }
+  };
+  await assert.rejects(
+    () => submitSpotOrderInTransaction(client, { userId: 7, clientOrderId: 'unconfigured-pair', ...request }),
+    (error) => error.code === 'PAIR_NOT_ACTIVE'
+  );
+  assert.equal(calls.some(({ statement }) => statement.includes('INSERT INTO exchange_order_books')), false);
+  assert.equal(calls.some(({ statement }) => statement.includes('INSERT INTO exchange_orders')), false);
 });
