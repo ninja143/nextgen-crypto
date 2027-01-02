@@ -291,6 +291,22 @@ const precisionClient = () => {
   };
 };
 
+test('rejects market BUY without an explicit quote-spend cap before book writes', async () => {
+  const client = precisionClient();
+  await assert.rejects(
+    () => submitSpotOrderInTransaction(client, {
+      userId: 7,
+      clientOrderId: 'market-buy-without-cap',
+      ...request,
+      type: 'MARKET',
+      price: null
+    }),
+    (error) => error.code === 'MARKET_BUY_SPEND_CAP_REQUIRED'
+  );
+  assert.equal(client.calls.some((statement) => statement.includes('INSERT INTO exchange_order_books')), false);
+  assert.equal(client.calls.some((statement) => statement.includes('INSERT INTO exchange_orders')), false);
+});
+
 test('rejects quantity precision beyond the configured base-asset precision before book writes', async () => {
   const client = precisionClient();
   await assert.rejects(
