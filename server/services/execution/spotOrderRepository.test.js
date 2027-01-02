@@ -368,3 +368,26 @@ test('rejects limit price precision beyond the configured quote-asset precision 
   assert.equal(client.calls.some((statement) => statement.includes('INSERT INTO exchange_order_books')), false);
   assert.equal(client.calls.some((statement) => statement.includes('INSERT INTO exchange_orders')), false);
 });
+
+test('rejects zero quantity and zero limit price before database access', async (t) => {
+  const invalidValues = [
+    { name: 'zero quantity', overrides: { quantity: '0' } },
+    { name: 'zero limit price', overrides: { price: '0.00' } }
+  ];
+
+  for (const invalid of invalidValues) {
+    await t.test(invalid.name, async () => {
+      const client = precisionClient();
+      await assert.rejects(
+        () => submitSpotOrderInTransaction(client, {
+          userId: 7,
+          clientOrderId: `zero-${invalid.name.replaceAll(' ', '-')}`,
+          ...request,
+          ...invalid.overrides
+        }),
+        (error) => error.code === 'ORDER_VALUE_INVALID'
+      );
+      assert.equal(client.calls.length, 0);
+    });
+  }
+});
