@@ -14,6 +14,7 @@ export const up = async (poolArg) => {
       ALTER TABLE trading_pairs
         ADD COLUMN IF NOT EXISTS base_precision SMALLINT,
         ADD COLUMN IF NOT EXISTS quote_precision SMALLINT,
+        ADD COLUMN IF NOT EXISTS price_precision SMALLINT,
         ADD COLUMN IF NOT EXISTS maker_fee_rate NUMERIC(18, 12),
         ADD COLUMN IF NOT EXISTS taker_fee_rate NUMERIC(18, 12)
     `);
@@ -35,6 +36,14 @@ export const up = async (poolArg) => {
           ALTER TABLE trading_pairs
             ADD CONSTRAINT trading_pairs_quote_precision_range
             CHECK (quote_precision IS NULL OR quote_precision BETWEEN 0 AND 8);
+        END IF;
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'trading_pairs_price_precision_range'
+        ) THEN
+          ALTER TABLE trading_pairs
+            ADD CONSTRAINT trading_pairs_price_precision_range
+            CHECK (price_precision IS NULL OR price_precision BETWEEN 0 AND 8);
         END IF;
         IF NOT EXISTS (
           SELECT 1 FROM pg_constraint
