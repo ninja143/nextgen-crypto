@@ -30,6 +30,8 @@ on:
       - 'server/services/execution/matchingEngine.test.js'
       - 'server/services/execution/spotOrderRepository.js'
       - 'server/services/execution/spotOrderRepository.test.js'
+      - 'server/services/execution/spotReservationService.js'
+      - 'server/services/execution/spotReservationService.test.js'
       - 'server/services/execution/pairConfiguration.js'
       - 'server/services/execution/pairConfiguration.test.js'
       - 'server/database/migrations/107_durable_spot_order_book.js'
