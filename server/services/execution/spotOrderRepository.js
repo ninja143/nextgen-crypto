@@ -17,7 +17,7 @@ const hashRequest = (request) => crypto.createHash('sha256')
 
 const decimalPlaces = (value, field) => {
   const raw = String(value ?? '').trim();
-  const match = /^(?:0|[1-9]\\d*)(?:\\.(\\d+))?$/.exec(raw);
+  const match = /^(?:0|[1-9]\d*)(?:\.(\d+))?$/.exec(raw);
   if (!match) throw new Error(`${field} must be a non-negative decimal`);
   return match[1]?.length || 0;
 };
