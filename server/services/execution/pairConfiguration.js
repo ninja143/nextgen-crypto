@@ -30,13 +30,17 @@ export const getSpotPairConfiguration = async (client, pair) => {
   const match = PAIR_PATTERN.exec(normalizedPair);
   if (!match) throw new PairConfigurationError('Invalid spot pair', 'PAIR_INVALID');
 
+  // Keep the reviewed market settings stable for the caller's transaction.
+  // Without a row lock, an admin update could change precision or fee policy
+  // between validation and the order/fill writes in the same transaction.
   const { rows } = await client.query(
     `SELECT base_currency, quote_currency, status,
             base_precision, quote_precision, price_precision, maker_fee_rate, taker_fee_rate
      FROM trading_pairs
      WHERE UPPER(base_currency) = $1 AND UPPER(quote_currency) = $2
      ORDER BY id
-     LIMIT 2`,
+     LIMIT 2
+     FOR SHARE`,
     [match[1], match[2]]
   );
   if (rows.length > 1) {
