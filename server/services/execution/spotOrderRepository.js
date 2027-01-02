@@ -26,7 +26,7 @@ const assertPairPrecision = (request, pairConfiguration) => {
   const violations = [
     ['quantity', request.quantity, pairConfiguration.basePrecision],
     ...(request.type === 'LIMIT'
-      ? [['price', request.price, pairConfiguration.quotePrecision]]
+      ? [['price', request.price, pairConfiguration.pricePrecision]]
       : [])
   ];
   for (const [field, value, precision] of violations) {
