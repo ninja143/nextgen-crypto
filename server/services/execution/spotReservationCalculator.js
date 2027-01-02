@@ -36,7 +36,7 @@ const formatScaled = (units, precision) => {
 
 /**
  * Calculate a conservative order reservation without floating-point arithmetic.
- * Limit BUY reserves quote notional plus taker fee rounded up to quote precision.
+ * Limit BUY reserves quote notional plus the higher configured maker/taker fee, rounded up to quote precision.
  * SELL reserves base quantity. Market BUY is rejected until a persisted spend cap exists.
  */
 export const calculateSpotOrderReservation = ({ side, type = 'LIMIT', price, quantity, pairConfiguration }) => {
@@ -67,7 +67,9 @@ export const calculateSpotOrderReservation = ({ side, type = 'LIMIT', price, qua
     priceUnits * quantityUnits * pow10(config.quotePrecision),
     pow10(config.pricePrecision + config.basePrecision)
   );
-  const feeRate = parseRate(config.takerFeeRate);
+  const makerFeeRate = parseRate(config.makerFeeRate);
+  const takerFeeRate = parseRate(config.takerFeeRate);
+  const feeRate = makerFeeRate > takerFeeRate ? makerFeeRate : takerFeeRate;
   const feeUnits = ceilDiv(notionalUnits * feeRate, RATE_SCALE);
   return Object.freeze({
     assetCode: config.quoteCurrency,
