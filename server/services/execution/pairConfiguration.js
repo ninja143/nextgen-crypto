@@ -32,7 +32,7 @@ export const getSpotPairConfiguration = async (client, pair) => {
 
   const { rows } = await client.query(
     `SELECT base_currency, quote_currency, status,
-            base_precision, quote_precision, maker_fee_rate, taker_fee_rate
+            base_precision, quote_precision, price_precision, maker_fee_rate, taker_fee_rate
      FROM trading_pairs
      WHERE UPPER(base_currency) = $1 AND UPPER(quote_currency) = $2
      ORDER BY id
@@ -48,7 +48,7 @@ export const getSpotPairConfiguration = async (client, pair) => {
   }
   if (
     row.base_precision == null || row.quote_precision == null
-    || row.maker_fee_rate == null || row.taker_fee_rate == null
+    || row.price_precision == null || row.maker_fee_rate == null || row.taker_fee_rate == null
   ) {
     throw new PairConfigurationError('Spot pair execution precision and fee rates require explicit configuration', 'PAIR_NOT_CONFIGURED');
   }
@@ -59,6 +59,7 @@ export const getSpotPairConfiguration = async (client, pair) => {
     quoteCurrency: String(row.quote_currency).toUpperCase(),
     basePrecision: parsePrecision(row.base_precision, 'base precision'),
     quotePrecision: parsePrecision(row.quote_precision, 'quote precision'),
+    pricePrecision: parsePrecision(row.price_precision, 'price precision'),
     makerFeeRate: parseFeeRate(row.maker_fee_rate, 'maker fee rate'),
     takerFeeRate: parseFeeRate(row.taker_fee_rate, 'taker fee rate')
   });
