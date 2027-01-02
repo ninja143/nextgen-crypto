@@ -167,7 +167,7 @@ test('serializes new submissions with cancellation using the same pair lock', as
       if (statement.includes('FROM exchange_orders') && statement.includes('WHERE user_id = $1')) {
         return { rows: [] };
       }
-      if (statement.includes('FROM trading_pairs')) return { rows: [{ base_currency: 'BTC', quote_currency: 'USDT', status: 'ACTIVE', base_precision: 8, quote_precision: 2, maker_fee_rate: '0.001', taker_fee_rate: '0.002' }] };
+      if (statement.includes('FROM trading_pairs')) return { rows: [{ base_currency: 'BTC', quote_currency: 'USDT', status: 'ACTIVE', base_precision: 8, quote_precision: 2, price_precision: 2, maker_fee_rate: '0.001', taker_fee_rate: '0.002' }] };
       if (statement.includes('SELECT pg_advisory_xact_lock') && params?.[0] === 'spot-book:BTC/USDT') {
         return { rows: [] };
       }
@@ -281,6 +281,7 @@ const precisionClient = () => {
           status: 'ACTIVE',
           base_precision: 3,
           quote_precision: 2,
+          price_precision: 2,
           maker_fee_rate: '0.001',
           taker_fee_rate: '0.002'
         }] };
