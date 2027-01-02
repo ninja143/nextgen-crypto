@@ -32,12 +32,14 @@ test('adds nullable explicit spot execution configuration transactionally', asyn
   assert.ok(alter);
   assert.ok(alter.includes('base_precision SMALLINT'));
   assert.ok(alter.includes('quote_precision SMALLINT'));
+  assert.ok(alter.includes('price_precision SMALLINT'));
   assert.ok(alter.includes('maker_fee_rate NUMERIC(18, 12)'));
   assert.ok(alter.includes('taker_fee_rate NUMERIC(18, 12)'));
   const constraints = pool.statements.find((sql) => sql.includes('DO $$'));
   assert.ok(constraints);
   assert.ok(constraints.includes('trading_pairs_base_precision_range'));
   assert.ok(constraints.includes('trading_pairs_quote_precision_range'));
+  assert.ok(constraints.includes('trading_pairs_price_precision_range'));
   assert.ok(constraints.includes('trading_pairs_maker_fee_range'));
   assert.ok(constraints.includes('trading_pairs_taker_fee_range'));
 });
