@@ -101,6 +101,15 @@ export const submitSpotOrderInTransaction = async (client, {
   const pairConfiguration = await getSpotPairConfiguration(client, request.pair);
   assertPairPrecision(request, pairConfiguration);
 
+  // The durable order schema has no quote-spend cap field yet. A MARKET BUY
+  // must not consume unbounded quote liquidity; reject it until the cap is
+  // modeled, validated, persisted, and covered by reservation/settlement.
+  if (request.type === 'MARKET' && request.side === 'BUY') {
+    const error = new Error('Market BUY orders require an explicit quote-spend cap');
+    error.code = 'MARKET_BUY_SPEND_CAP_REQUIRED';
+    throw error;
+  }
+
   // Use the same pair-scoped advisory lock as cancellation so a cancel
   // cannot race with an incoming order while the order book is being mutated.
   await client.query(
