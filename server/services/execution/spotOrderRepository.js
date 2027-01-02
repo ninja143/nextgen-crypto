@@ -15,6 +15,29 @@ const hashRequest = (request) => crypto.createHash('sha256')
   .update(JSON.stringify(request))
   .digest('hex');
 
+const decimalPlaces = (value, field) => {
+  const raw = String(value ?? '').trim();
+  const match = /^(?:0|[1-9]\\d*)(?:\\.(\\d+))?$/.exec(raw);
+  if (!match) throw new Error(`${field} must be a non-negative decimal`);
+  return match[1]?.length || 0;
+};
+
+const assertPairPrecision = (request, pairConfiguration) => {
+  const violations = [
+    ['quantity', request.quantity, pairConfiguration.basePrecision],
+    ...(request.type === 'LIMIT'
+      ? [['price', request.price, pairConfiguration.quotePrecision]]
+      : [])
+  ];
+  for (const [field, value, precision] of violations) {
+    if (decimalPlaces(value, field) > precision) {
+      const error = new Error(`${field} exceeds configured pair precision of ${precision} decimal places`);
+      error.code = 'PAIR_PRECISION_EXCEEDED';
+      throw error;
+    }
+  }
+};
+
 /**
  * Submit a spot order within a caller-owned PostgreSQL transaction.
  * The per-pair row lock serializes book mutations and gives deterministic
@@ -76,6 +99,7 @@ export const submitSpotOrderInTransaction = async (client, {
   // New orders require an explicitly reviewed active pair configuration.
   // Resolve it before acquiring book locks or writing any order/fill rows.
   const pairConfiguration = await getSpotPairConfiguration(client, request.pair);
+  assertPairPrecision(request, pairConfiguration);
 
   // Use the same pair-scoped advisory lock as cancellation so a cancel
   // cannot race with an incoming order while the order book is being mutated.
