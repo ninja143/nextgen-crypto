@@ -11,7 +11,7 @@ const pairConfiguration = {
 test('limit BUY reserves quote notional plus fee using exact arithmetic', () => {
   assert.deepEqual(
     calculateSpotOrderReservation({ side: 'BUY', type: 'LIMIT', price: '25000.00', quantity: '0.01234567', pairConfiguration }),
-    { assetCode: 'USDT', amount: '308.95', notional: '308.65', fee: '0.31', feeAssetCode: 'USDT' }
+    { assetCode: 'USDT', amount: '308.96', notional: '308.65', fee: '0.31', feeAssetCode: 'USDT' }
   );
 });
 
