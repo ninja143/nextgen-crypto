@@ -35,6 +35,7 @@ test('resolves explicitly configured active pair precision and fee rates', async
     takerFeeRate: '0.002500000000'
   });
   assert.deepEqual(client.calls[0].params, ['BTC', 'USDT']);
+  assert.match(client.calls[0].sql, /FOR SHARE\s*$/);
 });
 
 test('fails closed when a listed pair has no reviewed precision or fee settings', async () => {
