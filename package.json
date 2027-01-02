@@ -26,7 +26,8 @@
     "verify:por": "node scripts/verify-por-proof.js",
     "test:transparency": "node --test server/services/transparency/liquidationSimulator.test.js",
     "test:agent": "node --test server/services/agents/intentPolicy.test.js",
-    "test:compliance": "node --test server/middleware/apiKeyAuth.test.js server/services/compliance/transactionMonitoring.test.js server/services/compliance/kycProvider.test.js"
+    "test:compliance": "node --test server/middleware/apiKeyAuth.test.js server/services/compliance/transactionMonitoring.test.js server/services/compliance/kycProvider.test.js",
+    "test:matching": "node --test server/services/execution/matchingEngine.test.js server/services/execution/spotOrderRepository.test.js server/database/migrations/107_durable_spot_order_book.test.js server/database/migrations/108_exchange_fill_integrity.test.js server/database/migrations/109_spot_pair_execution_config.test.js server/services/execution/spotReservationService.test.js server/services/execution/spotReservationCalculator.test.js server/services/execution/spotFillSettlementCalculator.test.js"
   },
   "config-overrides-path": "./config-overrides.cjs",
   "dependencies": {
@@ -40,7 +41,7 @@
     "@mui/lab": "^5.0.0-alpha.47",
     "@mui/material": "^5.0.0",
     "@sentry/node": "^11.29.0",
-    "@sentry/react": "^9.47.2",
+    "@sentry/react": "^11.29.0",
     "@sentry/tracing": "^7.120.4",
     "@testing-library/jest-dom": "^5.14.1",
     "axios": "^1.13.2",
@@ -118,8 +119,7 @@
     "workbox-precaching": "^6.6.0",
     "workbox-routing": "^6.6.0",
     "workbox-strategies": "^6.6.0",
-    "yup": "^0.32.11",
-    "@sentry/react": "^11.29.0"
+    "yup": "^0.32.11"
   },
   "devDependencies": {
     "@babel/core": "^7.15.5",
@@ -159,8 +159,7 @@
     ],
     "development": [
       "last 1 chrome version",
-      "last 1 firefox version",
-      "last 1 safari version"
+      "last 1 firefox version"
     ]
   },
   "keywords": []

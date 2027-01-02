@@ -44,6 +44,10 @@ import { ensureLedgerAccount, ensureUserLedgerAccount, ensureInstitutionalSubAcc
 import { ledgerInternals } from './services/ledger/ledgerValidation.js';
 import { up as initializeLedgerFoundation } from './database/migrations/014_ledger_foundation.js';
 import { up as initializeTransactionLifecycle } from './database/migrations/015_transaction_lifecycle_hardening.js';
+import { up as initializeDurableSpotOrderBook } from './database/migrations/107_durable_spot_order_book.js';
+import { up as initializeExchangeFillIntegrity } from './database/migrations/108_exchange_fill_integrity.js';
+import { up as initializeSpotPairExecutionConfig } from './database/migrations/109_spot_pair_execution_config.js';
+import { assertLegacyOrderExecutionSupported } from './services/execution/legacyOrderExecutionGuard.js';
 import Redis from 'ioredis';
 
 // ── Sentry error tracking & telemetry ─────────────────────────────────
@@ -490,6 +494,7 @@ async function createOrder(userId, { pair, side, type, price, amount, time_in_fo
   if (!VALID_TIF.includes(time_in_force)) {
     throw new Error('Invalid time_in_force');
   }
+  assertLegacyOrderExecutionSupported(type);
   if (!amount || amount <= 0) {
     throw new Error('Amount required and must be > 0');
   }
@@ -8101,6 +8106,9 @@ async function start() {
     await initializeMobile();
     await initializeLedgerFoundation();
     await initializeTransactionLifecycle();
+    await initializeDurableSpotOrderBook();
+    await initializeExchangeFillIntegrity();
+    await initializeSpotPairExecutionConfig();
     console.log('✅ Database tables initialized');
   } catch (err) {
     console.error('❌ Database schema initialization failed; refusing to start:', err);
@@ -8279,9 +8287,8 @@ async function start() {
     'ETH/USDT': 3450.25,
     'BNB/USDT': 595.30,
   };
-  Object.entries(PRICE_FEED).forEach(([pair, price]) => {
-    smartOrderRouter.setReferencePrice(pair.split('/')[0], price);
-  });
+  // PRICE_FEED is synthetic display data. It must never seed execution reference prices.
+  // Trusted provider updates may populate SmartOrderRouter through liquidityRouter.onPriceUpdate.
 
   app.get('/api/v1/markets/quotes', (_req, res) => {
     res.status(200).json({
@@ -8372,7 +8379,7 @@ async function start() {
     for (const pair of Object.keys(PRICE_FEED)) {
       const drift = (Math.random() - 0.5) * 0.004; // ±0.2%
       PRICE_FEED[pair] = Number((PRICE_FEED[pair] * (1 + drift)).toFixed(2));
-      smartOrderRouter.setReferencePrice(pair.split('/')[0], PRICE_FEED[pair]);
+      // Synthetic ticks are display-only and must never become execution reference prices.
     }
     priceNsp.to('ticker').emit('tick', Object.entries(PRICE_FEED).map(([pair, price]) => ({ pair, price })));
 
@@ -8385,118 +8392,15 @@ async function start() {
       });
     }
 
-    // Evaluate stop / trailing-stop triggers against latest mark prices
-    for (const pair of Object.keys(PRICE_FEED)) {
-      const markPrice = PRICE_FEED[pair];
-      const triggered = evaluateStopTriggers(pair, markPrice);
-      for (const o of triggered) {
-        // Remove from STOP_BOOK
-        const book = STOP_BOOK[pair];
-        if (book) {
-          const sideBook = book[o.side];
-          const idx = sideBook.findIndex(x => x.id === o.id);
-          if (idx !== -1) sideBook.splice(idx, 1);
-        }
-        // Mark the order triggered in DB
-        await query(
-          `UPDATE orders SET status = 'TRIGGERED' WHERE id = $1 AND status = 'PENDING'`,
-          [o.id]
-        );
-
-        if (o.type === 'stop_market') {
-          // Fire as a market order immediately
-          await query(
-            `INSERT INTO orders (user_id, pair, side, type, price, amount, filled, status, time_in_force)
-             VALUES ($1,$2,$3,'market',$4,$5,$6,'FILLED','GTC')`,
-            [o.userId, pair, o.side, o.price || markPrice, o.amount, o.amount]
-          );
-          await query(
-            `INSERT INTO trades (buy_order_id, sell_order_id, pair, price, amount)
-             VALUES (
-               CASE WHEN $3 = 'buy' THEN $1 ELSE NULL END,
-               CASE WHEN $3 = 'sell' THEN $1 ELSE NULL END,
-               $2,
-               $4,
-               $5
-             )`,
-            [null, pair, o.side, o.price || markPrice, o.amount]
-          );
-          await creditReferralCommission(o.userId, pair, o.price || markPrice, o.amount, true);
-          if (o.ocoPartnerId) {
-            await query(`UPDATE orders SET status = 'CANCELLED' WHERE id = $1 AND status = 'PENDING'`, [o.ocoPartnerId]);
-          }
-        } else if (o.type === 'stop_limit') {
-          // Rest as a limit order on the book once triggered
-          const sideBook = ORDER_BOOK[pair][o.side === 'buy' ? 'bids' : 'asks'];
-          sideBook.push([o.price, o.amount]);
-          broadcastOrderBook(pair);
-          if (o.ocoPartnerId) {
-            await query(`UPDATE orders SET status = 'CANCELLED' WHERE id = $1 AND status = 'PENDING'`, [o.ocoPartnerId]);
-          }
-        } else if (o.type === 'trailing_stop') {
-          // Re-arm with updated high/low water mark based on new price
-          const entry = {
-            id: o.id,
-            userId: o.userId,
-            side: o.side,
-            type: o.type,
-            price: o.price,
-            amount: o.amount,
-            trigger_price: o.trigger_price,
-            trailing_amount: o.trailing_amount,
-            high_water_mark: o.side === 'buy' ? Math.max(o.high_water_mark || o.trigger_price, markPrice) : o.high_water_mark,
-            low_water_mark: o.side === 'sell' ? Math.min(o.low_water_mark || o.trigger_price, markPrice) : o.low_water_mark,
-            ocoPartnerId: o.ocoPartnerId,
-          };
-          // Recompute effective trigger from water mark + trailing amount
-          if (o.side === 'buy') {
-            entry.trigger_price = Number((entry.high_water_mark * (1 - (o.trailing_amount / 100))).toFixed(2));
-          } else {
-            entry.trigger_price = Number((entry.low_water_mark * (1 + (o.trailing_amount / 100))).toFixed(2));
-          }
-          sideBook = book[o.side];
-          const ridx = sideBook.findIndex(x => x.id === o.id);
-          if (ridx !== -1) sideBook.splice(ridx, 1, entry);
-        }
-      }
-    }
+    // Stop and trailing-stop orders remain fail-closed until a trusted provider-price
+    // trigger service is integrated. Synthetic display ticks must not trigger execution.
   }, 2000);
 
-  // ── Algo TWAP/VWAP slice scheduler — settles due slices at mark price ──
-  setInterval(async () => {
-    try {
-      const { rows: due } = await query(
-        `SELECT o.id AS order_id, o.user_id, o.pair, o.side, o.strategy, o.interval_sec, o.limit_price,
-                o.filled_quantity, o.avg_price, o.total_quantity,
-                s.id AS slice_id, s.slice_number, s.quantity AS slice_quantity
-         FROM algo_orders o
-         JOIN algo_slices s ON s.algo_order_id = o.id AND s.status = 'PENDING'
-         WHERE o.status = 'RUNNING' AND (o.next_slice_at IS NULL OR o.next_slice_at <= NOW())
-         LIMIT 50`
-      );
-      for (const row of due) {
-        let price = Number(PRICE_FEED[row.pair] || 0);
-        if (price > 0 && row.limit_price !== null) {
-          price = row.side === 'BUY' ? Math.min(price, Number(row.limit_price)) : Math.max(price, Number(row.limit_price));
-        }
-        if (price > 0) {
-          await settleAlgoSlice(
-            { user_id: row.user_id, pair: row.pair, side: row.side, filled_quantity: row.filled_quantity, avg_price: row.avg_price },
-            { id: row.slice_id, quantity: row.slice_quantity },
-            price
-          );
-        }
-        const { rows: [updated] } = await query(`SELECT filled_quantity, total_quantity FROM algo_orders WHERE id = $1`, [row.order_id]);
-        if (Number(updated.filled_quantity) >= Number(updated.total_quantity)) {
-          await query(`UPDATE algo_orders SET status = 'COMPLETED', updated_at = NOW() WHERE id = $1`, [row.order_id]);
-        } else {
-          await query(`UPDATE algo_orders SET next_slice_at = NOW() + make_interval(secs => $2), updated_at = NOW() WHERE id = $1`, [row.order_id, Number(row.interval_sec)]);
-        }
-      }
-    } catch (err) {
-      console.error('algo scheduler error:', err.message);
-    }
-  }, 5000);
+  // Legacy TWAP/VWAP settlement is intentionally disabled. It previously used
+  // PRICE_FEED (which includes synthetic display ticks) as an execution price.
+  // Re-enable only after trusted provider pricing and ledger-backed reservations,
+  // settlement, cancellation and reconciliation are integrated.
+
 
   // Institutional API-key namespace: read-only order snapshots with per-event key revalidation.
   const institutionalNsp = io.of('/institutional');
