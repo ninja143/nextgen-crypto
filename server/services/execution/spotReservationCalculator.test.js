@@ -5,7 +5,7 @@ import { calculateSpotOrderReservation } from './spotReservationCalculator.js';
 const pairConfiguration = {
   baseCurrency: 'BTC', quoteCurrency: 'USDT',
   basePrecision: 8, quotePrecision: 2, pricePrecision: 2,
-  takerFeeRate: '0.001'
+  makerFeeRate: '0.001', takerFeeRate: '0.001'
 };
 
 test('limit BUY reserves quote notional plus fee using exact arithmetic', () => {
@@ -32,7 +32,7 @@ test('rejects market BUY until a persisted quote-spend cap is supported', () => 
 test('rounds quote notional and fee upward to avoid under-reservation', () => {
   const result = calculateSpotOrderReservation({
     side: 'BUY', price: '0.01', quantity: '0.00000001',
-    pairConfiguration: { ...pairConfiguration, quotePrecision: 2, pricePrecision: 2, takerFeeRate: '0.000000000001' }
+    pairConfiguration: { ...pairConfiguration, quotePrecision: 2, pricePrecision: 2, makerFeeRate: '0.000000000001', takerFeeRate: '0.000000000001' }
   });
   assert.equal(result.amount, '0.01');
   assert.equal(result.notional, '0.01');
@@ -44,6 +44,15 @@ test('rejects precision overflow and invalid fee rates', () => {
   }), (error) => error.code === 'SPOT_RESERVATION_PRECISION_INVALID');
   assert.throws(() => calculateSpotOrderReservation({
     side: 'BUY', price: '1', quantity: '1',
-    pairConfiguration: { ...pairConfiguration, takerFeeRate: '1.0' }
+    pairConfiguration: { ...pairConfiguration, makerFeeRate: '0.001', takerFeeRate: '1.0' }
   }), (error) => error.code === 'SPOT_FEE_RATE_INVALID');
+});
+
+test('reserves against the higher maker or taker fee rate', () => {
+  const result = calculateSpotOrderReservation({
+    side: 'BUY', price: '25000.00', quantity: '0.01234567',
+    pairConfiguration: { ...pairConfiguration, makerFeeRate: '0.002', takerFeeRate: '0.001' }
+  });
+  assert.equal(result.fee, '0.62');
+  assert.equal(result.amount, '309.27');
 });
