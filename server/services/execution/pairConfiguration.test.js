@@ -8,6 +8,7 @@ const configuredRow = {
   status: 'ACTIVE',
   base_precision: 8,
   quote_precision: 2,
+  price_precision: 4,
   maker_fee_rate: '0.001000000000',
   taker_fee_rate: '0.002500000000'
 };
@@ -29,6 +30,7 @@ test('resolves explicitly configured active pair precision and fee rates', async
     quoteCurrency: 'USDT',
     basePrecision: 8,
     quotePrecision: 2,
+    pricePrecision: 4,
     makerFeeRate: '0.001000000000',
     takerFeeRate: '0.002500000000'
   });
@@ -72,6 +74,13 @@ test('rejects malformed pairs before querying the database', async () => {
 test('rejects precision outside the matching engine fixed-point scale', async () => {
   await assert.rejects(
     () => getSpotPairConfiguration(createClient([{ ...configuredRow, base_precision: 9 }]), 'BTC/USDT'),
+    PairConfigurationError
+  );
+});
+
+test('rejects price precision outside the matching engine fixed-point scale', async () => {
+  await assert.rejects(
+    () => getSpotPairConfiguration(createClient([{ ...configuredRow, price_precision: 9 }]), 'BTC/USDT'),
     PairConfigurationError
   );
 });
