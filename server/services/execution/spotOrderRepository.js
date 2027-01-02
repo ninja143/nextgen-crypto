@@ -11,6 +11,29 @@ const canonicalRequest = (order) => ({
   quantity: String(order.quantity)
 });
 
+const assertSupportedOrderShape = (request) => {
+  if (!['BUY', 'SELL'].includes(request.side)) {
+    const error = new Error('Order side must be BUY or SELL');
+    error.code = 'ORDER_SIDE_UNSUPPORTED';
+    throw error;
+  }
+  if (!['LIMIT', 'MARKET'].includes(request.type)) {
+    const error = new Error('Only LIMIT and MARKET orders are supported');
+    error.code = 'ORDER_TYPE_UNSUPPORTED';
+    throw error;
+  }
+  if (!['GTC', 'IOC', 'FOK'].includes(request.timeInForce)) {
+    const error = new Error('Unsupported time-in-force');
+    error.code = 'TIME_IN_FORCE_UNSUPPORTED';
+    throw error;
+  }
+  if (request.type === 'LIMIT' && request.price == null) {
+    const error = new Error('Limit orders require an explicit price');
+    error.code = 'LIMIT_PRICE_REQUIRED';
+    throw error;
+  }
+};
+
 const hashRequest = (request) => crypto.createHash('sha256')
   .update(JSON.stringify(request))
   .digest('hex');
@@ -64,6 +87,7 @@ export const submitSpotOrderInTransaction = async (client, {
     throw new Error('Pair must be a normalized symbol such as BTC/USDT');
   }
 
+  assertSupportedOrderShape(request);
   const requestHash = hashRequest(request);
   // Serialize idempotency checks across pairs: the pair lock below cannot
   // protect the same clientOrderId submitted concurrently for different pairs.
