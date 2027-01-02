@@ -291,6 +291,44 @@ const precisionClient = () => {
   };
 };
 
+test('rejects unsupported order side, type and time-in-force before database access', async (t) => {
+  const invalidOrders = [
+    { field: 'side', value: 'HOLD', code: 'ORDER_SIDE_UNSUPPORTED' },
+    { field: 'type', value: 'STOP_MARKET', code: 'ORDER_TYPE_UNSUPPORTED' },
+    { field: 'timeInForce', value: 'DAY', code: 'TIME_IN_FORCE_UNSUPPORTED' }
+  ];
+
+  for (const invalid of invalidOrders) {
+    await t.test(invalid.field, async () => {
+      const client = precisionClient();
+      await assert.rejects(
+        () => submitSpotOrderInTransaction(client, {
+          userId: 7,
+          clientOrderId: `invalid-${invalid.field}`,
+          ...request,
+          [invalid.field]: invalid.value
+        }),
+        (error) => error.code === invalid.code
+      );
+      assert.equal(client.calls.length, 0);
+    });
+  }
+});
+
+test('rejects a LIMIT order without a price before database access', async () => {
+  const client = precisionClient();
+  await assert.rejects(
+    () => submitSpotOrderInTransaction(client, {
+      userId: 7,
+      clientOrderId: 'limit-without-price',
+      ...request,
+      price: null
+    }),
+    (error) => error.code === 'LIMIT_PRICE_REQUIRED'
+  );
+  assert.equal(client.calls.length, 0);
+});
+
 test('rejects market BUY without an explicit quote-spend cap before book writes', async () => {
   const client = precisionClient();
   await assert.rejects(
