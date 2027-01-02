@@ -12,6 +12,8 @@ on:
       - 'server/services/execution/spotReservationService.test.js'
       - 'server/services/execution/spotReservationCalculator.js'
       - 'server/services/execution/spotReservationCalculator.test.js'
+      - 'server/services/execution/spotFillSettlementCalculator.js'
+      - 'server/services/execution/spotFillSettlementCalculator.test.js'
       - 'server/services/execution/pairConfiguration.js'
       - 'server/services/execution/pairConfiguration.test.js'
       - 'server/database/migrations/107_durable_spot_order_book.js'
@@ -36,6 +38,8 @@ on:
       - 'server/services/execution/spotReservationService.test.js'
       - 'server/services/execution/spotReservationCalculator.js'
       - 'server/services/execution/spotReservationCalculator.test.js'
+      - 'server/services/execution/spotFillSettlementCalculator.js'
+      - 'server/services/execution/spotFillSettlementCalculator.test.js'
       - 'server/services/execution/pairConfiguration.js'
       - 'server/services/execution/pairConfiguration.test.js'
       - 'server/database/migrations/107_durable_spot_order_book.js'
@@ -64,7 +68,7 @@ jobs:
       - name: Install project dependencies
         run: npm ci
       - name: Check matching, configuration and repository syntax
-        run: node --check server/index.js && node --check server/services/execution/legacyOrderExecutionGuard.js && node --check server/services/execution/matchingEngine.js && node --check server/services/execution/spotOrderRepository.js && node --check server/services/execution/spotReservationService.js && node --check server/services/execution/spotReservationCalculator.js && node --check server/services/execution/pairConfiguration.js && node --check server/database/migrations/107_durable_spot_order_book.js && node --check server/database/migrations/108_exchange_fill_integrity.js && node --check server/database/migrations/109_spot_pair_execution_config.js
+        run: node --check server/index.js && node --check server/services/execution/legacyOrderExecutionGuard.js && node --check server/services/execution/matchingEngine.js && node --check server/services/execution/spotOrderRepository.js && node --check server/services/execution/spotReservationService.js && node --check server/services/execution/spotReservationCalculator.js && node --check server/services/execution/spotFillSettlementCalculator.js && node --check server/services/execution/pairConfiguration.js && node --check server/database/migrations/107_durable_spot_order_book.js && node --check server/database/migrations/108_exchange_fill_integrity.js && node --check server/database/migrations/109_spot_pair_execution_config.js
       - name: Run matching engine tests
         run: npm run test:matching
       - name: Run pair configuration tests
