@@ -13,7 +13,7 @@ const canonicalRequest = (order) => ({
 
 const assertPositiveDecimal = (value, field) => {
   const raw = String(value ?? '').trim();
-  if (!/^(?:0|[1-9]\\d*)(?:\\.\\d+)?$/.test(raw) || !/[1-9]/.test(raw)) {
+  if (!/^(?:0|[1-9][0-9]*)(?:[.][0-9]+)?$/.test(raw) || !/[1-9]/.test(raw)) {
     const error = new Error(`${field} must be greater than zero`);
     error.code = 'ORDER_VALUE_INVALID';
     throw error;
@@ -21,8 +21,6 @@ const assertPositiveDecimal = (value, field) => {
 };
 
 const assertSupportedOrderShape = (request) => {
-  assertPositiveDecimal(request.quantity, 'quantity');
-  if (request.type === 'LIMIT') assertPositiveDecimal(request.price, 'price');
   if (!['BUY', 'SELL'].includes(request.side)) {
     const error = new Error('Order side must be BUY or SELL');
     error.code = 'ORDER_SIDE_UNSUPPORTED';
@@ -43,6 +41,8 @@ const assertSupportedOrderShape = (request) => {
     error.code = 'LIMIT_PRICE_REQUIRED';
     throw error;
   }
+  assertPositiveDecimal(request.quantity, 'quantity');
+  if (request.type === 'LIMIT') assertPositiveDecimal(request.price, 'price');
 };
 
 const hashRequest = (request) => crypto.createHash('sha256')
