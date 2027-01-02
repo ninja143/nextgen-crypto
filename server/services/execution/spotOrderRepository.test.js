@@ -264,3 +264,52 @@ test('replays an already-cancelled order without issuing a second update', async
   assert.deepEqual(result, cancelledOrder);
   assert.equal(calls.some((statement) => statement.includes('UPDATE exchange_orders')), false);
 });
+
+
+const precisionClient = () => {
+  const calls = [];
+  return {
+    calls,
+    async query(sql) {
+      const statement = String(sql);
+      calls.push(statement);
+      if (statement.includes('FROM exchange_orders') && statement.includes('WHERE user_id = $1')) return { rows: [] };
+      if (statement.includes('FROM trading_pairs')) {
+        return { rows: [{
+          base_currency: 'BTC',
+          quote_currency: 'USDT',
+          status: 'ACTIVE',
+          base_precision: 3,
+          quote_precision: 2,
+          maker_fee_rate: '0.001',
+          taker_fee_rate: '0.002'
+        }] };
+      }
+      return { rows: [] };
+    }
+  };
+};
+
+test('rejects quantity precision beyond the configured base-asset precision before book writes', async () => {
+  const client = precisionClient();
+  await assert.rejects(
+    () => submitSpotOrderInTransaction(client, {
+      userId: 7, clientOrderId: 'precision-quantity', ...request, quantity: '1.0001'
+    }),
+    (error) => error.code === 'PAIR_PRECISION_EXCEEDED'
+  );
+  assert.equal(client.calls.some((statement) => statement.includes('INSERT INTO exchange_order_books')), false);
+  assert.equal(client.calls.some((statement) => statement.includes('INSERT INTO exchange_orders')), false);
+});
+
+test('rejects limit price precision beyond the configured quote-asset precision before book writes', async () => {
+  const client = precisionClient();
+  await assert.rejects(
+    () => submitSpotOrderInTransaction(client, {
+      userId: 7, clientOrderId: 'precision-price', ...request, price: '100.001'
+    }),
+    (error) => error.code === 'PAIR_PRECISION_EXCEEDED'
+  );
+  assert.equal(client.calls.some((statement) => statement.includes('INSERT INTO exchange_order_books')), false);
+  assert.equal(client.calls.some((statement) => statement.includes('INSERT INTO exchange_orders')), false);
+});
